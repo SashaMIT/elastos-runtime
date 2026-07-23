@@ -111,14 +111,39 @@ async fn import_raw_full_recovery_bundle(
     bundle: &Value,
     reassign: bool,
 ) -> (StatusCode, Value) {
+    import_raw_full_recovery_bundle_with_terminal_retry(
+        app,
+        token,
+        principal_id,
+        localhost_root,
+        bundle,
+        reassign,
+        None,
+    )
+    .await
+}
+
+async fn import_raw_full_recovery_bundle_with_terminal_retry(
+    app: &axum::Router,
+    token: &str,
+    principal_id: &str,
+    localhost_root: &str,
+    bundle: &Value,
+    reassign: bool,
+    terminal_retry_token: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri("/api/auth/recovery/full-import")
+        .header("x-elastos-home-token", token)
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(terminal_retry_token) = terminal_retry_token {
+        request = request.header("x-elastos-recovery-terminal", terminal_retry_token);
+    }
     let response = app
         .clone()
         .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("POST")
-                .uri("/api/auth/recovery/full-import")
-                .header("x-elastos-home-token", token)
-                .header(CONTENT_TYPE, "application/json")
+            request
                 .body(Body::from(
                     json!({
                         "schema": "elastos.full-recovery-bundle.import.request/v1",
@@ -389,6 +414,8 @@ async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
     assert_eq!(import_json["wallet_restore"]["expected_count"], 1);
     assert_eq!(import_json["wallet_restore"]["imported_count"], 1);
     assert_eq!(import_json["wallet_restore"]["reason_code"], "none");
+    assert_eq!(import_json["runtime_audit"]["status"], "complete");
+    assert_eq!(import_json["runtime_audit"]["reason_code"], "none");
 
     let summary = app
         .oneshot(
@@ -570,6 +597,7 @@ async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey()
     assert_eq!(import_json["wallet_restore"]["status"], "complete");
     assert_eq!(import_json["wallet_restore"]["expected_count"], 1);
     assert_eq!(import_json["wallet_restore"]["imported_count"], 1);
+    assert_eq!(import_json["runtime_audit"]["status"], "complete");
     assert!(import_json["home_token"]
         .as_str()
         .is_some_and(|value| !value.is_empty()));
@@ -714,6 +742,7 @@ async fn test_full_recovery_bundle_returns_committed_root_and_retries_wallet_res
         incomplete["wallet_restore"]["reason_code"],
         "wallet_provider_unavailable"
     );
+    assert_eq!(incomplete["runtime_audit"]["status"], "complete");
     assert!(!incomplete.to_string().contains("private_key_hex"));
     let home_token = incomplete["home_token"].as_str().unwrap().to_string();
     let system_token = incomplete["system_token"].as_str().unwrap().to_string();
@@ -771,6 +800,7 @@ async fn test_full_recovery_bundle_returns_committed_root_and_retries_wallet_res
     assert_eq!(complete["wallet_restore"]["expected_count"], 1);
     assert_eq!(complete["wallet_restore"]["imported_count"], 1);
     assert_eq!(complete["wallet_restore"]["reason_code"], "none");
+    assert_eq!(complete["runtime_audit"]["status"], "complete");
 
     let auth_state = crate::auth::load_auth_state(dir.path()).unwrap();
     let incomplete_audit = auth_state
@@ -798,6 +828,220 @@ async fn test_full_recovery_bundle_returns_committed_root_and_retries_wallet_res
     assert!(
         !audit_json.contains("1111111111111111111111111111111111111111111111111111111111111111")
     );
+}
+
+#[tokio::test]
+async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let export_app = gateway_router(wallet_chain_test_state(dir.path()).await);
+    let original = passkey_authority_with_name(dir.path(), Some("original"));
+    let original_principal =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &original.proof_binding_id)
+            .unwrap();
+    let bundle = create_and_export_raw_full_recovery_bundle(
+        &export_app,
+        dir.path(),
+        &original,
+        &original_principal,
+    )
+    .await;
+    let replacement = passkey_authority_with_name_role(
+        dir.path(),
+        Some("replacement"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let replacement_principal =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &replacement.proof_binding_id)
+            .unwrap();
+    let (import_state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
+    let import_app = gateway_router(import_state);
+    crate::auth::inject_recovery_reassignment_test_fault(
+        dir.path(),
+        crate::auth::RecoveryReassignmentTestFault::PostCommitOutcomeAudit,
+    );
+
+    let (status, incomplete) = import_raw_full_recovery_bundle(
+        &import_app,
+        &replacement.system_token,
+        &replacement_principal.principal_id,
+        &replacement_principal.localhost_root,
+        &bundle,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{incomplete}");
+    assert_eq!(incomplete["status"], "reassigned");
+    assert_eq!(incomplete["wallet_restore"]["status"], "complete");
+    assert_eq!(incomplete["runtime_audit"]["status"], "incomplete");
+    assert_eq!(
+        incomplete["runtime_audit"]["reason_code"],
+        "runtime_audit_unavailable"
+    );
+    let terminal_retry_token = incomplete["runtime_audit"]["retry_token"]
+        .as_str()
+        .expect("signed non-secret terminal retry token")
+        .to_string();
+    assert!(!incomplete.to_string().contains("private_key_hex"));
+    let home_token = incomplete["home_token"].as_str().unwrap();
+    let system_token = incomplete["system_token"].as_str().unwrap();
+    for (token, origin) in [
+        (home_token, "http://localhost:61180"),
+        (system_token, "null"),
+    ] {
+        let usable = import_app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", origin)
+                    .uri("/api/auth/recovery/status")
+                    .header("x-elastos-home-token", token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usable.status(), StatusCode::OK);
+    }
+    let old_session = import_app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/auth/recovery/status")
+                .header("x-elastos-home-token", replacement.system_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            old_session.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "old pre-reassignment token remained usable: {}",
+        old_session.status()
+    );
+
+    let mut same_id_same_count_substitution = bundle.clone();
+    same_id_same_count_substitution["created_at"] =
+        json!(bundle["created_at"].as_u64().unwrap() + 1);
+    let mut kit_substitution = bundle.clone();
+    kit_substitution["data_kit"]["instructions"][0] =
+        json!("Substituted Recovery Kit instructions.");
+    let mut wallet_key_substitution = bundle.clone();
+    wallet_key_substitution["wallet_recovery_keys"][0]["private_key_hex"] =
+        json!("2222222222222222222222222222222222222222222222222222222222222222");
+    for (case, substituted) in [
+        ("same-id same-count bundle", same_id_same_count_substitution),
+        ("Recovery Kit", kit_substitution),
+        ("Wallet key", wallet_key_substitution),
+    ] {
+        let (substitution_status, substitution_response) =
+            import_raw_full_recovery_bundle_with_terminal_retry(
+                &import_app,
+                system_token,
+                incomplete["principal_id"].as_str().unwrap(),
+                incomplete["localhost_root"].as_str().unwrap(),
+                &substituted,
+                false,
+                Some(&terminal_retry_token),
+            )
+            .await;
+        assert_eq!(
+            substitution_status,
+            StatusCode::FORBIDDEN,
+            "{case} substitution reused terminal evidence: {substitution_response}"
+        );
+    }
+
+    let now = crate::auth::now_ts();
+    let cross_session_grant = AuthSessionGrantV1 {
+        schema: AuthSessionGrantV1::SCHEMA.to_string(),
+        grant_id: format!("grant:{}", uuid_like_token()),
+        session_id: format!("auth:{}", uuid_like_token()),
+        principal_id: incomplete["principal_id"].as_str().unwrap().to_string(),
+        proof_binding_id: replacement.proof_binding_id.clone(),
+        issued_at: now,
+        expires_at: now + 12 * 60 * 60,
+        apps: vec![SYSTEM_CAPSULE_ID.to_string()],
+    };
+    crate::auth::store_session_grant(dir.path(), cross_session_grant.clone()).unwrap();
+    let cross_session_token =
+        issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &cross_session_grant)
+            .unwrap();
+    let (cross_session_status, cross_session_response) =
+        import_raw_full_recovery_bundle_with_terminal_retry(
+            &import_app,
+            &cross_session_token,
+            incomplete["principal_id"].as_str().unwrap(),
+            incomplete["localhost_root"].as_str().unwrap(),
+            &bundle,
+            false,
+            Some(&terminal_retry_token),
+        )
+        .await;
+    assert_eq!(
+        cross_session_status,
+        StatusCode::FORBIDDEN,
+        "cross-session terminal replay succeeded: {cross_session_response}"
+    );
+
+    let (retry_status, complete) = import_raw_full_recovery_bundle_with_terminal_retry(
+        &import_app,
+        system_token,
+        incomplete["principal_id"].as_str().unwrap(),
+        incomplete["localhost_root"].as_str().unwrap(),
+        &bundle,
+        false,
+        Some(&terminal_retry_token),
+    )
+    .await;
+    assert_eq!(retry_status, StatusCode::OK, "{complete}");
+    assert_eq!(complete["wallet_restore"]["status"], "complete");
+    assert_eq!(complete["runtime_audit"]["status"], "complete");
+    assert_eq!(complete["runtime_audit"]["reason_code"], "none");
+
+    let (repeat_status, repeated) = import_raw_full_recovery_bundle(
+        &import_app,
+        system_token,
+        incomplete["principal_id"].as_str().unwrap(),
+        incomplete["localhost_root"].as_str().unwrap(),
+        &bundle,
+        false,
+    )
+    .await;
+    assert_eq!(repeat_status, StatusCode::OK, "{repeated}");
+    assert_eq!(repeated["wallet_restore"]["status"], "complete");
+    assert_eq!(repeated["runtime_audit"]["status"], "complete");
+
+    let requests = wallet_provider.requests.lock().await;
+    let import_count = decode_recorded_wallet_requests(&requests)
+        .iter()
+        .filter(|request| request.operation.kind() == WalletOperationKind::ImportManagedRecoverySet)
+        .count();
+    assert_eq!(
+        import_count, 1,
+        "terminal retry repeated a completed Wallet import"
+    );
+    let auth_state = crate::auth::load_auth_state(dir.path()).unwrap();
+    assert_eq!(
+        auth_state
+            .audit
+            .iter()
+            .filter(|event| event.event_type == "auth.recovery_kit.reassigned")
+            .count(),
+        1
+    );
+    assert_eq!(
+        auth_state
+            .audit
+            .iter()
+            .filter(|event| event.event_type == "auth.full_recovery_bundle.imported")
+            .count(),
+        1
+    );
+    assert!(!serde_json::to_string(&auth_state.audit)
+        .unwrap()
+        .contains("private_key_hex"));
 }
 
 #[tokio::test]
@@ -848,6 +1092,7 @@ async fn test_full_recovery_bundle_sanitizes_malformed_wallet_restore_after_reas
         response["wallet_restore"]["reason_code"],
         "wallet_provider_invalid_response"
     );
+    assert_eq!(response["runtime_audit"]["status"], "complete");
     assert!(response["home_token"]
         .as_str()
         .is_some_and(|token| !token.is_empty()));

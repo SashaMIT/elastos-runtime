@@ -6552,6 +6552,9 @@ assert(
     systemJs.includes("/api/auth/recovery/full-export") &&
     systemJs.includes("elastos.full-recovery-bundle.import.response/v2") &&
     systemJs.includes("Root recovered, Wallet restore incomplete") &&
+    systemJs.includes("required Runtime audit evidence is incomplete") &&
+    systemJs.includes("x-elastos-recovery-terminal") &&
+    systemJs.includes("Retry Recovery completion") &&
     authGatewayApi.includes("elastos.full-recovery-bundle/v1") &&
     authGatewayApi.includes("ExportManagedRecoverySet") &&
     authGatewayApi.includes("ImportManagedRecoverySet") &&
@@ -6570,8 +6573,9 @@ assert(
     systemJs.includes("pendingRecoveryImport") &&
     systemJs.includes("onRecoveryAttach") &&
     systemJs.includes("showWalletRestorePending") &&
-    systemJs.includes("Retry Wallet restore") &&
-    systemJs.includes("wallet_restore"),
+    systemJs.includes("Retry Recovery completion") &&
+    systemJs.includes("wallet_restore") &&
+    systemJs.includes("runtime_audit"),
   "System Recovery Kit import must expose an explicit in-surface reassignment review before recovering an existing account",
 );
 assert(

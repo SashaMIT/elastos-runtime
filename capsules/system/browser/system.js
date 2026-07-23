@@ -1766,7 +1766,7 @@ async function onRecoveryImport(event) {
     }
     pendingRecoveryImport = { imported };
     const response = await submitRecoveryImport(plan.request);
-    if (walletRestoreIsComplete(response)) {
+    if (recoveryImportIsComplete(response)) {
       clearRecoveryPending();
     } else {
       showWalletRestorePending(response);
@@ -1795,8 +1795,11 @@ async function onRecoveryAttach() {
       headers: shellHeaders(),
     });
     const plan = recoveryImportPlan(status, pendingRecoveryImport.imported, { allowReassign: true });
-    const response = await submitRecoveryImport(plan.request);
-    if (walletRestoreIsComplete(response)) {
+    const response = await submitRecoveryImport(
+      plan.request,
+      pendingRecoveryImport.terminalRetryToken,
+    );
+    if (recoveryImportIsComplete(response)) {
       clearRecoveryPending();
     } else {
       showWalletRestorePending(response);
@@ -1810,10 +1813,14 @@ async function onRecoveryAttach() {
   }
 }
 
-async function submitRecoveryImport(body) {
+async function submitRecoveryImport(body, terminalRetryToken = "") {
+  const headers = shellHeaders({ "content-type": "application/json" });
+  if (readText(terminalRetryToken)) {
+    headers["x-elastos-recovery-terminal"] = readText(terminalRetryToken);
+  }
   const response = await fetchJson("/api/auth/recovery/full-import", {
     method: "POST",
-    headers: shellHeaders({ "content-type": "application/json" }),
+    headers,
     body: JSON.stringify(body),
   });
   if (readText(response.system_token)) {
@@ -1824,7 +1831,7 @@ async function submitRecoveryImport(body) {
   await refreshRecoveryStatus();
   await refreshAccountList();
   notifyHomeSummaryChanged();
-  if (walletRestoreIsComplete(response)) {
+  if (recoveryImportIsComplete(response)) {
     if (recoveryPasswordInput) {
       recoveryPasswordInput.value = "";
     }
@@ -1837,7 +1844,7 @@ async function submitRecoveryImport(body) {
     );
   } else {
     showRecoveryStatus("Root recovered", "muted");
-    showRecoveryNote(walletRestoreIncompleteMessage(response), "muted");
+    showRecoveryNote(recoveryImportIncompleteMessage(response), "muted");
   }
   return response;
 }
@@ -1925,12 +1932,22 @@ function recoveryImportSuccessMessage(response) {
   return "Recovery Kit imported.";
 }
 
-function walletRestoreIsComplete(response) {
+function recoveryImportIsComplete(response) {
   return readText(response && response.schema) === "elastos.full-recovery-bundle.import.response/v2"
-    && readText(response && response.wallet_restore && response.wallet_restore.status) === "complete";
+    && readText(response && response.wallet_restore && response.wallet_restore.status) === "complete"
+    && readText(response && response.runtime_audit && response.runtime_audit.status) === "complete";
 }
 
-function walletRestoreIncompleteMessage(response) {
+function recoveryImportIncompleteMessage(response) {
+  const walletComplete = readText(
+    response && response.wallet_restore && response.wallet_restore.status,
+  ) === "complete";
+  const auditComplete = readText(
+    response && response.runtime_audit && response.runtime_audit.status,
+  ) === "complete";
+  if (walletComplete && !auditComplete) {
+    return "Root recovered and Wallet restored, but required Runtime audit evidence is incomplete. Retry Recovery completion safely below.";
+  }
   const expected = Number(response && response.wallet_restore && response.wallet_restore.expected_count
     ? response.wallet_restore.expected_count
     : 0);
@@ -1941,8 +1958,9 @@ function walletRestoreIncompleteMessage(response) {
       ? "Wallet Provider returned an invalid response."
       : reason === "wallet_authority_invalid"
         ? "Replacement Wallet authority could not be validated."
-      : "Wallet Provider rejected the restore.";
-  return `Root recovered, Wallet restore incomplete (0 of ${expected}). ${reasonText} Retry Wallet restore safely below.`;
+        : "Wallet Provider rejected the restore.";
+  const auditText = auditComplete ? "" : " Runtime audit evidence is also incomplete.";
+  return `Root recovered, Wallet restore incomplete (0 of ${expected}). ${reasonText}${auditText} Retry Recovery completion safely below.`;
 }
 
 function recoveryDownloadPassword() {
@@ -1987,10 +2005,15 @@ function showWalletRestorePending(response) {
   if (!recoveryPendingNode || !recoveryPendingTextNode) {
     return;
   }
-  recoveryPendingTextNode.textContent = walletRestoreIncompleteMessage(response);
+  recoveryPendingTextNode.textContent = recoveryImportIncompleteMessage(response);
   recoveryPendingNode.hidden = false;
+  if (pendingRecoveryImport) {
+    pendingRecoveryImport.terminalRetryToken = readText(
+      response && response.runtime_audit && response.runtime_audit.retry_token,
+    );
+  }
   if (recoveryAttachButton) {
-    recoveryAttachButton.textContent = "Retry Wallet restore";
+    recoveryAttachButton.textContent = "Retry Recovery completion";
     recoveryAttachButton.disabled = !hasShellAccess();
   }
 }
