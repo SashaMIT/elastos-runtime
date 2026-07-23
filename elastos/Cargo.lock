@@ -1796,6 +1796,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "elastos-wallet-contract"
+version = "0.2.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "elliptic-curve"
 version = "0.13.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
