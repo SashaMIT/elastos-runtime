@@ -6550,8 +6550,17 @@ assert(
     systemJs.includes("recoveryDownloadPassword") &&
     systemJs.includes("elastos.full-recovery-bundle.export.request/v1") &&
     systemJs.includes("/api/auth/recovery/full-export") &&
+    systemJs.includes("elastos.full-recovery-bundle.import.response/v2") &&
+    systemJs.includes("Root recovered, Wallet restore incomplete") &&
     authGatewayApi.includes("elastos.full-recovery-bundle/v1") &&
-    authGatewayApi.includes("wallet_recovery_keys_for_principal"),
+    authGatewayApi.includes("ExportManagedRecoverySet") &&
+    authGatewayApi.includes("ImportManagedRecoverySet") &&
+    !authGatewayApi.includes('"op": "accounts"') &&
+    !authGatewayApi.includes('"op": "export_managed_secret"') &&
+    !authGatewayApi.includes('"op": "import_managed_secret"') &&
+    recoveryKitLiveSmoke.includes(
+      "elastos.full-recovery-bundle.import.response/v2",
+    ),
   "System Recovery Kit download must be the full recover-everything path: data root plus built-in Wallet keys with optional password wrapping",
 );
 assert(
@@ -6559,7 +6568,10 @@ assert(
     system.includes('id="recovery-pending"') &&
     system.includes("Recover account") &&
     systemJs.includes("pendingRecoveryImport") &&
-    systemJs.includes("onRecoveryAttach"),
+    systemJs.includes("onRecoveryAttach") &&
+    systemJs.includes("showWalletRestorePending") &&
+    systemJs.includes("Retry Wallet restore") &&
+    systemJs.includes("wallet_restore"),
   "System Recovery Kit import must expose an explicit in-surface reassignment review before recovering an existing account",
 );
 assert(

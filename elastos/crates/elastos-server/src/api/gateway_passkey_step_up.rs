@@ -470,9 +470,27 @@ pub(crate) fn issue_passkey_step_up_token_for_test(
     operation: &str,
     request: &serde_json::Value,
 ) -> anyhow::Result<String> {
+    issue_passkey_step_up_token_at_for_test(
+        data_dir,
+        app_token,
+        expected_app,
+        operation,
+        request,
+        now_ts(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn issue_passkey_step_up_token_at_for_test(
+    data_dir: &Path,
+    app_token: &str,
+    expected_app: &str,
+    operation: &str,
+    request: &serde_json::Value,
+    issued_at: u64,
+) -> anyhow::Result<String> {
     let launch = require_carried_home_launch_token(data_dir, app_token, &[expected_app])?;
     let passkey = passkey_for_launch(data_dir, &launch)?;
-    let now = now_ts();
     issue_step_up_token(
         data_dir,
         &PendingPasskeyStepUp {
@@ -492,11 +510,11 @@ pub(crate) fn issue_passkey_step_up_token_for_test(
             rp_origin: passkey.origin,
             operation: validate_step_up_operation(operation)?,
             request_sha256: canonical_request_sha256(request)?,
-            created_at: now,
-            expires_at: now.saturating_add(PASSKEY_STEP_UP_CEREMONY_TTL_SECS),
+            created_at: issued_at,
+            expires_at: issued_at.saturating_add(PASSKEY_STEP_UP_CEREMONY_TTL_SECS),
             non_delegatable: true,
         },
-        now,
+        issued_at,
     )
     .map(|issued| issued.token)
 }

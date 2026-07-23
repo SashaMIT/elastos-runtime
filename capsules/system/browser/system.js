@@ -1764,7 +1764,13 @@ async function onRecoveryImport(event) {
       showRecoveryPending(plan);
       return;
     }
-    await submitRecoveryImport(plan.request);
+    pendingRecoveryImport = { imported };
+    const response = await submitRecoveryImport(plan.request);
+    if (walletRestoreIsComplete(response)) {
+      clearRecoveryPending();
+    } else {
+      showWalletRestorePending(response);
+    }
   } catch (error) {
     showRecoveryStatus("Import failed", "error");
     showRecoveryNote(String(error.message || error), "error");
@@ -1789,8 +1795,12 @@ async function onRecoveryAttach() {
       headers: shellHeaders(),
     });
     const plan = recoveryImportPlan(status, pendingRecoveryImport.imported, { allowReassign: true });
-    await submitRecoveryImport(plan.request);
-    clearRecoveryPending();
+    const response = await submitRecoveryImport(plan.request);
+    if (walletRestoreIsComplete(response)) {
+      clearRecoveryPending();
+    } else {
+      showWalletRestorePending(response);
+    }
   } catch (error) {
     showRecoveryStatus("Attach failed", "error");
     showRecoveryNote(String(error.message || error), "error");
@@ -1811,19 +1821,25 @@ async function submitRecoveryImport(body) {
   } else if (readText(response.home_token)) {
     apiHomeToken = readText(response.home_token);
   }
-  if (recoveryPasswordInput) {
-    recoveryPasswordInput.value = "";
-  }
-  showRecoveryStatus("", "success");
-  showRecoveryNote(
-    response.status === "reassigned"
-      ? "Recovered root attached. Home may refresh to use it."
-      : recoveryImportSuccessMessage(response),
-    "success",
-  );
   await refreshRecoveryStatus();
   await refreshAccountList();
   notifyHomeSummaryChanged();
+  if (walletRestoreIsComplete(response)) {
+    if (recoveryPasswordInput) {
+      recoveryPasswordInput.value = "";
+    }
+    showRecoveryStatus("", "success");
+    showRecoveryNote(
+      response.status === "reassigned"
+        ? `Recovered root attached. ${recoveryImportSuccessMessage(response)}`
+        : recoveryImportSuccessMessage(response),
+      "success",
+    );
+  } else {
+    showRecoveryStatus("Root recovered", "muted");
+    showRecoveryNote(walletRestoreIncompleteMessage(response), "muted");
+  }
+  return response;
 }
 
 function recoveryImportPlan(status, imported, options = {}) {
@@ -1900,11 +1916,33 @@ function fullRecoveryImportRequest(principalId, localhostRoot, bundle, recoveryP
 }
 
 function recoveryImportSuccessMessage(response) {
-  const count = Number(response && response.wallet_recovery_key_count ? response.wallet_recovery_key_count : 0);
+  const count = Number(response && response.wallet_restore && response.wallet_restore.imported_count
+    ? response.wallet_restore.imported_count
+    : 0);
   if (count > 0) {
     return `Recovery Kit imported. Restored ${count} built-in Wallet ${count === 1 ? "account" : "accounts"}.`;
   }
   return "Recovery Kit imported.";
+}
+
+function walletRestoreIsComplete(response) {
+  return readText(response && response.schema) === "elastos.full-recovery-bundle.import.response/v2"
+    && readText(response && response.wallet_restore && response.wallet_restore.status) === "complete";
+}
+
+function walletRestoreIncompleteMessage(response) {
+  const expected = Number(response && response.wallet_restore && response.wallet_restore.expected_count
+    ? response.wallet_restore.expected_count
+    : 0);
+  const reason = readText(response && response.wallet_restore && response.wallet_restore.reason_code);
+  const reasonText = reason === "wallet_provider_unavailable"
+    ? "Wallet Provider is unavailable."
+    : reason === "wallet_provider_invalid_response"
+      ? "Wallet Provider returned an invalid response."
+      : reason === "wallet_authority_invalid"
+        ? "Replacement Wallet authority could not be validated."
+      : "Wallet Provider rejected the restore.";
+  return `Root recovered, Wallet restore incomplete (0 of ${expected}). ${reasonText} Retry Wallet restore safely below.`;
 }
 
 function recoveryDownloadPassword() {
@@ -1940,6 +1978,19 @@ function showRecoveryPending(plan) {
   recoveryPendingNode.hidden = false;
   showRecoveryNote("", "muted");
   if (recoveryAttachButton) {
+    recoveryAttachButton.textContent = "Recover account";
+    recoveryAttachButton.disabled = !hasShellAccess();
+  }
+}
+
+function showWalletRestorePending(response) {
+  if (!recoveryPendingNode || !recoveryPendingTextNode) {
+    return;
+  }
+  recoveryPendingTextNode.textContent = walletRestoreIncompleteMessage(response);
+  recoveryPendingNode.hidden = false;
+  if (recoveryAttachButton) {
+    recoveryAttachButton.textContent = "Retry Wallet restore";
     recoveryAttachButton.disabled = !hasShellAccess();
   }
 }
@@ -1953,6 +2004,7 @@ function clearRecoveryPending() {
     recoveryPendingTextNode.textContent = "";
   }
   if (recoveryAttachButton) {
+    recoveryAttachButton.textContent = "Recover account";
     recoveryAttachButton.disabled = false;
   }
 }

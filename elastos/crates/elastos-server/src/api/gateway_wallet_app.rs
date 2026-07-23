@@ -130,6 +130,10 @@ pub(in crate::api::gateway) async fn wallet_app_account_recovery_key(
             Ok(launch) => launch,
             Err(err) => return system_error_response(err),
         };
+    let authority = match runtime_wallet_authority(&launch) {
+        Ok(authority) => authority,
+        Err(err) => return system_error_response(err),
+    };
     let context = launch.context.clone();
     if let Err(err) = consume_passkey_step_up_token(
         &state.data_dir,
@@ -141,13 +145,10 @@ pub(in crate::api::gateway) async fn wallet_app_account_recovery_key(
     ) {
         return system_error_response(err);
     }
-    match crate::api::auth_gateway::wallet_provider_data(
+    match runtime_wallet_data(
         &state,
-        serde_json::json!({
-            "op": "export_managed_secret",
-            "principal_id": context.principal_id.clone(),
-            "account_id": account_id,
-        }),
+        &authority,
+        elastos_wallet_contract::WalletProviderOperationV2::ExportManagedRecoveryKey { account_id },
     )
     .await
     {
@@ -198,14 +199,13 @@ pub(in crate::api::gateway) async fn wallet_app_account_import_recovery_key(
     ) {
         return system_error_response(err);
     }
-    match crate::api::auth_gateway::wallet_provider_data(
+    match runtime_wallet_data(
         &state,
-        serde_json::json!({
-            "op": "import_managed_secret",
-            "principal_id": context.principal_id.clone(),
-            "recovery_key": input.recovery_key,
-            "label": input.label,
-        }),
+        &authority,
+        elastos_wallet_contract::WalletProviderOperationV2::ImportManagedRecoveryKey {
+            recovery_key: input.recovery_key,
+            label: input.label,
+        },
     )
     .await
     {

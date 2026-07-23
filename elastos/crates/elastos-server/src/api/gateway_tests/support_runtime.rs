@@ -506,6 +506,24 @@ fn step_up_token_for_app_context(
     issue_passkey_step_up_token_for_test(data_dir, app_token, app, operation, request).unwrap()
 }
 
+fn stale_step_up_token_for_app_context(
+    data_dir: &std::path::Path,
+    app: &str,
+    app_token: &str,
+    operation: &str,
+    request: &serde_json::Value,
+) -> String {
+    issue_passkey_step_up_token_at_for_test(
+        data_dir,
+        app_token,
+        app,
+        operation,
+        request,
+        crate::auth::now_ts().saturating_sub(181),
+    )
+    .unwrap()
+}
+
 fn app_token_for_authority(
     data_dir: &std::path::Path,
     app: &str,

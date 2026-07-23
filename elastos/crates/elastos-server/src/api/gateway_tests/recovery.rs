@@ -1,5 +1,152 @@
 use super::*;
 
+fn decode_recorded_wallet_requests(requests: &[serde_json::Value]) -> Vec<WalletProviderRequestV2> {
+    requests
+        .iter()
+        .filter(|request| request.get("op").and_then(Value::as_str) == Some(WALLET_BUS_OPERATION))
+        .map(|request| {
+            WalletProviderRequestV2::decode_at(
+                &serde_json::to_vec(
+                    request
+                        .get("request")
+                        .expect("recorded Wallet Bus request envelope"),
+                )
+                .unwrap(),
+                crate::auth::now_ts(),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+fn assert_wallet_authority(request: &WalletProviderRequestV2, expected: &RuntimeWalletAuthority) {
+    let expected = expected.verified_context();
+    assert_eq!(request.authority.principal_id, expected.principal_id());
+    assert_eq!(request.authority.session_id, expected.session_id());
+    assert_eq!(
+        request.authority.proof_binding_id.as_deref(),
+        expected.proof_binding_id()
+    );
+    assert_eq!(request.authority.grant_id, expected.grant_id());
+    assert_eq!(request.authority.actor, expected.actor());
+    assert_eq!(request.authority.launch_id, expected.launch_id());
+}
+
+async fn create_and_export_raw_full_recovery_bundle(
+    app: &axum::Router,
+    data_dir: &std::path::Path,
+    authority: &TestPasskeyAuthority,
+    principal: &crate::auth::PrincipalRecord,
+) -> Value {
+    let wallet_token = app_token_for_authority(data_dir, WALLET_CAPSULE_ID, authority);
+    let create = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/apps/wallet/wallet/managed")
+                .header("x-elastos-home-token", wallet_token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "chain_namespace": "eip155:20",
+                        "label": "Recovery test",
+                        "create_new": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::OK);
+
+    let intent = json!({
+        "principal_id": authority.principal_id,
+        "localhost_root": principal.localhost_root,
+        "label": "Recovery test",
+        "download_password": null,
+    });
+    let step_up = step_up_token_for_app_context(
+        data_dir,
+        SYSTEM_CAPSULE_ID,
+        &authority.system_token,
+        "auth.full-recovery-bundle.export",
+        &intent,
+    );
+    let export = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/auth/recovery/full-export")
+                .header("x-elastos-home-token", authority.system_token.as_str())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "schema": "elastos.full-recovery-bundle.export.request/v1",
+                        "principal_id": intent["principal_id"],
+                        "localhost_root": intent["localhost_root"],
+                        "label": intent["label"],
+                        "step_up_token": step_up,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(export.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn import_raw_full_recovery_bundle(
+    app: &axum::Router,
+    token: &str,
+    principal_id: &str,
+    localhost_root: &str,
+    bundle: &Value,
+    reassign: bool,
+) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/auth/recovery/full-import")
+                .header("x-elastos-home-token", token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "schema": "elastos.full-recovery-bundle.import.request/v1",
+                        "principal_id": principal_id,
+                        "localhost_root": localhost_root,
+                        "bundle": bundle,
+                        "reassign_to_current_principal": reassign,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or_else(|_| {
+            json!({
+                "error": String::from_utf8_lossy(&body),
+            })
+        }),
+    )
+}
+
 #[tokio::test]
 async fn test_legacy_recovery_kit_routes_are_absent() {
     let dir = tempfile::tempdir().unwrap();
@@ -91,7 +238,8 @@ async fn test_full_recovery_bundle_prevents_admin_exporting_guest_root() {
 #[tokio::test]
 async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
     let dir = tempfile::tempdir().unwrap();
-    let app = gateway_router(wallet_chain_test_state(dir.path()).await);
+    let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
+    let app = gateway_router(state);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
@@ -235,9 +383,12 @@ async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
     let import_json: serde_json::Value = serde_json::from_slice(&import_body).unwrap();
     assert_eq!(
         import_json["schema"],
-        "elastos.full-recovery-bundle.import.response/v1"
+        "elastos.full-recovery-bundle.import.response/v2"
     );
-    assert_eq!(import_json["wallet_recovery_key_count"], 1);
+    assert_eq!(import_json["wallet_restore"]["status"], "complete");
+    assert_eq!(import_json["wallet_restore"]["expected_count"], 1);
+    assert_eq!(import_json["wallet_restore"]["imported_count"], 1);
+    assert_eq!(import_json["wallet_restore"]["reason_code"], "none");
 
     let summary = app
         .oneshot(
@@ -262,12 +413,36 @@ async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
         .expect("restored wallet account");
     assert_eq!(restored_account["signing_available"], true);
     assert_eq!(restored_account["signing_status"], "managed_key_available");
+    assert_eq!(restored_account["label"], "Spending");
+
+    let expected_system_authority = runtime_wallet_authority_for_app_token(
+        dir.path(),
+        SYSTEM_CAPSULE_ID,
+        &authority.system_token,
+    );
+    let requests = wallet_provider.requests.lock().await;
+    let requests = decode_recorded_wallet_requests(&requests);
+    let export_request = requests
+        .iter()
+        .find(|request| request.operation.kind() == WalletOperationKind::ExportManagedRecoverySet)
+        .expect("typed managed recovery-set export");
+    let import_request = requests
+        .iter()
+        .find(|request| request.operation.kind() == WalletOperationKind::ImportManagedRecoverySet)
+        .expect("typed managed recovery-set import");
+    assert_wallet_authority(export_request, &expected_system_authority);
+    assert_wallet_authority(import_request, &expected_system_authority);
+    assert_eq!(
+        import_request.operation.kind(),
+        WalletOperationKind::ImportManagedRecoverySet
+    );
 }
 
 #[tokio::test]
 async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey() {
     let dir = tempfile::tempdir().unwrap();
-    let app = gateway_router(wallet_chain_test_state(dir.path()).await);
+    let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
+    let app = gateway_router(state);
     let original = passkey_authority_with_name(dir.path(), Some("original"));
     let original_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &original.proof_binding_id)
@@ -346,6 +521,7 @@ async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey()
     let replacement_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &replacement.proof_binding_id)
             .unwrap();
+    let replacement_session_id = replacement.session_id.clone();
 
     let import = app
         .clone()
@@ -370,11 +546,17 @@ async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey()
         )
         .await
         .unwrap();
-    assert_eq!(import.status(), StatusCode::OK);
+    let import_status = import.status();
     let import_body = axum::body::to_bytes(import.into_body(), usize::MAX)
         .await
         .unwrap();
-    let import_json: serde_json::Value = serde_json::from_slice(&import_body).unwrap();
+    let import_text = String::from_utf8(import_body.to_vec()).unwrap();
+    assert_eq!(
+        import_status,
+        StatusCode::OK,
+        "unexpected recovery response: {import_text}"
+    );
+    let import_json: serde_json::Value = serde_json::from_str(&import_text).unwrap();
     assert_eq!(import_json["status"], "reassigned");
     assert_eq!(import_json["principal_id"], original_principal.principal_id);
     assert_eq!(
@@ -385,7 +567,9 @@ async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey()
         import_json["previous_principal_id"],
         replacement_principal.principal_id
     );
-    assert_eq!(import_json["wallet_recovery_key_count"], 1);
+    assert_eq!(import_json["wallet_restore"]["status"], "complete");
+    assert_eq!(import_json["wallet_restore"]["expected_count"], 1);
+    assert_eq!(import_json["wallet_restore"]["imported_count"], 1);
     assert!(import_json["home_token"]
         .as_str()
         .is_some_and(|value| !value.is_empty()));
@@ -404,4 +588,274 @@ async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey()
         crate::auth::now_ts()
     )
     .unwrap());
+
+    let replacement_system_token = import_json["system_token"].as_str().unwrap();
+    let post_recovery_authority = runtime_wallet_authority_for_app_token(
+        dir.path(),
+        SYSTEM_CAPSULE_ID,
+        replacement_system_token,
+    );
+    assert_eq!(
+        post_recovery_authority.verified_context().principal_id(),
+        original_principal.principal_id
+    );
+    assert_eq!(
+        post_recovery_authority
+            .verified_context()
+            .proof_binding_id(),
+        Some(replacement.proof_binding_id.as_str())
+    );
+    assert_ne!(
+        post_recovery_authority.verified_context().session_id(),
+        replacement_session_id
+    );
+    let requests = wallet_provider.requests.lock().await;
+    let requests = decode_recorded_wallet_requests(&requests);
+    let import_request = requests
+        .iter()
+        .find(|request| request.operation.kind() == WalletOperationKind::ImportManagedRecoverySet)
+        .expect("post-reassignment typed managed recovery-set import");
+    assert_wallet_authority(import_request, &post_recovery_authority);
+}
+
+struct MalformedFullRecoveryWalletProvider;
+
+#[async_trait::async_trait]
+impl Provider for MalformedFullRecoveryWalletProvider {
+    async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider(
+            "malformed recovery test provider supports only raw requests".into(),
+        ))
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["wallet"]
+    }
+
+    fn name(&self) -> &'static str {
+        "malformed-full-recovery-wallet-provider"
+    }
+
+    async fn send_raw(
+        &self,
+        request: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProviderError> {
+        assert_eq!(
+            request.get("op").and_then(Value::as_str),
+            Some(WALLET_BUS_OPERATION)
+        );
+        let wallet_request = WalletProviderRequestV2::decode_at(
+            &serde_json::to_vec(request.get("request").unwrap()).unwrap(),
+            crate::auth::now_ts(),
+        )
+        .unwrap();
+        Ok(json!({
+            "status": "ok",
+            "data": WalletProviderResponseV2::for_request(
+                &wallet_request,
+                WalletResultV2::Ok {
+                    data: json!({
+                        "imported": true,
+                        "account_count": 1,
+                        "accounts": [],
+                    }),
+                },
+            ),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn test_full_recovery_bundle_returns_committed_root_and_retries_wallet_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let export_app = gateway_router(wallet_chain_test_state(dir.path()).await);
+    let original = passkey_authority_with_name(dir.path(), Some("original"));
+    let original_principal =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &original.proof_binding_id)
+            .unwrap();
+    let bundle = create_and_export_raw_full_recovery_bundle(
+        &export_app,
+        dir.path(),
+        &original,
+        &original_principal,
+    )
+    .await;
+    assert_eq!(bundle["schema"], "elastos.full-recovery-bundle/v1");
+    assert_eq!(bundle["wallet_recovery_keys"].as_array().unwrap().len(), 1);
+
+    let replacement = passkey_authority_with_name_role(
+        dir.path(),
+        Some("replacement"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let replacement_principal =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &replacement.proof_binding_id)
+            .unwrap();
+    let unavailable_app = gateway_router(test_state(dir.path()));
+    let (status, incomplete) = import_raw_full_recovery_bundle(
+        &unavailable_app,
+        &replacement.system_token,
+        &replacement_principal.principal_id,
+        &replacement_principal.localhost_root,
+        &bundle,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{incomplete}");
+    assert_eq!(
+        incomplete["schema"],
+        "elastos.full-recovery-bundle.import.response/v2"
+    );
+    assert_eq!(incomplete["status"], "reassigned");
+    assert_eq!(incomplete["wallet_restore"]["status"], "incomplete");
+    assert_eq!(incomplete["wallet_restore"]["expected_count"], 1);
+    assert_eq!(incomplete["wallet_restore"]["imported_count"], 0);
+    assert_eq!(
+        incomplete["wallet_restore"]["reason_code"],
+        "wallet_provider_unavailable"
+    );
+    assert!(!incomplete.to_string().contains("private_key_hex"));
+    let home_token = incomplete["home_token"].as_str().unwrap().to_string();
+    let system_token = incomplete["system_token"].as_str().unwrap().to_string();
+
+    let retry_app = gateway_router(wallet_chain_test_state(dir.path()).await);
+    for (token, origin) in [
+        (&home_token, "http://localhost:61180"),
+        (&system_token, "null"),
+    ] {
+        let usable = retry_app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", origin)
+                    .uri("/api/auth/recovery/status")
+                    .header("x-elastos-home-token", token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usable.status(), StatusCode::OK);
+    }
+    let old_token = retry_app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/auth/recovery/status")
+                .header("x-elastos-home-token", replacement.system_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            old_token.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "old pre-reassignment token remained usable: {}",
+        old_token.status()
+    );
+
+    let (retry_status, complete) = import_raw_full_recovery_bundle(
+        &retry_app,
+        &system_token,
+        incomplete["principal_id"].as_str().unwrap(),
+        incomplete["localhost_root"].as_str().unwrap(),
+        &bundle,
+        false,
+    )
+    .await;
+    assert_eq!(retry_status, StatusCode::OK, "{complete}");
+    assert_eq!(complete["status"], "imported");
+    assert_eq!(complete["wallet_restore"]["status"], "complete");
+    assert_eq!(complete["wallet_restore"]["expected_count"], 1);
+    assert_eq!(complete["wallet_restore"]["imported_count"], 1);
+    assert_eq!(complete["wallet_restore"]["reason_code"], "none");
+
+    let auth_state = crate::auth::load_auth_state(dir.path()).unwrap();
+    let incomplete_audit = auth_state
+        .audit
+        .iter()
+        .find(|event| event.event_type == "auth.full_recovery_bundle.import_incomplete")
+        .expect("incomplete Wallet restore audit");
+    assert_eq!(incomplete_audit.result, "incomplete");
+    assert!(incomplete_audit
+        .reason
+        .contains("reason_code=wallet_provider_unavailable"));
+    assert!(incomplete_audit.reason.contains("expected_count=1"));
+    assert!(incomplete_audit.reason.contains("imported_count=0"));
+    let complete_audit = auth_state
+        .audit
+        .iter()
+        .rev()
+        .find(|event| event.event_type == "auth.full_recovery_bundle.imported")
+        .expect("complete Wallet restore audit");
+    assert_eq!(complete_audit.result, "ok");
+    assert!(complete_audit.reason.contains("expected_count=1"));
+    assert!(complete_audit.reason.contains("imported_count=1"));
+    let audit_json = serde_json::to_string(&auth_state.audit).unwrap();
+    assert!(!audit_json.contains("private_key_hex"));
+    assert!(
+        !audit_json.contains("1111111111111111111111111111111111111111111111111111111111111111")
+    );
+}
+
+#[tokio::test]
+async fn test_full_recovery_bundle_sanitizes_malformed_wallet_restore_after_reassignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let export_app = gateway_router(wallet_chain_test_state(dir.path()).await);
+    let original = passkey_authority_with_name(dir.path(), Some("original"));
+    let original_principal =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &original.proof_binding_id)
+            .unwrap();
+    let bundle = create_and_export_raw_full_recovery_bundle(
+        &export_app,
+        dir.path(),
+        &original,
+        &original_principal,
+    )
+    .await;
+    let replacement = passkey_authority_with_name_role(
+        dir.path(),
+        Some("replacement"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let replacement_principal =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &replacement.proof_binding_id)
+            .unwrap();
+    let malformed_state = wallet_chain_test_state_with_shared_wallet_provider(
+        dir.path(),
+        Arc::new(MalformedFullRecoveryWalletProvider),
+    )
+    .await;
+    let malformed_app = gateway_router(malformed_state);
+    let (status, response) = import_raw_full_recovery_bundle(
+        &malformed_app,
+        &replacement.system_token,
+        &replacement_principal.principal_id,
+        &replacement_principal.localhost_root,
+        &bundle,
+        true,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "reassigned");
+    assert_eq!(response["wallet_restore"]["status"], "incomplete");
+    assert_eq!(response["wallet_restore"]["expected_count"], 1);
+    assert_eq!(response["wallet_restore"]["imported_count"], 0);
+    assert_eq!(
+        response["wallet_restore"]["reason_code"],
+        "wallet_provider_invalid_response"
+    );
+    assert!(response["home_token"]
+        .as_str()
+        .is_some_and(|token| !token.is_empty()));
+    assert!(response["system_token"]
+        .as_str()
+        .is_some_and(|token| !token.is_empty()));
+    let serialized = response.to_string();
+    assert!(!serialized.contains("missing status"));
+    assert!(!serialized.contains("invalid Wallet provider"));
+    assert!(!serialized.contains("private_key_hex"));
 }

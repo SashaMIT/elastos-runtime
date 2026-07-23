@@ -9,7 +9,7 @@ use aes_gcm::{
 };
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{header::SET_COOKIE, HeaderMap, StatusCode};
+use axum::http::{header::SET_COOKIE, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -24,7 +24,8 @@ use elastos_runtime::auth::{
     ProofBinding, ProofBindingKind, RecoveryKitV1, RuntimeAuditEventV1,
 };
 use elastos_wallet_contract::{
-    Erc1271ProofEvidenceV1, PublicNetwork, WalletProviderOperationV2, WalletResultV2,
+    Erc1271ProofEvidenceV1, ManagedRecoveryKeyEntryV1, ManagedRecoverySetV1, PublicNetwork,
+    WalletProviderOperationV2, WalletResultV2,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -34,8 +35,9 @@ use sha2::{Digest, Sha256};
 use super::gateway::{
     consume_passkey_step_up_token, home_session_cookie_header_for_token,
     is_wallet_connector_capsule_id, issue_home_launch_token_for_auth_grant,
-    require_home_launch_token_binding, require_runtime_wallet_authority, GatewayState,
-    RuntimeWalletAdapter, RuntimeWalletAuthority, HOME_CAPSULE_ID, WALLET_LINK_CAPSULE_IDS,
+    require_home_launch_token_binding, require_runtime_wallet_authority, runtime_wallet_authority,
+    GatewayState, RuntimeWalletAdapter, RuntimeWalletAuthority, HOME_CAPSULE_ID,
+    WALLET_LINK_CAPSULE_IDS,
 };
 
 const AUTH_SESSION_TTL_SECS: u64 = 12 * 60 * 60;
@@ -47,10 +49,16 @@ const FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA: &str =
     "elastos.full-recovery-bundle.import.request/v1";
 const FULL_RECOVERY_BUNDLE_PACKAGE_SCHEMA: &str = "elastos.full-recovery-bundle.package/v1";
 const FULL_RECOVERY_BUNDLE_IMPORT_RESPONSE_SCHEMA: &str =
-    "elastos.full-recovery-bundle.import.response/v1";
+    "elastos.full-recovery-bundle.import.response/v2";
 const FULL_RECOVERY_BUNDLE_AAD_DOMAIN: &str = "elastos.full-recovery-bundle.package.v1";
 const FULL_RECOVERY_BUNDLE_KDF_PARAMS: &str = "m=19456,t=2,p=1,len=32";
-const WALLET_RECOVERY_KEY_SCHEMA: &str = "elastos.wallet.recovery-key/v1";
+const WALLET_RESTORE_COMPLETE: &str = "complete";
+const WALLET_RESTORE_INCOMPLETE: &str = "incomplete";
+const WALLET_RESTORE_REASON_NONE: &str = "none";
+const WALLET_RESTORE_REASON_PROVIDER_UNAVAILABLE: &str = "wallet_provider_unavailable";
+const WALLET_RESTORE_REASON_PROVIDER_INVALID_RESPONSE: &str = "wallet_provider_invalid_response";
+const WALLET_RESTORE_REASON_PROVIDER_REJECTED: &str = "wallet_provider_rejected";
+const WALLET_RESTORE_REASON_AUTHORITY_INVALID: &str = "wallet_authority_invalid";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -241,6 +249,31 @@ pub struct FullRecoveryBundleImportRequest {
     pub reassign_to_current_principal: bool,
     #[serde(default)]
     pub did_recovery_proof: Option<DidRecoveryProofV1>,
+}
+
+#[derive(Debug, Serialize)]
+struct FullRecoveryWalletRestoreOutcomeV2 {
+    status: &'static str,
+    expected_count: usize,
+    imported_count: usize,
+    reason_code: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct FullRecoveryBundleImportResponseV2 {
+    schema: &'static str,
+    principal_id: String,
+    localhost_root: String,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_principal_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_localhost_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_token: Option<String>,
+    wallet_restore: FullRecoveryWalletRestoreOutcomeV2,
 }
 
 #[derive(Debug, Serialize)]
@@ -860,6 +893,7 @@ async fn full_recovery_bundle_export_inner(
     if launch.context.proof_binding_id.is_none() {
         anyhow::bail!("missing proof-bound auth session");
     }
+    let wallet_authority = runtime_wallet_authority(&launch)?;
     let context = launch.context.clone();
     consume_passkey_step_up_token(
         &state.data_dir,
@@ -895,8 +929,8 @@ async fn full_recovery_bundle_export_inner(
         input.label.as_deref(),
         now,
     )?;
-    let wallet_recovery_keys =
-        wallet_recovery_keys_for_principal(state, &principal.principal_id).await?;
+    let wallet_recovery_set = export_managed_recovery_set(state, &wallet_authority).await?;
+    let wallet_recovery_keys = full_bundle_wallet_recovery_keys(wallet_recovery_set)?;
     let wallet_recovery_key_count = wallet_recovery_keys.len();
     let bundle = json!({
         "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
@@ -948,8 +982,20 @@ async fn full_recovery_bundle_import_inner(
     if input.schema != FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA {
         anyhow::bail!("unsupported full recovery bundle import request schema");
     }
-    let context = require_auth_home_or_system_context(state, headers)?;
+    let launch = require_home_launch_token_binding(
+        &state.data_dir,
+        headers,
+        &[HOME_CAPSULE_ID, super::gateway::SYSTEM_CAPSULE_ID],
+    )?;
+    if launch.context.proof_binding_id.is_none() {
+        anyhow::bail!("missing proof-bound auth session");
+    }
+    let context = launch.context.clone();
+    let verified_actor = launch.launch_context.executable_actor.clone();
+    let pre_recovery_wallet_authority = runtime_wallet_authority(&launch)?;
     let bundle = full_recovery_bundle_from_import_request(&input)?;
+    validate_full_recovery_bundle(&bundle)?;
+    let recovery_set = managed_recovery_set_from_full_bundle(&bundle)?;
     let bundle_principal = bundle
         .get("principal_id")
         .and_then(Value::as_str)
@@ -983,53 +1029,75 @@ async fn full_recovery_bundle_import_inner(
         },
     )
     .await?;
-    let wallet_keys = bundle
-        .get("wallet_recovery_keys")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut imported_wallet_keys = Vec::new();
-    for key in wallet_keys {
-        if key.get("schema").and_then(Value::as_str) != Some(WALLET_RECOVERY_KEY_SCHEMA) {
-            continue;
-        }
-        let label = key.get("label").and_then(Value::as_str).map(str::to_string);
-        wallet_provider_data(
-            state,
-            json!({
-                "op": "import_managed_secret",
-                "principal_id": recovery_response.principal_id,
-                "recovery_key": key,
-                "label": label,
-            }),
+    let wallet_authority = if recovery_response.status == "reassigned" {
+        replacement_wallet_authority(
+            &state.data_dir,
+            headers,
+            &verified_actor,
+            context.proof_binding_id.as_deref(),
+            &recovery_response,
         )
-        .await?;
-        imported_wallet_keys.push(json!({ "schema": WALLET_RECOVERY_KEY_SCHEMA }));
-    }
+    } else {
+        Ok(pre_recovery_wallet_authority)
+    };
+    let expected_wallet_count = recovery_set.keys.len();
+    let (wallet_restore, audit_proof_binding_id, audit_session_id) = match wallet_authority {
+        Ok(authority) => {
+            let audit_proof_binding_id = authority
+                .verified_context()
+                .proof_binding_id()
+                .map(ToString::to_string);
+            let audit_session_id = authority.verified_context().session_id().to_string();
+            let wallet_restore =
+                restore_managed_recovery_set(state, &authority, recovery_set).await;
+            (wallet_restore, audit_proof_binding_id, audit_session_id)
+        }
+        Err(_) => (
+            incomplete_wallet_restore(
+                expected_wallet_count,
+                WALLET_RESTORE_REASON_AUTHORITY_INVALID,
+            ),
+            context.proof_binding_id.clone(),
+            context.session_id.clone(),
+        ),
+    };
+    let (event_type, result) = if wallet_restore.status == WALLET_RESTORE_COMPLETE {
+        ("auth.full_recovery_bundle.imported", "ok")
+    } else {
+        ("auth.full_recovery_bundle.import_incomplete", "incomplete")
+    };
+    let audit_reason = format!(
+        "full recovery bundle root {} and Wallet restore {}; reason_code={}; expected_count={}; imported_count={}",
+        recovery_response.status,
+        wallet_restore.status,
+        wallet_restore.reason_code,
+        wallet_restore.expected_count,
+        wallet_restore.imported_count,
+    );
     crate::auth::append_audit_event(
         &state.data_dir,
         audit_event(AuditEventInput {
-            event_type: "auth.full_recovery_bundle.imported",
+            event_type,
             principal_id: Some(recovery_response.principal_id.clone()),
-            proof_binding_id: context.proof_binding_id.clone(),
-            session_id: Some(context.session_id.clone()),
-            result: "ok",
-            reason: "full recovery bundle imported and included wallet keys restored",
+            proof_binding_id: audit_proof_binding_id,
+            session_id: Some(audit_session_id),
+            result,
+            reason: &audit_reason,
             occurred_at: crate::auth::now_ts(),
             ..AuditEventInput::default()
         }),
     )?;
-    Ok(json!({
-        "schema": FULL_RECOVERY_BUNDLE_IMPORT_RESPONSE_SCHEMA,
-        "principal_id": recovery_response.principal_id,
-        "localhost_root": recovery_response.localhost_root,
-        "status": recovery_response.status,
-        "previous_principal_id": recovery_response.previous_principal_id,
-        "previous_localhost_root": recovery_response.previous_localhost_root,
-        "home_token": recovery_response.home_token,
-        "system_token": recovery_response.system_token,
-        "wallet_recovery_key_count": imported_wallet_keys.len(),
-    }))
+    Ok(serde_json::to_value(FullRecoveryBundleImportResponseV2 {
+        schema: FULL_RECOVERY_BUNDLE_IMPORT_RESPONSE_SCHEMA,
+        principal_id: recovery_response.principal_id,
+        localhost_root: recovery_response.localhost_root,
+        status: recovery_response.status,
+        previous_principal_id: recovery_response.previous_principal_id,
+        previous_localhost_root: recovery_response.previous_localhost_root,
+        home_token: recovery_response.home_token,
+        system_token: recovery_response.system_token,
+        wallet_restore,
+    })?)
 }
 
 fn full_recovery_bundle_from_import_request(
@@ -1039,7 +1107,6 @@ fn full_recovery_bundle_from_import_request(
         anyhow::bail!("import exactly one full recovery bundle or package");
     }
     if let Some(bundle) = input.bundle.as_ref() {
-        validate_full_recovery_bundle(bundle)?;
         return Ok(bundle.clone());
     }
     let package = input
@@ -1103,51 +1170,189 @@ fn recovery_kit_get_or_create_for_principal(
     Ok(kit)
 }
 
-async fn wallet_recovery_keys_for_principal(
+async fn export_managed_recovery_set(
     state: &GatewayState,
-    principal_id: &str,
-) -> anyhow::Result<Vec<Value>> {
-    let accounts = wallet_provider_data(
-        state,
-        json!({
-            "op": "accounts",
-            "principal_id": principal_id,
-            "include_revoked": false,
-        }),
-    )
-    .await?;
-    let mut recovery_keys = Vec::new();
-    for account in accounts
-        .get("accounts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let proof_type = account
-            .get("proof_type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if proof_type != "managed_evm" && proof_type != "managed_btc_p2wpkh" {
-            continue;
-        }
-        let Some(account_id) = account.get("account_id").and_then(Value::as_str) else {
-            continue;
-        };
-        let mut key = wallet_provider_data(
-            state,
-            json!({
-                "op": "export_managed_secret",
-                "principal_id": principal_id,
-                "account_id": account_id,
-            }),
-        )
+    authority: &RuntimeWalletAuthority,
+) -> anyhow::Result<ManagedRecoverySetV1> {
+    let registry = state
+        .provider_registry
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("wallet provider unavailable"))?;
+    let response = RuntimeWalletAdapter::new(registry, authority)
+        .invoke(WalletProviderOperationV2::ExportManagedRecoverySet {})
         .await?;
-        if let Some(label) = account.get("label").and_then(Value::as_str) {
-            key["label"] = json!(label);
-        }
-        recovery_keys.push(key);
+    let data = match response.result {
+        WalletResultV2::Ok { data } => data,
+        WalletResultV2::Error { message, .. } => anyhow::bail!(message),
+    };
+    let recovery_set: ManagedRecoverySetV1 = serde_json::from_value(data)
+        .map_err(|err| anyhow::anyhow!("invalid managed recovery set response: {err}"))?;
+    recovery_set
+        .validate()
+        .map_err(|err| anyhow::anyhow!("invalid managed recovery set response: {err}"))?;
+    Ok(recovery_set)
+}
+
+fn full_bundle_wallet_recovery_keys(
+    recovery_set: ManagedRecoverySetV1,
+) -> anyhow::Result<Vec<Value>> {
+    recovery_set
+        .keys
+        .into_iter()
+        .map(|entry| {
+            let mut recovery_key = entry.recovery_key;
+            let object = recovery_key
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("managed recovery key must be an object"))?;
+            object.insert("account_id".to_string(), json!(entry.account_id));
+            if let Some(label) = entry.label {
+                object.insert("label".to_string(), json!(label));
+            }
+            Ok(recovery_key)
+        })
+        .collect()
+}
+
+fn managed_recovery_set_from_full_bundle(bundle: &Value) -> anyhow::Result<ManagedRecoverySetV1> {
+    let keys = bundle
+        .get("wallet_recovery_keys")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            anyhow::anyhow!("full recovery bundle wallet_recovery_keys must be an array")
+        })?
+        .iter()
+        .map(|value| {
+            let object = value.as_object().ok_or_else(|| {
+                anyhow::anyhow!("full recovery bundle Wallet recovery key must be an object")
+            })?;
+            let account_id = object
+                .get("account_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("full recovery bundle Wallet recovery key missing account_id")
+                })?
+                .to_string();
+            let label = match object.get("label") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(label)) => Some(label.clone()),
+                Some(_) => {
+                    anyhow::bail!("full recovery bundle Wallet recovery key label must be text")
+                }
+            };
+            let mut recovery_key = value.clone();
+            recovery_key
+                .as_object_mut()
+                .expect("Wallet recovery key object checked above")
+                .remove("label");
+            Ok(ManagedRecoveryKeyEntryV1 {
+                account_id,
+                recovery_key,
+                label,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    ManagedRecoverySetV1::new(keys).map_err(|err| {
+        anyhow::anyhow!("invalid managed recovery set in full recovery bundle: {err}")
+    })
+}
+
+fn replacement_wallet_authority(
+    data_dir: &std::path::Path,
+    request_headers: &HeaderMap,
+    verified_actor: &str,
+    expected_proof_binding_id: Option<&str>,
+    recovery_response: &RecoveryKitImportResponse,
+) -> anyhow::Result<RuntimeWalletAuthority> {
+    let token = match verified_actor {
+        HOME_CAPSULE_ID => recovery_response.home_token.as_deref(),
+        super::gateway::SYSTEM_CAPSULE_ID => recovery_response.system_token.as_deref(),
+        _ => None,
     }
-    Ok(recovery_keys)
+    .ok_or_else(|| anyhow::anyhow!("recovery response missing replacement shell token"))?;
+    let mut headers = request_headers.clone();
+    headers.insert("x-elastos-home-token", HeaderValue::from_str(token)?);
+    let authority = require_runtime_wallet_authority(data_dir, &headers, &[verified_actor])?;
+    let verified = authority.verified_context();
+    if verified.actor() != verified_actor
+        || verified.principal_id() != recovery_response.principal_id
+        || verified.proof_binding_id() != expected_proof_binding_id
+    {
+        anyhow::bail!("replacement shell token Wallet authority binding mismatch");
+    }
+    Ok(authority)
+}
+
+async fn restore_managed_recovery_set(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    recovery_set: ManagedRecoverySetV1,
+) -> FullRecoveryWalletRestoreOutcomeV2 {
+    let expected_count = recovery_set.keys.len();
+    let Some(registry) = state.provider_registry.as_ref() else {
+        return incomplete_wallet_restore(
+            expected_count,
+            WALLET_RESTORE_REASON_PROVIDER_UNAVAILABLE,
+        );
+    };
+    let response = match RuntimeWalletAdapter::new(registry, authority)
+        .invoke(WalletProviderOperationV2::ImportManagedRecoverySet { recovery_set })
+        .await
+    {
+        Ok(response) => response,
+        Err(err) => {
+            let reason_code = if wallet_adapter_error_is_invalid_response(&err) {
+                WALLET_RESTORE_REASON_PROVIDER_INVALID_RESPONSE
+            } else {
+                WALLET_RESTORE_REASON_PROVIDER_UNAVAILABLE
+            };
+            return incomplete_wallet_restore(expected_count, reason_code);
+        }
+    };
+    let data = match response.result {
+        WalletResultV2::Ok { data } => data,
+        WalletResultV2::Error { .. } => {
+            return incomplete_wallet_restore(
+                expected_count,
+                WALLET_RESTORE_REASON_PROVIDER_REJECTED,
+            )
+        }
+    };
+    let response_is_complete = data.get("imported").and_then(Value::as_bool) == Some(true)
+        && data.get("account_count").and_then(Value::as_u64) == u64::try_from(expected_count).ok()
+        && data
+            .get("accounts")
+            .and_then(Value::as_array)
+            .is_some_and(|accounts| accounts.len() == expected_count);
+    if !response_is_complete {
+        return incomplete_wallet_restore(
+            expected_count,
+            WALLET_RESTORE_REASON_PROVIDER_INVALID_RESPONSE,
+        );
+    }
+    FullRecoveryWalletRestoreOutcomeV2 {
+        status: WALLET_RESTORE_COMPLETE,
+        expected_count,
+        imported_count: expected_count,
+        reason_code: WALLET_RESTORE_REASON_NONE,
+    }
+}
+
+fn incomplete_wallet_restore(
+    expected_count: usize,
+    reason_code: &'static str,
+) -> FullRecoveryWalletRestoreOutcomeV2 {
+    FullRecoveryWalletRestoreOutcomeV2 {
+        status: WALLET_RESTORE_INCOMPLETE,
+        expected_count,
+        imported_count: 0,
+        reason_code,
+    }
+}
+
+fn wallet_adapter_error_is_invalid_response(err: &anyhow::Error) -> bool {
+    let message = err.to_string();
+    message.contains("response is missing")
+        || message.contains("invalid Wallet provider v2 response")
 }
 
 fn password_protected_full_recovery_bundle(
@@ -1237,7 +1442,6 @@ fn full_recovery_bundle_from_password_package(
         )
         .map_err(|_| anyhow::anyhow!("invalid full recovery bundle password or ciphertext"))?;
     let bundle: Value = serde_json::from_slice(&plaintext)?;
-    validate_full_recovery_bundle(&bundle)?;
     if full_bundle_str(&bundle, "principal_id")? != principal_id
         || full_bundle_str(&bundle, "localhost_root")? != localhost_root
         || full_bundle_str(&bundle, "bundle_id")? != bundle_id

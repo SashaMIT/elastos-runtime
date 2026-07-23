@@ -106,9 +106,11 @@ use gateway_inbox::*;
 use gateway_inspect_actions::*;
 use gateway_marketplace::*;
 pub(super) use gateway_passkey_step_up::consume_passkey_step_up_token;
-#[cfg(test)]
-pub(crate) use gateway_passkey_step_up::issue_passkey_step_up_token_for_test;
 use gateway_passkey_step_up::*;
+#[cfg(test)]
+pub(crate) use gateway_passkey_step_up::{
+    issue_passkey_step_up_token_at_for_test, issue_passkey_step_up_token_for_test,
+};
 use gateway_provider_proxy::*;
 use gateway_room::*;
 pub(crate) use gateway_room::{
