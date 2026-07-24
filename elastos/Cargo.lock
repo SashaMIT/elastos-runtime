@@ -1704,6 +1704,7 @@ dependencies = [
  "elastos-runtime",
  "elastos-storage",
  "elastos-tls",
+ "elastos-wallet-contract",
  "flate2",
  "futures-lite",
  "getrandom 0.2.17",
