@@ -1859,18 +1859,21 @@ async function exportFullRecoveryBundle(status) {
     principal_id: readText(status.principal_id),
     localhost_root: readText(status.localhost_root),
     label: "Recovery Kit",
+    download_password: downloadPassword || null,
   };
-  const homeToken = await requestFreshPasskeyHomeToken(
+  const stepUpToken = await requestPasskeyStepUp(
     "auth.full-recovery-bundle.export",
     intent,
   );
   return fetchJson("/api/auth/recovery/full-export", {
     method: "POST",
-    headers: shellHeaders({ "content-type": "application/json" }, homeToken),
+    headers: shellHeaders({ "content-type": "application/json" }),
     body: JSON.stringify({
       schema: "elastos.full-recovery-bundle.export.request/v1",
-      ...intent,
-      home_token: homeToken,
+      principal_id: intent.principal_id,
+      localhost_root: intent.localhost_root,
+      label: intent.label,
+      step_up_token: stepUpToken,
       ...(downloadPassword ? { download_password: downloadPassword } : {}),
     }),
   });
@@ -2453,11 +2456,11 @@ function readLaunchToken() {
   return new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "";
 }
 
-async function requestFreshPasskeyHomeToken(operation, request) {
-  return requestHomePasskeyAuthority(apiHomeToken, homeParentOrigin, operation, request);
+async function requestPasskeyStepUp(operation, request) {
+  return requestHomePasskeyStepUp(apiHomeToken, homeParentOrigin, operation, request);
 }
 
-function requestHomePasskeyAuthority(homeToken, parentOrigin, operation, request) {
+function requestHomePasskeyStepUp(homeToken, parentOrigin, operation, request) {
   if (!homeToken || window.top === window || !parentOrigin) {
     return Promise.reject(new Error("Open System from Home to verify your passkey."));
   }
@@ -2473,21 +2476,31 @@ function requestHomePasskeyAuthority(homeToken, parentOrigin, operation, request
         return;
       }
       const result = event.data && typeof event.data === "object" ? event.data : null;
-      if (result?.type !== "home:passkey-authority-result" || result.requestId !== requestId) {
+      if (
+        result?.type !== "elastos.home.passkey-step-up.result/v1"
+        || result.requestId !== requestId
+      ) {
         return;
       }
       window.clearTimeout(timeout);
       window.removeEventListener("message", onResult);
-      const freshToken = readText(result.homeToken);
-      if (freshToken) {
-        resolve(freshToken);
+      const stepUpToken = readText(result.stepUpToken);
+      const expectedKeys = stepUpToken
+        ? ["type", "requestId", "stepUpToken"]
+        : ["type", "requestId", "error"];
+      if (!hasExactKeys(result, expectedKeys)) {
+        reject(new Error("Passkey verification returned an invalid result."));
+        return;
+      }
+      if (stepUpToken) {
+        resolve(stepUpToken);
         return;
       }
       reject(new Error(readText(result.error) || "Passkey verification failed."));
     };
     window.addEventListener("message", onResult);
     window.top.postMessage({
-      type: "home:request-passkey-authority",
+      type: "elastos.home.passkey-step-up.request/v1",
       requestId,
       homeToken,
       operation,
@@ -2496,11 +2509,18 @@ function requestHomePasskeyAuthority(homeToken, parentOrigin, operation, request
   });
 }
 
-function shellHeaders(extra, authorityToken = apiHomeToken) {
+function shellHeaders(extra) {
   return Object.assign(
-    authorityToken.length > 0 ? { "x-elastos-home-token": authorityToken } : {},
+    apiHomeToken.length > 0 ? { "x-elastos-home-token": apiHomeToken } : {},
     extra || {},
   );
+}
+
+function hasExactKeys(value, expectedKeys) {
+  const actual = Object.keys(value).sort();
+  const expected = [...expectedKeys].sort();
+  return actual.length === expected.length
+    && actual.every((key, index) => key === expected[index]);
 }
 
 function readText(value) {

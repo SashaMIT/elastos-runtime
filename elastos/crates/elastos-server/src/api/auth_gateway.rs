@@ -32,10 +32,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::gateway::{
-    consume_fresh_passkey_home_token, home_session_cookie_header_for_token,
+    consume_passkey_step_up_token, home_session_cookie_header_for_token,
     is_wallet_connector_capsule_id, issue_home_launch_token_for_auth_grant,
-    require_runtime_wallet_authority, GatewayState, RuntimeWalletAdapter, RuntimeWalletAuthority,
-    HOME_CAPSULE_ID, WALLET_LINK_CAPSULE_IDS,
+    require_home_launch_token_binding, require_runtime_wallet_authority, GatewayState,
+    RuntimeWalletAdapter, RuntimeWalletAuthority, HOME_CAPSULE_ID, WALLET_LINK_CAPSULE_IDS,
 };
 
 const AUTH_SESSION_TTL_SECS: u64 = 12 * 60 * 60;
@@ -220,7 +220,7 @@ pub struct FullRecoveryBundleExportRequest {
     pub localhost_root: String,
     #[serde(default)]
     pub label: Option<String>,
-    pub home_token: String,
+    pub step_up_token: String,
     #[serde(default)]
     pub download_password: Option<String>,
 }
@@ -852,18 +852,26 @@ async fn full_recovery_bundle_export_inner(
     if input.schema != FULL_RECOVERY_BUNDLE_EXPORT_REQUEST_SCHEMA {
         anyhow::bail!("unsupported full recovery bundle export request schema");
     }
-    let (app, context) = require_auth_home_or_system_app_context(state, headers)?;
-    consume_fresh_passkey_home_token(
+    let launch = require_home_launch_token_binding(
         &state.data_dir,
-        &input.home_token,
-        &context,
-        &app,
+        headers,
+        &[HOME_CAPSULE_ID, super::gateway::SYSTEM_CAPSULE_ID],
+    )?;
+    if launch.context.proof_binding_id.is_none() {
+        anyhow::bail!("missing proof-bound auth session");
+    }
+    let context = launch.context.clone();
+    consume_passkey_step_up_token(
+        &state.data_dir,
+        &input.step_up_token,
+        &launch,
         180,
         "auth.full-recovery-bundle.export",
         &serde_json::json!({
             "principal_id": input.principal_id,
             "localhost_root": input.localhost_root,
             "label": input.label,
+            "download_password": input.download_password,
         }),
     )?;
     let principal = require_active_passkey_principal_for_context(state, &context)?;
@@ -1850,21 +1858,6 @@ fn require_auth_home_or_system_context(
         anyhow::bail!("missing proof-bound auth session");
     }
     Ok(context)
-}
-
-fn require_auth_home_or_system_app_context(
-    state: &GatewayState,
-    headers: &HeaderMap,
-) -> anyhow::Result<(String, super::gateway::HomeLaunchTokenContext)> {
-    let (app, context) = super::gateway::require_home_launch_token_for_any_app_context(
-        &state.data_dir,
-        headers,
-        &[HOME_CAPSULE_ID, super::gateway::SYSTEM_CAPSULE_ID],
-    )?;
-    if context.proof_binding_id.is_none() {
-        anyhow::bail!("missing proof-bound auth session");
-    }
-    Ok((app, context))
 }
 
 struct WalletLinkContext {

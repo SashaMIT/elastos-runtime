@@ -476,14 +476,14 @@ async fn test_wallet_app_can_delete_managed_account() {
                 .uri(format!("/api/apps/wallet/wallet/accounts/{encoded}"))
                 .header("x-elastos-home-token", token.clone())
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"home_token":""}"#))
+                .body(Body::from(r#"{"step_up_token":""}"#))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(missing_fresh.status(), StatusCode::FORBIDDEN);
 
-    let delete_token = intent_token_for_app_context(
+    let delete_token = step_up_token_for_app_context(
         dir.path(),
         WALLET_CAPSULE_ID,
         &token,
@@ -499,7 +499,7 @@ async fn test_wallet_app_can_delete_managed_account() {
                 .header("x-elastos-home-token", token.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(format!(
-                    r#"{{"home_token":"{}"}}"#,
+                    r#"{{"step_up_token":"{}"}}"#,
                     delete_token
                 )))
                 .unwrap(),
@@ -624,7 +624,7 @@ async fn test_wallet_app_can_rename_account() {
 }
 
 #[tokio::test]
-async fn test_wallet_recovery_key_requires_fresh_passkey_home_token() {
+async fn test_wallet_recovery_key_requires_passkey_step_up() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
     let wallet_token = app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &authority);
@@ -671,7 +671,7 @@ async fn test_wallet_recovery_key_requires_fresh_passkey_home_token() {
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "home_token": home_app_token(dir.path()),
+                        "step_up_token": home_app_token(dir.path()),
                     }))
                     .unwrap(),
                 ))
@@ -682,10 +682,12 @@ async fn test_wallet_recovery_key_requires_fresh_passkey_home_token() {
     assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
 
     let fresh_authority = passkey_authority(dir.path());
-    let export_token = intent_token_for_authority_context(
+    let fresh_wallet_token =
+        app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &fresh_authority);
+    let mismatched_export_token = step_up_token_for_app_context(
         dir.path(),
         WALLET_CAPSULE_ID,
-        &fresh_authority,
+        &fresh_wallet_token,
         "wallet.recovery-key.export",
         &json!({ "account_id": account_id }),
     );
@@ -701,7 +703,7 @@ async fn test_wallet_recovery_key_requires_fresh_passkey_home_token() {
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "home_token": export_token.clone(),
+                        "step_up_token": mismatched_export_token,
                     }))
                     .unwrap(),
                 ))
@@ -711,6 +713,13 @@ async fn test_wallet_recovery_key_requires_fresh_passkey_home_token() {
         .unwrap();
     assert_eq!(mismatched.status(), StatusCode::FORBIDDEN);
 
+    let export_token = step_up_token_for_app_context(
+        dir.path(),
+        WALLET_CAPSULE_ID,
+        &wallet_token,
+        "wallet.recovery-key.export",
+        &json!({ "account_id": account_id }),
+    );
     let exported = app
         .oneshot(
             test_browser_request("localhost:61180", "null")
@@ -718,11 +727,11 @@ async fn test_wallet_recovery_key_requires_fresh_passkey_home_token() {
                 .uri(format!(
                     "/api/apps/wallet/wallet/accounts/{encoded}/recovery-key"
                 ))
-                .header("x-elastos-home-token", export_token.clone())
+                .header("x-elastos-home-token", wallet_token)
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "home_token": export_token,
+                        "step_up_token": export_token,
                     }))
                     .unwrap(),
                 ))
@@ -744,7 +753,7 @@ async fn test_wallet_recovery_key_requires_fresh_passkey_home_token() {
 }
 
 #[tokio::test]
-async fn test_wallet_recovery_key_import_requires_fresh_passkey_home_token() {
+async fn test_wallet_recovery_key_import_requires_passkey_step_up() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
     let wallet_token = app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &authority);
@@ -772,7 +781,7 @@ async fn test_wallet_recovery_key_import_requires_fresh_passkey_home_token() {
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "home_token": home_app_token(dir.path()),
+                        "step_up_token": home_app_token(dir.path()),
                         "recovery_key": recovery_key.clone(),
                         "label": "Recovered Base",
                     }))
@@ -788,7 +797,7 @@ async fn test_wallet_recovery_key_import_requires_fresh_passkey_home_token() {
         "recovery_key": recovery_key,
         "label": "Recovered Base",
     });
-    let import_token = intent_token_for_app_context(
+    let import_token = step_up_token_for_app_context(
         dir.path(),
         WALLET_CAPSULE_ID,
         &wallet_token,
@@ -804,7 +813,7 @@ async fn test_wallet_recovery_key_import_requires_fresh_passkey_home_token() {
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "home_token": import_token,
+                        "step_up_token": import_token,
                         "recovery_key": import_intent["recovery_key"],
                         "label": import_intent["label"],
                     }))

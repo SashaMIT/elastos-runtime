@@ -49,11 +49,12 @@ async fn test_full_recovery_bundle_prevents_admin_exporting_guest_root() {
         "principal_id": guest.principal_id,
         "localhost_root": guest_principal.localhost_root,
         "label": "Guest root",
+        "download_password": null,
     });
-    let fresh_token = intent_token_for_authority_context(
+    let fresh_token = step_up_token_for_app_context(
         dir.path(),
         SYSTEM_CAPSULE_ID,
-        &admin,
+        &admin.system_token,
         "auth.full-recovery-bundle.export",
         &intent,
     );
@@ -71,7 +72,7 @@ async fn test_full_recovery_bundle_prevents_admin_exporting_guest_root() {
                         "principal_id": intent["principal_id"],
                         "localhost_root": intent["localhost_root"],
                         "label": intent["label"],
-                        "home_token": fresh_token,
+                        "step_up_token": fresh_token,
                     })
                     .to_string(),
                 ))
@@ -131,11 +132,12 @@ async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
         "principal_id": authority.principal_id,
         "localhost_root": principal.localhost_root,
         "label": "Everything",
+        "download_password": "test password",
     });
-    let fresh_token = intent_token_for_authority_context(
+    let fresh_token = step_up_token_for_app_context(
         dir.path(),
         SYSTEM_CAPSULE_ID,
-        &authority,
+        &authority.system_token,
         "auth.full-recovery-bundle.export",
         &export_intent,
     );
@@ -153,7 +155,7 @@ async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
                         "principal_id": export_intent["principal_id"],
                         "localhost_root": export_intent["localhost_root"],
                         "label": export_intent["label"],
-                        "home_token": fresh_token,
+                        "step_up_token": fresh_token,
                         "download_password": "test password"
                     })
                     .to_string(),
@@ -180,7 +182,7 @@ async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
     );
     assert!(!export_json.to_string().contains("private_key_hex"));
 
-    let delete_token = intent_token_for_app_context(
+    let delete_token = step_up_token_for_app_context(
         dir.path(),
         WALLET_CAPSULE_ID,
         &wallet_token,
@@ -196,7 +198,7 @@ async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
                 .header("x-elastos-home-token", wallet_token.as_str())
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({ "home_token": delete_token }).to_string(),
+                    json!({ "step_up_token": delete_token }).to_string(),
                 ))
                 .unwrap(),
         )
@@ -298,11 +300,12 @@ async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey()
         "principal_id": original.principal_id,
         "localhost_root": original_principal.localhost_root,
         "label": "Everything",
+        "download_password": "test password",
     });
-    let fresh_token = intent_token_for_authority_context(
+    let fresh_token = step_up_token_for_app_context(
         dir.path(),
         SYSTEM_CAPSULE_ID,
-        &original,
+        &original.system_token,
         "auth.full-recovery-bundle.export",
         &export_intent,
     );
@@ -320,7 +323,7 @@ async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey()
                         "principal_id": export_intent["principal_id"],
                         "localhost_root": export_intent["localhost_root"],
                         "label": export_intent["label"],
-                        "home_token": fresh_token,
+                        "step_up_token": fresh_token,
                         "download_password": "test password"
                     })
                     .to_string(),
