@@ -3042,6 +3042,7 @@ fn wallet_connector_id_for_wallet_link(app: &str) -> anyhow::Result<&str> {
     anyhow::bail!("wallet linking requires a dedicated wallet connector capsule")
 }
 
+#[cfg(test)]
 pub(crate) async fn wallet_provider_data(
     state: &GatewayState,
     request: Value,
