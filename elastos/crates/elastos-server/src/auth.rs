@@ -52,9 +52,17 @@ const PRINCIPAL_ROOT_OBJECT_SCHEMA: &str = "elastos.principal-root.object/v1";
 pub const PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED: &str =
     "protected principal-root object is not encrypted";
 const PRINCIPAL_ROOT_OBJECT_AAD_DOMAIN: &str = "elastos.principal-root.object.v1";
+pub const PRINCIPAL_ROOT_MIGRATION_REQUIRED_SCHEMA: &str =
+    "elastos.principal-root.migration-required/v1";
+const MAX_PRINCIPAL_ROOT_INVENTORY_DECLARATIONS: usize = 128;
+const MAX_PRINCIPAL_ROOT_INVENTORY_OBJECTS: usize = 1024;
+const MAX_PRINCIPAL_ROOT_INVENTORY_DEPTH: usize = 16;
+const MAX_MIGRATION_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MIGRATION_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
 static AUTH_STATE_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static AUDIT_CHAIN_ACTIVATION_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static PRINCIPAL_ROOT_OBJECT_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +114,10 @@ fn audit_chain_activation_mutation_lock() -> &'static Mutex<()> {
     AUDIT_CHAIN_ACTIVATION_MUTATION_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+fn principal_root_object_mutation_lock() -> &'static Mutex<()> {
+    PRINCIPAL_ROOT_OBJECT_MUTATION_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrincipalRootObjectEnvelopeV1 {
@@ -118,6 +130,55 @@ struct PrincipalRootObjectEnvelopeV1 {
     nonce: String,
     ciphertext: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PrincipalRootProtectedObjectDeclarationV1 {
+    Exact { object_uri: String },
+    Root { root_uri: String },
+}
+
+impl PrincipalRootProtectedObjectDeclarationV1 {
+    pub fn exact(object_uri: impl Into<String>) -> Self {
+        Self::Exact {
+            object_uri: object_uri.into(),
+        }
+    }
+
+    pub fn root(root_uri: impl Into<String>) -> Self {
+        Self::Root {
+            root_uri: root_uri.into(),
+        }
+    }
+
+    pub fn uri(&self) -> &str {
+        match self {
+            Self::Exact { object_uri } => object_uri,
+            Self::Root { root_uri } => root_uri,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PrincipalRootMigrationRequiredV1 {
+    pub schema: String,
+    pub status: String,
+    pub code: String,
+    pub principal_id: String,
+    pub localhost_root: String,
+    pub plaintext_object_count: usize,
+}
+
+impl std::fmt::Display for PrincipalRootMigrationRequiredV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "principal-root migration required for {} declared plaintext object(s)",
+            self.plaintext_object_count
+        )
+    }
+}
+
+impl std::error::Error for PrincipalRootMigrationRequiredV1 {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredAuthChallenge {
@@ -1069,6 +1130,118 @@ pub fn load_principal_root_protection(
     Ok(Some(protection))
 }
 
+#[derive(Debug)]
+pub struct PrincipalRootProtectionActivationGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PrincipalRootProtectionInspection {
+    pub protection: Option<PrincipalRootProtectionV1>,
+    pub declared_object_count: usize,
+    pub encrypted_object_count: usize,
+    pub plaintext_object_count: usize,
+}
+
+pub fn begin_declarative_principal_root_protection_activation(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+    inventory: &[PrincipalRootProtectedObjectDeclarationV1],
+) -> anyhow::Result<PrincipalRootProtectionActivationGuard> {
+    validate_principal_root_object_binding(principal_id, localhost_root, localhost_root)?;
+    let guard = principal_root_object_mutation_lock()
+        .lock()
+        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
+    let protection = load_principal_root_protection(data_dir, principal_id, localhost_root)?;
+    let classified = classify_declared_principal_root_objects(
+        data_dir,
+        principal_id,
+        localhost_root,
+        inventory,
+    )?;
+    verify_classified_principal_root_objects_with_stored_protection(
+        data_dir,
+        protection.as_ref(),
+        &classified,
+    )?;
+    require_no_declared_principal_root_plaintext(
+        principal_id,
+        localhost_root,
+        classified.plaintext_object_count,
+    )?;
+    Ok(PrincipalRootProtectionActivationGuard { _guard: guard })
+}
+
+pub(crate) fn begin_declarative_principal_root_protection_activation_with_candidate(
+    data_dir: &Path,
+    candidate: &PrincipalRootProtectionV1,
+    data_key: &[u8; 32],
+    inventory: &[PrincipalRootProtectedObjectDeclarationV1],
+) -> anyhow::Result<PrincipalRootProtectionActivationGuard> {
+    validate_principal_root_protection(candidate).map_err(anyhow::Error::msg)?;
+    validate_principal_root_object_binding(
+        &candidate.principal_id,
+        &candidate.localhost_root,
+        &candidate.localhost_root,
+    )?;
+    if principal_data_key_id(data_key) != candidate.data_key_id {
+        anyhow::bail!("candidate principal-root protection data key binding mismatch");
+    }
+    let guard = principal_root_object_mutation_lock()
+        .lock()
+        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
+    let classified = classify_declared_principal_root_objects(
+        data_dir,
+        &candidate.principal_id,
+        &candidate.localhost_root,
+        inventory,
+    )?;
+    require_no_declared_principal_root_plaintext(
+        &candidate.principal_id,
+        &candidate.localhost_root,
+        classified.plaintext_object_count,
+    )?;
+    verify_classified_principal_root_object_envelopes(
+        &classified,
+        &candidate.principal_id,
+        &candidate.localhost_root,
+        &candidate.data_key_id,
+        data_key,
+    )?;
+    Ok(PrincipalRootProtectionActivationGuard { _guard: guard })
+}
+
+pub(crate) fn inspect_declarative_principal_root_protection(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+    inventory: &[PrincipalRootProtectedObjectDeclarationV1],
+) -> anyhow::Result<PrincipalRootProtectionInspection> {
+    validate_principal_root_object_binding(principal_id, localhost_root, localhost_root)?;
+    let _guard = principal_root_object_mutation_lock()
+        .lock()
+        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
+    let protection = load_principal_root_protection(data_dir, principal_id, localhost_root)?;
+    let classified = classify_declared_principal_root_objects(
+        data_dir,
+        principal_id,
+        localhost_root,
+        inventory,
+    )?;
+    verify_classified_principal_root_objects_with_stored_protection(
+        data_dir,
+        protection.as_ref(),
+        &classified,
+    )?;
+    Ok(PrincipalRootProtectionInspection {
+        protection,
+        declared_object_count: classified.declared_object_count,
+        encrypted_object_count: classified.envelopes.len(),
+        plaintext_object_count: classified.plaintext_object_count,
+    })
+}
+
 pub fn read_principal_root_object(
     data_dir: &Path,
     principal_id: &str,
@@ -1077,6 +1250,9 @@ pub fn read_principal_root_object(
     path: &Path,
 ) -> anyhow::Result<Vec<u8>> {
     validate_principal_root_object_binding(principal_id, localhost_root, object_uri)?;
+    let _guard = principal_root_object_mutation_lock()
+        .lock()
+        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
     let bytes = std::fs::read(path).with_context(|| format!("failed to read {path:?}"))?;
     let Some(protection) = load_principal_root_protection(data_dir, principal_id, localhost_root)?
     else {
@@ -1117,9 +1293,11 @@ pub fn write_principal_root_object(
     plaintext: &[u8],
 ) -> anyhow::Result<()> {
     validate_principal_root_object_binding(principal_id, localhost_root, object_uri)?;
-    let bytes = if let Some(protection) =
-        load_principal_root_protection(data_dir, principal_id, localhost_root)?
-    {
+    let _guard = principal_root_object_mutation_lock()
+        .lock()
+        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
+    let protection = load_principal_root_protection(data_dir, principal_id, localhost_root)?;
+    let bytes = if let Some(protection) = protection {
         let data_key = principal_root_data_key_from_protection(data_dir, &protection)?;
         let mut nonce = [0u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
@@ -2189,6 +2367,286 @@ fn validate_principal_root_object_binding(
     Ok(())
 }
 
+#[derive(Debug)]
+struct DeclaredPrincipalRootObject {
+    object_uri: String,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct ClassifiedDeclaredPrincipalRootObjects {
+    declared_object_count: usize,
+    plaintext_object_count: usize,
+    envelopes: Vec<(String, PrincipalRootObjectEnvelopeV1)>,
+}
+
+fn classify_declared_principal_root_objects(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+    inventory: &[PrincipalRootProtectedObjectDeclarationV1],
+) -> anyhow::Result<ClassifiedDeclaredPrincipalRootObjects> {
+    let declared =
+        collect_declared_principal_root_objects(data_dir, principal_id, localhost_root, inventory)?;
+    let declared_object_count = declared.len();
+    let mut plaintext_object_count = 0usize;
+    let mut envelopes = Vec::new();
+    for object in declared {
+        match serde_json::from_slice::<PrincipalRootObjectEnvelopeV1>(&object.bytes) {
+            Ok(envelope) => envelopes.push((object.object_uri, envelope)),
+            Err(_) if looks_like_principal_root_object_envelope(&object.bytes) => {
+                anyhow::bail!("declared principal-root object envelope is malformed");
+            }
+            Err(_) => plaintext_object_count = plaintext_object_count.saturating_add(1),
+        }
+    }
+    Ok(ClassifiedDeclaredPrincipalRootObjects {
+        declared_object_count,
+        plaintext_object_count,
+        envelopes,
+    })
+}
+
+fn require_no_declared_principal_root_plaintext(
+    principal_id: &str,
+    localhost_root: &str,
+    plaintext_object_count: usize,
+) -> anyhow::Result<()> {
+    if plaintext_object_count > 0 {
+        return Err(PrincipalRootMigrationRequiredV1 {
+            schema: PRINCIPAL_ROOT_MIGRATION_REQUIRED_SCHEMA.to_string(),
+            status: "migration_required".to_string(),
+            code: "declared_plaintext_objects".to_string(),
+            principal_id: principal_id.to_string(),
+            localhost_root: localhost_root.to_string(),
+            plaintext_object_count,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn verify_classified_principal_root_objects_with_stored_protection(
+    data_dir: &Path,
+    protection: Option<&PrincipalRootProtectionV1>,
+    classified: &ClassifiedDeclaredPrincipalRootObjects,
+) -> anyhow::Result<()> {
+    if classified.plaintext_object_count > 0 || classified.envelopes.is_empty() {
+        return Ok(());
+    }
+    let protection = protection.ok_or_else(|| {
+        anyhow!(
+            "an exact verified protection binding is required for declared encrypted principal-root objects"
+        )
+    })?;
+    let data_key = principal_root_data_key_from_protection(data_dir, protection)?;
+    verify_classified_principal_root_object_envelopes(
+        classified,
+        &protection.principal_id,
+        &protection.localhost_root,
+        &protection.data_key_id,
+        &data_key,
+    )
+}
+
+fn verify_classified_principal_root_object_envelopes(
+    classified: &ClassifiedDeclaredPrincipalRootObjects,
+    principal_id: &str,
+    localhost_root: &str,
+    data_key_id: &str,
+    data_key: &[u8; 32],
+) -> anyhow::Result<()> {
+    for (object_uri, envelope) in &classified.envelopes {
+        validate_principal_root_object_envelope(
+            envelope,
+            principal_id,
+            localhost_root,
+            data_key_id,
+            object_uri,
+        )
+        .context("declared principal-root object envelope binding is invalid")?;
+        let nonce = b64_url_decode(&envelope.nonce)
+            .context("declared principal-root object envelope nonce is invalid")?;
+        if nonce.len() != 12 {
+            anyhow::bail!("declared principal-root object envelope nonce must be 12 bytes");
+        }
+        let ciphertext = b64_url_decode(&envelope.ciphertext)
+            .context("declared principal-root object envelope ciphertext is invalid")?;
+        if ciphertext.is_empty() {
+            anyhow::bail!("declared principal-root object envelope ciphertext is empty");
+        }
+        decrypt_aes256_gcm_bytes_with_aad(
+            data_key,
+            &nonce,
+            &ciphertext,
+            principal_root_object_aad(envelope).as_bytes(),
+        )
+        .context("declared principal-root object envelope authentication failed")?;
+    }
+    Ok(())
+}
+
+fn looks_like_principal_root_object_envelope(bytes: &[u8]) -> bool {
+    if let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(bytes) {
+        return object
+            .get("schema")
+            .and_then(Value::as_str)
+            .is_some_and(|schema| schema.starts_with("elastos.principal-root.object/"))
+            || ["data_key_id", "nonce", "ciphertext"]
+                .iter()
+                .all(|field| object.contains_key(*field));
+    }
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        (text.contains("\"schema\"") && text.contains("elastos.principal-root.object/"))
+            || ["\"data_key_id\"", "\"nonce\"", "\"ciphertext\""]
+                .iter()
+                .all(|field| text.contains(field))
+    })
+}
+
+fn collect_declared_principal_root_objects(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+    inventory: &[PrincipalRootProtectedObjectDeclarationV1],
+) -> anyhow::Result<Vec<DeclaredPrincipalRootObject>> {
+    if inventory.len() > MAX_PRINCIPAL_ROOT_INVENTORY_DECLARATIONS {
+        anyhow::bail!("principal-root protected-object inventory exceeds its declaration bound");
+    }
+    let mut declared = std::collections::BTreeMap::<String, PathBuf>::new();
+    for declaration in inventory {
+        let uri = declaration.uri();
+        validate_principal_root_object_binding(principal_id, localhost_root, uri)?;
+        let path = rooted_localhost_fs_path(data_dir, uri)
+            .ok_or_else(|| anyhow!("declared principal-root object path is invalid"))?;
+        ensure_no_symlink_components(data_dir, &path)?;
+        match declaration {
+            PrincipalRootProtectedObjectDeclarationV1::Exact { object_uri } => {
+                let metadata = match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(err).context("failed to inspect declared principal-root object")
+                    }
+                };
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    anyhow::bail!(
+                        "declared principal-root object must be a regular non-symlink file"
+                    );
+                }
+                declared.insert(object_uri.clone(), path);
+            }
+            PrincipalRootProtectedObjectDeclarationV1::Root { root_uri } => {
+                collect_declared_principal_root_files(&path, root_uri, 0, &mut declared)?;
+            }
+        }
+        if declared.len() > MAX_PRINCIPAL_ROOT_INVENTORY_OBJECTS {
+            anyhow::bail!("principal-root protected-object inventory exceeds its object bound");
+        }
+    }
+
+    let mut objects = Vec::with_capacity(declared.len());
+    let mut total_bytes = 0u64;
+    for (object_uri, path) in declared {
+        let metadata = std::fs::symlink_metadata(&path)
+            .with_context(|| format!("failed to inspect declared object {path:?}"))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            anyhow::bail!("declared principal-root object must remain a regular non-symlink file");
+        }
+        if metadata.len() > MAX_MIGRATION_OBJECT_BYTES {
+            anyhow::bail!("declared principal-root object exceeds 16 MiB");
+        }
+        total_bytes = total_bytes
+            .checked_add(metadata.len())
+            .ok_or_else(|| anyhow!("declared principal-root object byte total overflow"))?;
+        if total_bytes > MAX_MIGRATION_TOTAL_BYTES {
+            anyhow::bail!("declared principal-root objects exceed 64 MiB");
+        }
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("failed to read declared object {path:?}"))?;
+        objects.push(DeclaredPrincipalRootObject { object_uri, bytes });
+    }
+    Ok(objects)
+}
+
+fn collect_declared_principal_root_files(
+    path: &Path,
+    root_uri: &str,
+    depth: usize,
+    declared: &mut std::collections::BTreeMap<String, PathBuf>,
+) -> anyhow::Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).context("failed to inspect declared principal-root root"),
+    };
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!("declared principal-root inventory rejects symlinks");
+    }
+    if metadata.is_file() {
+        declared.insert(root_uri.to_string(), path.to_path_buf());
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        anyhow::bail!("declared principal-root root must be a regular file or directory");
+    }
+    if depth >= MAX_PRINCIPAL_ROOT_INVENTORY_DEPTH {
+        anyhow::bail!("principal-root protected-object inventory exceeds its depth bound");
+    }
+
+    let mut entries = std::fs::read_dir(path)?
+        .collect::<Result<Vec<_>, _>>()
+        .context("failed to enumerate declared principal-root root")?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow!("declared principal-root object name must be UTF-8"))?;
+        let child_uri = format!("{root_uri}/{name}");
+        let child_path = entry.path();
+        let child_metadata = std::fs::symlink_metadata(&child_path)?;
+        if child_metadata.file_type().is_symlink() {
+            anyhow::bail!("declared principal-root inventory rejects symlinks");
+        }
+        if child_metadata.is_dir() {
+            collect_declared_principal_root_files(&child_path, &child_uri, depth + 1, declared)?;
+        } else if child_metadata.is_file() {
+            declared.insert(child_uri, child_path);
+        } else {
+            anyhow::bail!("declared principal-root inventory rejects special files");
+        }
+        if declared.len() > MAX_PRINCIPAL_ROOT_INVENTORY_OBJECTS {
+            anyhow::bail!("principal-root protected-object inventory exceeds its object bound");
+        }
+    }
+    Ok(())
+}
+
+fn is_bound_principal_root_object_envelope(
+    bytes: &[u8],
+    principal_id: &str,
+    localhost_root: &str,
+    object_uri: &str,
+) -> bool {
+    let Ok(envelope) = serde_json::from_slice::<PrincipalRootObjectEnvelopeV1>(bytes) else {
+        return false;
+    };
+    if validate_principal_root_object_envelope(
+        &envelope,
+        principal_id,
+        localhost_root,
+        &envelope.data_key_id,
+        object_uri,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    b64_url_decode(&envelope.nonce).is_ok_and(|nonce| nonce.len() == 12)
+        && b64_url_decode(&envelope.ciphertext).is_ok_and(|ciphertext| !ciphertext.is_empty())
+}
+
 fn validate_principal_root_object_envelope(
     envelope: &PrincipalRootObjectEnvelopeV1,
     principal_id: &str,
@@ -2282,6 +2740,27 @@ fn decrypt_aes256_gcm_bytes_with_aad(
             },
         )
         .map_err(|_| anyhow!("principal-root decrypt failed"))
+}
+
+fn ensure_no_symlink_components(data_dir: &Path, path: &Path) -> anyhow::Result<()> {
+    let relative = path
+        .strip_prefix(data_dir)
+        .map_err(|_| anyhow!("principal-root object path escapes the Runtime data root"))?;
+    let mut current = data_dir.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                anyhow::bail!("principal-root object path rejects symlink components")
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(error).context("failed to inspect principal-root object path")
+            }
+        }
+    }
+    Ok(())
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -3289,6 +3768,313 @@ mod tests {
         assert!(err
             .to_string()
             .contains("protected principal-root object is not encrypted"));
+    }
+
+    #[test]
+    fn root_protection_activation_rejects_untouched_declared_plaintext_without_mutation() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:gba-transition";
+        let localhost_root = principal_localhost_root(principal_id);
+        let object_uri = format!("{localhost_root}/.AppData/LocalHost/GBA/ucity/rom-id.sav");
+        let path = rooted_localhost_fs_path(data_dir.path(), &object_uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"existing uCity save").unwrap();
+        let inventory = [PrincipalRootProtectedObjectDeclarationV1::root(format!(
+            "{localhost_root}/.AppData/LocalHost/GBA"
+        ))];
+        let before = std::fs::read(
+            auth_state_path(data_dir.path())
+                .unwrap_or_else(|_| data_dir.path().join("missing-auth-state")),
+        )
+        .ok();
+
+        let err = begin_declarative_principal_root_protection_activation(
+            data_dir.path(),
+            principal_id,
+            &localhost_root,
+            &inventory,
+        )
+        .expect_err("untouched declared plaintext must block root protection");
+        let outcome = err
+            .downcast_ref::<PrincipalRootMigrationRequiredV1>()
+            .expect("typed migration-required outcome");
+
+        assert_eq!(outcome.schema, PRINCIPAL_ROOT_MIGRATION_REQUIRED_SCHEMA);
+        assert_eq!(outcome.code, "declared_plaintext_objects");
+        assert_eq!(outcome.plaintext_object_count, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing uCity save");
+        assert_eq!(
+            std::fs::read(auth_state_path(data_dir.path()).unwrap()).ok(),
+            before
+        );
+        assert!(
+            load_principal_root_protection(data_dir.path(), principal_id, &localhost_root)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn root_protection_activation_rejects_plaintext_despite_existing_protection() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:configured-plaintext";
+        let protection = store_test_principal_root_protection(data_dir.path(), principal_id);
+        let object_uri = format!("{}/Documents/plaintext.md", protection.localhost_root);
+        let path = rooted_localhost_fs_path(data_dir.path(), &object_uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"legacy plaintext").unwrap();
+        let before = std::fs::read(auth_state_path(data_dir.path()).unwrap()).unwrap();
+
+        let err = begin_declarative_principal_root_protection_activation(
+            data_dir.path(),
+            principal_id,
+            &protection.localhost_root,
+            &[PrincipalRootProtectedObjectDeclarationV1::exact(object_uri)],
+        )
+        .expect_err("a protection record must not excuse declared plaintext");
+        let outcome = err
+            .downcast_ref::<PrincipalRootMigrationRequiredV1>()
+            .expect("typed migration-required outcome");
+
+        assert_eq!(outcome.code, "declared_plaintext_objects");
+        assert_eq!(outcome.plaintext_object_count, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"legacy plaintext");
+        assert_eq!(
+            std::fs::read(auth_state_path(data_dir.path()).unwrap()).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn root_protection_activation_accepts_exact_retained_key_binding() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:retained-binding";
+        let protection = store_test_principal_root_protection(data_dir.path(), principal_id);
+        let object_uri = format!("{}/Documents/exact.md", protection.localhost_root);
+        let path = rooted_localhost_fs_path(data_dir.path(), &object_uri).unwrap();
+        write_principal_root_object(
+            data_dir.path(),
+            principal_id,
+            &protection.localhost_root,
+            &object_uri,
+            &path,
+            b"exact retained key",
+        )
+        .unwrap();
+
+        let _activation = begin_declarative_principal_root_protection_activation(
+            data_dir.path(),
+            principal_id,
+            &protection.localhost_root,
+            &[PrincipalRootProtectedObjectDeclarationV1::exact(object_uri)],
+        )
+        .expect("the exact retained protection must authenticate its envelope");
+    }
+
+    #[test]
+    fn root_protection_activation_rejects_substituted_data_key_binding() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:retained-key";
+        let protection = store_test_principal_root_protection(data_dir.path(), principal_id);
+        let other_data_dir = tempfile::tempdir().unwrap();
+        let other_protection =
+            store_test_principal_root_protection(other_data_dir.path(), "person:local:other-key");
+        let other_data_key =
+            principal_root_data_key_from_protection(other_data_dir.path(), &other_protection)
+                .unwrap();
+        let object_uri = format!("{}/Documents/substituted.md", protection.localhost_root);
+        let path = rooted_localhost_fs_path(data_dir.path(), &object_uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let encrypted = encrypt_principal_root_object_bytes(
+            principal_id,
+            &protection.localhost_root,
+            &object_uri,
+            &other_protection,
+            &other_data_key,
+            b"wrong key",
+        )
+        .unwrap();
+        std::fs::write(&path, &encrypted).unwrap();
+
+        let err = begin_declarative_principal_root_protection_activation(
+            data_dir.path(),
+            principal_id,
+            &protection.localhost_root,
+            &[PrincipalRootProtectedObjectDeclarationV1::exact(object_uri)],
+        )
+        .expect_err("a substituted data-key id must fail closed");
+
+        assert!(err.to_string().contains("envelope binding is invalid"));
+        assert_eq!(std::fs::read(path).unwrap(), encrypted);
+    }
+
+    #[test]
+    fn root_protection_activation_rejects_tampered_ciphertext() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:tampered-envelope";
+        let protection = store_test_principal_root_protection(data_dir.path(), principal_id);
+        let object_uri = format!("{}/Documents/tampered.md", protection.localhost_root);
+        let path = rooted_localhost_fs_path(data_dir.path(), &object_uri).unwrap();
+        write_principal_root_object(
+            data_dir.path(),
+            principal_id,
+            &protection.localhost_root,
+            &object_uri,
+            &path,
+            b"authenticated body",
+        )
+        .unwrap();
+        let mut envelope: PrincipalRootObjectEnvelopeV1 =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut ciphertext = b64_url_decode(&envelope.ciphertext).unwrap();
+        ciphertext[0] ^= 0x01;
+        envelope.ciphertext = b64_url(&ciphertext);
+        let tampered = serde_json::to_vec_pretty(&envelope).unwrap();
+        std::fs::write(&path, &tampered).unwrap();
+
+        let err = begin_declarative_principal_root_protection_activation(
+            data_dir.path(),
+            principal_id,
+            &protection.localhost_root,
+            &[PrincipalRootProtectedObjectDeclarationV1::exact(object_uri)],
+        )
+        .expect_err("tampered ciphertext must fail authentication");
+
+        assert!(err.to_string().contains("envelope authentication failed"));
+        assert_eq!(std::fs::read(path).unwrap(), tampered);
+    }
+
+    #[test]
+    fn root_protection_activation_rejects_malformed_envelope_distinctly() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:malformed-envelope";
+        let protection = store_test_principal_root_protection(data_dir.path(), principal_id);
+        let object_uri = format!("{}/Documents/malformed.json", protection.localhost_root);
+        let path = rooted_localhost_fs_path(data_dir.path(), &object_uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let malformed = format!(
+            "{{\"schema\":\"{PRINCIPAL_ROOT_OBJECT_SCHEMA}\",\"data_key_id\":\"{}\",\"nonce\":\"AAAAAAAAAAAAAAAA\",\"ciphertext\":",
+            protection.data_key_id
+        )
+        .into_bytes();
+        std::fs::write(&path, &malformed).unwrap();
+
+        let err = begin_declarative_principal_root_protection_activation(
+            data_dir.path(),
+            principal_id,
+            &protection.localhost_root,
+            &[PrincipalRootProtectedObjectDeclarationV1::exact(object_uri)],
+        )
+        .expect_err("a malformed envelope must not be classified as plaintext");
+
+        assert!(err.to_string().contains("envelope is malformed"));
+        assert!(err
+            .downcast_ref::<PrincipalRootMigrationRequiredV1>()
+            .is_none());
+        assert_eq!(std::fs::read(path).unwrap(), malformed);
+    }
+
+    #[test]
+    fn fresh_root_protection_rejects_preexisting_envelope_shaped_data() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:fresh-envelope";
+        let localhost_root = principal_localhost_root(principal_id);
+        let other_data_dir = tempfile::tempdir().unwrap();
+        let other_protection =
+            store_test_principal_root_protection(other_data_dir.path(), "person:local:source-key");
+        let other_data_key =
+            principal_root_data_key_from_protection(other_data_dir.path(), &other_protection)
+                .unwrap();
+        let object_uri = format!("{localhost_root}/Documents/envelope.json");
+        let path = rooted_localhost_fs_path(data_dir.path(), &object_uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let encrypted = encrypt_principal_root_object_bytes(
+            principal_id,
+            &localhost_root,
+            &object_uri,
+            &other_protection,
+            &other_data_key,
+            b"unbound encrypted body",
+        )
+        .unwrap();
+        std::fs::write(&path, &encrypted).unwrap();
+
+        let err = begin_declarative_principal_root_protection_activation(
+            data_dir.path(),
+            principal_id,
+            &localhost_root,
+            &[PrincipalRootProtectedObjectDeclarationV1::exact(object_uri)],
+        )
+        .expect_err("fresh activation requires an empty declared inventory");
+
+        assert!(err
+            .to_string()
+            .contains("exact verified protection binding is required"));
+        assert_eq!(std::fs::read(path).unwrap(), encrypted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declarative_inventory_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:inventory-symlink";
+        let localhost_root = principal_localhost_root(principal_id);
+        let root_uri = format!("{localhost_root}/.AppData/LocalHost/GBA");
+        let root_path = rooted_localhost_fs_path(data_dir.path(), &root_uri).unwrap();
+        std::fs::create_dir_all(&root_path).unwrap();
+        let outside = data_dir.path().join("outside.sav");
+        std::fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, root_path.join("linked.sav")).unwrap();
+        let error = begin_declarative_principal_root_protection_activation(
+            data_dir.path(),
+            principal_id,
+            &localhost_root,
+            &[PrincipalRootProtectedObjectDeclarationV1::root(root_uri)],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("rejects symlinks"));
+    }
+
+    #[test]
+    fn declarative_inventory_is_bounded() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:inventory-bound";
+        let localhost_root = principal_localhost_root(principal_id);
+        let inventory = (0..=MAX_PRINCIPAL_ROOT_INVENTORY_DECLARATIONS)
+            .map(|index| {
+                PrincipalRootProtectedObjectDeclarationV1::exact(format!(
+                    "{localhost_root}/Documents/{index}.txt"
+                ))
+            })
+            .collect::<Vec<_>>();
+        let error = begin_declarative_principal_root_protection_activation(
+            data_dir.path(),
+            principal_id,
+            &localhost_root,
+            &inventory,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("declaration bound"));
+
+        let deep_root_uri = format!("{localhost_root}/.AppData/Deep");
+        let mut deep_path = rooted_localhost_fs_path(data_dir.path(), &deep_root_uri).unwrap();
+        for index in 0..=MAX_PRINCIPAL_ROOT_INVENTORY_DEPTH {
+            deep_path.push(index.to_string());
+        }
+        std::fs::create_dir_all(&deep_path).unwrap();
+        std::fs::write(deep_path.join("object.bin"), b"deep").unwrap();
+        let error = begin_declarative_principal_root_protection_activation(
+            data_dir.path(),
+            principal_id,
+            &localhost_root,
+            &[PrincipalRootProtectedObjectDeclarationV1::root(
+                deep_root_uri,
+            )],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("depth bound"));
     }
 
     #[test]
