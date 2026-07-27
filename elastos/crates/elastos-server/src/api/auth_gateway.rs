@@ -913,7 +913,44 @@ async fn recovery_status_inner(
     })
 }
 
-fn principal_root_protected_object_inventory(
+pub fn verify_configured_principal_roots_ready(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    let declarations = configured_principal_root_upgrade_declarations(data_dir)?;
+    crate::auth::verify_declared_principal_roots_ready(data_dir, &declarations)
+}
+
+pub fn migrate_configured_principal_roots_offline(
+    data_dir: &std::path::Path,
+    backup_dir: &std::path::Path,
+) -> anyhow::Result<crate::auth::PrincipalRootUpgradeReceiptV1> {
+    crate::auth::migrate_declared_principal_roots_offline(data_dir, backup_dir, || {
+        configured_principal_root_upgrade_declarations(data_dir)
+    })
+}
+
+fn configured_principal_root_upgrade_declarations(
+    data_dir: &std::path::Path,
+) -> anyhow::Result<Vec<crate::auth::PrincipalRootUpgradeDeclarationV1>> {
+    let mut protections = crate::auth::load_auth_state(data_dir)?.principal_root_protections;
+    protections.sort_by(|left, right| {
+        (&left.principal_id, &left.localhost_root)
+            .cmp(&(&right.principal_id, &right.localhost_root))
+    });
+    Ok(protections
+        .into_iter()
+        .map(
+            |protection| crate::auth::PrincipalRootUpgradeDeclarationV1 {
+                inventory: principal_root_protected_object_inventory(
+                    data_dir,
+                    &protection.localhost_root,
+                ),
+                principal_id: protection.principal_id,
+                localhost_root: protection.localhost_root,
+            },
+        )
+        .collect())
+}
+
+pub(crate) fn principal_root_protected_object_inventory(
     data_dir: &std::path::Path,
     localhost_root: &str,
 ) -> Vec<crate::auth::PrincipalRootProtectedObjectDeclarationV1> {
@@ -4576,6 +4613,32 @@ mod tests {
         assert!(uris
             .iter()
             .all(|uri| { !uri.contains("/ProviderLogs") && !uri.contains("/.Runtime/Providers") }));
+    }
+
+    #[test]
+    fn configured_principal_root_readiness_rejects_declared_plaintext() {
+        let temp = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:startup-readiness";
+        let protection =
+            crate::auth::store_test_principal_root_protection(temp.path(), principal_id);
+        let object_uri = format!(
+            "{}/.AppData/LocalHost/GBA/ucity/legacy.sav",
+            protection.localhost_root
+        );
+        let object_path =
+            elastos_common::localhost::rooted_localhost_fs_path(temp.path(), &object_uri).unwrap();
+        std::fs::create_dir_all(object_path.parent().unwrap()).unwrap();
+        std::fs::write(&object_path, b"legacy save").unwrap();
+
+        let error = verify_configured_principal_roots_ready(temp.path())
+            .expect_err("Home readiness must reject declared plaintext");
+        let outcome = error
+            .downcast_ref::<crate::auth::PrincipalRootMigrationRequiredV1>()
+            .expect("typed migration-required readiness result");
+
+        assert_eq!(outcome.principal_id, principal_id);
+        assert_eq!(outcome.plaintext_object_count, 1);
+        assert_eq!(std::fs::read(object_path).unwrap(), b"legacy save");
     }
 
     #[tokio::test]

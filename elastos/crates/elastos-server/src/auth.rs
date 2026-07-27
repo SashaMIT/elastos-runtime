@@ -57,8 +57,11 @@ pub const PRINCIPAL_ROOT_MIGRATION_REQUIRED_SCHEMA: &str =
 pub const PRINCIPAL_ROOT_MIGRATION_PLAN_SCHEMA: &str = "elastos.principal-root.migration-plan/v1";
 pub const PRINCIPAL_ROOT_MIGRATION_RECEIPT_SCHEMA: &str =
     "elastos.principal-root.migration-receipt/v1";
+pub const PRINCIPAL_ROOT_UPGRADE_RECEIPT_SCHEMA: &str = "elastos.principal-root.upgrade-receipt/v1";
 const PRINCIPAL_ROOT_MIGRATION_JOURNAL_SCHEMA: &str = "elastos.principal-root.migration-journal/v1";
 const PRINCIPAL_ROOT_MIGRATION_JOURNAL_FILE: &str = "principal-root-migration-journal.json";
+const PRINCIPAL_ROOT_MIGRATION_RECEIPT_FILE: &str = "receipt.json";
+const PRINCIPAL_ROOT_UPGRADE_RECEIPT_FILE: &str = "upgrade-receipt.json";
 const MAX_PRINCIPAL_ROOT_INVENTORY_DECLARATIONS: usize = 128;
 const MAX_PRINCIPAL_ROOT_INVENTORY_OBJECTS: usize = 1024;
 const MAX_PRINCIPAL_ROOT_INVENTORY_DEPTH: usize = 16;
@@ -300,6 +303,22 @@ pub struct PrincipalRootMigrationObjectReceiptV1 {
     pub backup_sha256: String,
     pub encrypted_sha256: String,
     pub round_trip_verified: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrincipalRootUpgradeDeclarationV1 {
+    pub principal_id: String,
+    pub localhost_root: String,
+    pub inventory: Vec<PrincipalRootProtectedObjectDeclarationV1>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PrincipalRootUpgradeReceiptV1 {
+    pub schema: String,
+    pub status: String,
+    pub root_count: usize,
+    pub object_count: usize,
+    pub roots: Vec<PrincipalRootMigrationReceiptV1>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2562,6 +2581,7 @@ struct DeclaredPrincipalRootObject {
 struct ClassifiedDeclaredPrincipalRootObjects {
     declared_object_count: usize,
     plaintext_object_count: usize,
+    plaintext_objects: Vec<PrincipalRootMigrationSelectionV1>,
     envelopes: Vec<(String, PrincipalRootObjectEnvelopeV1)>,
 }
 
@@ -2575,6 +2595,7 @@ fn classify_declared_principal_root_objects(
         collect_declared_principal_root_objects(data_dir, principal_id, localhost_root, inventory)?;
     let declared_object_count = declared.len();
     let mut plaintext_object_count = 0usize;
+    let mut plaintext_objects = Vec::new();
     let mut envelopes = Vec::new();
     for object in declared {
         match serde_json::from_slice::<PrincipalRootObjectEnvelopeV1>(&object.bytes) {
@@ -2582,12 +2603,19 @@ fn classify_declared_principal_root_objects(
             Err(_) if looks_like_principal_root_object_envelope(&object.bytes) => {
                 anyhow::bail!("declared principal-root object envelope is malformed");
             }
-            Err(_) => plaintext_object_count = plaintext_object_count.saturating_add(1),
+            Err(_) => {
+                plaintext_object_count = plaintext_object_count.saturating_add(1);
+                plaintext_objects.push(PrincipalRootMigrationSelectionV1 {
+                    object_uri: object.object_uri,
+                    plaintext_sha256: sha256_label(&object.bytes),
+                });
+            }
         }
     }
     Ok(ClassifiedDeclaredPrincipalRootObjects {
         declared_object_count,
         plaintext_object_count,
+        plaintext_objects,
         envelopes,
     })
 }
@@ -2616,7 +2644,7 @@ fn verify_classified_principal_root_objects_with_stored_protection(
     protection: Option<&PrincipalRootProtectionV1>,
     classified: &ClassifiedDeclaredPrincipalRootObjects,
 ) -> anyhow::Result<()> {
-    if classified.plaintext_object_count > 0 || classified.envelopes.is_empty() {
+    if classified.envelopes.is_empty() {
         return Ok(());
     }
     let protection = protection.ok_or_else(|| {
@@ -2990,7 +3018,15 @@ fn migrate_principal_root_objects_offline_locked(
     let plan: PrincipalRootMigrationPlanV1 = serde_json::from_slice(&plan_bytes)
         .context("failed to decode principal-root migration plan")?;
     validate_principal_root_migration_plan(&plan)?;
+    migrate_principal_root_objects_plan_locked(data_dir, &plan, &plan_sha256, backup_dir)
+}
 
+fn migrate_principal_root_objects_plan_locked(
+    data_dir: &Path,
+    plan: &PrincipalRootMigrationPlanV1,
+    plan_sha256: &str,
+    backup_dir: &Path,
+) -> anyhow::Result<PrincipalRootMigrationReceiptV1> {
     let protection =
         load_principal_root_protection(data_dir, &plan.principal_id, &plan.localhost_root)?
             .ok_or_else(|| {
@@ -3090,7 +3126,7 @@ fn migrate_principal_root_objects_offline_locked(
     let mut journal = PrincipalRootMigrationJournalV1 {
         schema: PRINCIPAL_ROOT_MIGRATION_JOURNAL_SCHEMA.to_string(),
         phase: PrincipalRootMigrationJournalPhaseV1::Prepared,
-        plan_sha256: plan_sha256.clone(),
+        plan_sha256: plan_sha256.to_string(),
         principal_id: plan.principal_id.clone(),
         localhost_root: plan.localhost_root.clone(),
         data_key_id: protection.data_key_id.clone(),
@@ -3189,28 +3225,205 @@ fn migrate_principal_root_objects_offline_locked(
         PrincipalRootMigrationTestFault::JournalCommitted,
     )?;
 
-    let object_receipts = journal
-        .objects
-        .iter()
-        .map(|object| PrincipalRootMigrationObjectReceiptV1 {
-            object_uri_sha256: sha256_label(object.object_uri.as_bytes()),
-            plaintext_sha256: object.plaintext_sha256.clone(),
-            backup_sha256: object.backup_sha256.clone(),
-            encrypted_sha256: object.encrypted_sha256.clone(),
-            round_trip_verified: true,
-        })
-        .collect::<Vec<_>>();
+    let receipt = principal_root_migration_receipt_from_journal(&journal);
+    write_principal_root_migration_receipt(&journal, &receipt)?;
     cleanup_principal_root_migration_journal(data_dir, &journal)?;
-    Ok(PrincipalRootMigrationReceiptV1 {
-        schema: PRINCIPAL_ROOT_MIGRATION_RECEIPT_SCHEMA.to_string(),
+    Ok(receipt)
+}
+
+pub fn verify_declared_principal_roots_ready(
+    data_dir: &Path,
+    declarations: &[PrincipalRootUpgradeDeclarationV1],
+) -> anyhow::Result<()> {
+    let _object_guard = principal_root_object_mutation_lock()
+        .lock()
+        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
+    require_no_principal_root_migration_journal(data_dir)?;
+    let plans = preflight_declared_principal_root_upgrade(data_dir, declarations)?;
+    if let Some(plan) = plans.first() {
+        require_no_declared_principal_root_plaintext(
+            &plan.principal_id,
+            &plan.localhost_root,
+            plan.objects.len(),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn migrate_declared_principal_roots_offline<F>(
+    data_dir: &Path,
+    backup_dir: &Path,
+    declarations: F,
+) -> anyhow::Result<PrincipalRootUpgradeReceiptV1>
+where
+    F: FnOnce() -> anyhow::Result<Vec<PrincipalRootUpgradeDeclarationV1>>,
+{
+    if !data_dir.is_absolute() || !backup_dir.is_absolute() {
+        anyhow::bail!("principal-root upgrade data and backup paths must be absolute");
+    }
+    let expected_backup_parent = data_dir.join("backups");
+    if backup_dir.parent() != Some(expected_backup_parent.as_path()) {
+        anyhow::bail!("principal-root upgrade backup must be a direct child of data-dir/backups");
+    }
+    let _host_guard =
+        crate::host_lock::acquire_host_process_lock(data_dir, "principal-root-upgrade", "offline")?;
+    let _object_guard = principal_root_object_mutation_lock()
+        .lock()
+        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
+    let declarations = declarations()?;
+    if recover_principal_root_migration_journal(data_dir)? {
+        anyhow::bail!(
+            "recovered an incomplete principal-root migration; rerun the upgrade after reviewing the retained owner-only backup"
+        );
+    }
+
+    let plans = preflight_declared_principal_root_upgrade(data_dir, &declarations)?;
+    if plans.is_empty() {
+        return Ok(PrincipalRootUpgradeReceiptV1 {
+            schema: PRINCIPAL_ROOT_UPGRADE_RECEIPT_SCHEMA.to_string(),
+            status: "already_ready".to_string(),
+            root_count: 0,
+            object_count: 0,
+            roots: Vec::new(),
+        });
+    }
+    if backup_dir.exists() {
+        anyhow::bail!("principal-root upgrade backup directory must not already exist");
+    }
+    ensure_no_symlink_components(data_dir, backup_dir)?;
+    ensure_safe_backup_parent(&expected_backup_parent)?;
+    create_owner_only_dir(backup_dir)?;
+
+    let mut roots = Vec::with_capacity(plans.len());
+    for (index, plan) in plans.iter().enumerate() {
+        let plan_bytes = serde_json::to_vec_pretty(plan)?;
+        let plan_sha256 = sha256_label(&plan_bytes);
+        let root_backup_dir = backup_dir.join(format!("root-{index:03}"));
+        match migrate_principal_root_objects_plan_locked(
+            data_dir,
+            plan,
+            &plan_sha256,
+            &root_backup_dir,
+        ) {
+            Ok(receipt) => roots.push(receipt),
+            Err(error) => {
+                if let Err(recovery_error) = recover_principal_root_migration_journal(data_dir) {
+                    return Err(anyhow!(
+                        "{error}; principal-root upgrade recovery also failed: {recovery_error}"
+                    ));
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    let remaining = preflight_declared_principal_root_upgrade(data_dir, &declarations)?;
+    if !remaining.is_empty() {
+        anyhow::bail!("principal-root upgrade left declared plaintext objects");
+    }
+    let receipt = PrincipalRootUpgradeReceiptV1 {
+        schema: PRINCIPAL_ROOT_UPGRADE_RECEIPT_SCHEMA.to_string(),
         status: "migrated".to_string(),
-        plan_sha256,
-        principal_binding_sha256: sha256_label(
-            format!("{}\n{}", plan.principal_id, plan.localhost_root).as_bytes(),
-        ),
-        object_count: object_receipts.len(),
-        objects: object_receipts,
-    })
+        root_count: roots.len(),
+        object_count: roots.iter().map(|root| root.object_count).sum(),
+        roots,
+    };
+    let receipt_path = backup_dir.join(PRINCIPAL_ROOT_UPGRADE_RECEIPT_FILE);
+    write_owner_only_new_file(&receipt_path, &serde_json::to_vec_pretty(&receipt)?)?;
+    sync_parent_directory(&receipt_path)?;
+    Ok(receipt)
+}
+
+fn preflight_declared_principal_root_upgrade(
+    data_dir: &Path,
+    declarations: &[PrincipalRootUpgradeDeclarationV1],
+) -> anyhow::Result<Vec<PrincipalRootMigrationPlanV1>> {
+    let state = load_auth_state(data_dir)?;
+    let mut protections = std::collections::BTreeMap::new();
+    for protection in state.principal_root_protections {
+        validate_principal_root_protection(&protection).map_err(anyhow::Error::msg)?;
+        let key = (
+            protection.principal_id.clone(),
+            protection.localhost_root.clone(),
+        );
+        if protections.insert(key, protection).is_some() {
+            anyhow::bail!("configured principal-root protections contain a duplicate binding");
+        }
+    }
+    let mut declared = std::collections::BTreeMap::new();
+    for declaration in declarations {
+        let key = (
+            declaration.principal_id.clone(),
+            declaration.localhost_root.clone(),
+        );
+        if declared.insert(key, declaration).is_some() {
+            anyhow::bail!("principal-root upgrade declarations contain a duplicate binding");
+        }
+    }
+    if protections.keys().ne(declared.keys()) {
+        anyhow::bail!(
+            "principal-root upgrade declarations must exactly match configured protections"
+        );
+    }
+
+    let mut plans = Vec::new();
+    for (key, protection) in protections {
+        let declaration = declared
+            .get(&key)
+            .ok_or_else(|| anyhow!("principal-root upgrade declaration disappeared"))?;
+        let classified = classify_declared_principal_root_objects(
+            data_dir,
+            &declaration.principal_id,
+            &declaration.localhost_root,
+            &declaration.inventory,
+        )?;
+        verify_classified_principal_root_objects_with_stored_protection(
+            data_dir,
+            Some(&protection),
+            &classified,
+        )?;
+        if !classified.plaintext_objects.is_empty() {
+            let plan = PrincipalRootMigrationPlanV1 {
+                schema: PRINCIPAL_ROOT_MIGRATION_PLAN_SCHEMA.to_string(),
+                principal_id: declaration.principal_id.clone(),
+                localhost_root: declaration.localhost_root.clone(),
+                objects: classified.plaintext_objects,
+            };
+            validate_principal_root_migration_plan(&plan)?;
+            plans.push(plan);
+        }
+    }
+    Ok(plans)
+}
+
+fn require_no_principal_root_migration_journal(data_dir: &Path) -> anyhow::Result<()> {
+    let journal_path = principal_root_migration_journal_path(data_dir)?;
+    match std::fs::symlink_metadata(&journal_path) {
+        Ok(_) => {
+            anyhow::bail!(
+                "principal-root migration is incomplete; Home readiness is blocked until offline recovery completes"
+            )
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).context("failed to inspect the principal-root migration readiness journal")
+        }
+    }
+}
+
+fn ensure_safe_backup_parent(path: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                anyhow::bail!(
+                    "principal-root upgrade backup parent must be a non-symlink directory"
+                );
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => create_owner_only_dir(path),
+        Err(error) => Err(error).context("failed to inspect principal-root upgrade backup parent"),
+    }
 }
 
 fn validate_principal_root_migration_plan(
@@ -3428,15 +3641,106 @@ fn recover_principal_root_migration_journal(data_dir: &Path) -> anyhow::Result<b
                 verify_journal_encrypted_object(data_dir, &journal, object, &protection, &data_key)
                     .is_ok()
             });
-            if !retain_encrypted {
+            if retain_encrypted {
+                let receipt = principal_root_migration_receipt_from_journal(&journal);
+                write_principal_root_migration_receipt(&journal, &receipt)?;
+            } else {
                 for object in &journal.objects {
                     restore_journal_plaintext_object(data_dir, &journal, object)?;
                 }
+                remove_principal_root_migration_receipt(&journal)?;
             }
         }
     }
     cleanup_principal_root_migration_journal(data_dir, &journal)?;
     Ok(true)
+}
+
+fn principal_root_migration_receipt_from_journal(
+    journal: &PrincipalRootMigrationJournalV1,
+) -> PrincipalRootMigrationReceiptV1 {
+    let objects = journal
+        .objects
+        .iter()
+        .map(|object| PrincipalRootMigrationObjectReceiptV1 {
+            object_uri_sha256: sha256_label(object.object_uri.as_bytes()),
+            plaintext_sha256: object.plaintext_sha256.clone(),
+            backup_sha256: object.backup_sha256.clone(),
+            encrypted_sha256: object.encrypted_sha256.clone(),
+            round_trip_verified: true,
+        })
+        .collect::<Vec<_>>();
+    PrincipalRootMigrationReceiptV1 {
+        schema: PRINCIPAL_ROOT_MIGRATION_RECEIPT_SCHEMA.to_string(),
+        status: "migrated".to_string(),
+        plan_sha256: journal.plan_sha256.clone(),
+        principal_binding_sha256: sha256_label(
+            format!("{}\n{}", journal.principal_id, journal.localhost_root).as_bytes(),
+        ),
+        object_count: objects.len(),
+        objects,
+    }
+}
+
+fn write_principal_root_migration_receipt(
+    journal: &PrincipalRootMigrationJournalV1,
+    receipt: &PrincipalRootMigrationReceiptV1,
+) -> anyhow::Result<()> {
+    let path = journal
+        .backup_dir
+        .join(PRINCIPAL_ROOT_MIGRATION_RECEIPT_FILE);
+    let bytes = serde_json::to_vec_pretty(receipt)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                anyhow::bail!(
+                    "principal-root migration receipt must be a regular non-symlink file"
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o077 != 0 {
+                    anyhow::bail!("principal-root migration receipt must be owner-only");
+                }
+            }
+            if std::fs::read(&path)? != bytes {
+                anyhow::bail!("principal-root migration receipt changed unexpectedly");
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            write_owner_only_new_file(&path, &bytes)?;
+            sync_parent_directory(&path)?;
+        }
+        Err(error) => {
+            return Err(error).context("failed to inspect principal-root migration receipt")
+        }
+    }
+    Ok(())
+}
+
+fn remove_principal_root_migration_receipt(
+    journal: &PrincipalRootMigrationJournalV1,
+) -> anyhow::Result<()> {
+    let path = journal
+        .backup_dir
+        .join(PRINCIPAL_ROOT_MIGRATION_RECEIPT_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                anyhow::bail!(
+                    "principal-root migration receipt must be a regular non-symlink file"
+                );
+            }
+            std::fs::remove_file(&path)?;
+            sync_parent_directory(&path)?;
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).context("failed to inspect principal-root migration receipt")
+        }
+    }
+    Ok(())
 }
 
 fn verify_journal_plaintext_object(
@@ -4896,6 +5200,59 @@ mod tests {
     }
 
     #[test]
+    fn declarative_preflight_verifies_envelopes_even_when_plaintext_exists() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:mixed-tamper";
+        let protection = store_test_principal_root_protection(data_dir.path(), principal_id);
+        let data_key =
+            principal_root_data_key_from_protection(data_dir.path(), &protection).unwrap();
+        let plaintext_uri = format!("{}/Documents/plain.txt", protection.localhost_root);
+        let encrypted_uri = format!("{}/Documents/encrypted.txt", protection.localhost_root);
+        let plaintext_path = rooted_localhost_fs_path(data_dir.path(), &plaintext_uri).unwrap();
+        let encrypted_path = rooted_localhost_fs_path(data_dir.path(), &encrypted_uri).unwrap();
+        std::fs::create_dir_all(plaintext_path.parent().unwrap()).unwrap();
+        std::fs::write(&plaintext_path, b"legacy plaintext").unwrap();
+        let mut envelope: PrincipalRootObjectEnvelopeV1 = serde_json::from_slice(
+            &encrypt_principal_root_object_bytes(
+                principal_id,
+                &protection.localhost_root,
+                &encrypted_uri,
+                &protection,
+                &data_key,
+                b"protected bytes",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let replacement = if envelope.ciphertext.starts_with('A') {
+            "B"
+        } else {
+            "A"
+        };
+        envelope.ciphertext.replace_range(..1, replacement);
+        let tampered = serde_json::to_vec_pretty(&envelope).unwrap();
+        std::fs::write(&encrypted_path, &tampered).unwrap();
+
+        let error = begin_declarative_principal_root_protection_activation(
+            data_dir.path(),
+            principal_id,
+            &protection.localhost_root,
+            &[
+                PrincipalRootProtectedObjectDeclarationV1::exact(plaintext_uri),
+                PrincipalRootProtectedObjectDeclarationV1::exact(encrypted_uri),
+            ],
+        )
+        .expect_err("tampering must fail before plaintext migration is considered");
+
+        assert!(error.to_string().contains("envelope authentication failed"));
+        assert!(error
+            .downcast_ref::<PrincipalRootMigrationRequiredV1>()
+            .is_none());
+        assert_eq!(std::fs::read(plaintext_path).unwrap(), b"legacy plaintext");
+        assert_eq!(std::fs::read(encrypted_path).unwrap(), tampered);
+    }
+
+    #[test]
     fn offline_migration_uses_explicit_hashes_owner_only_backups_and_round_trip() {
         let data_dir = tempfile::tempdir().unwrap();
         let operator_dir = tempfile::tempdir().unwrap();
@@ -4959,8 +5316,17 @@ mod tests {
         let backups = std::fs::read_dir(&backup_dir)
             .unwrap()
             .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".plaintext.backup")
+            })
             .collect::<Vec<_>>();
         assert_eq!(backups.len(), 1);
+        assert!(backup_dir
+            .join(PRINCIPAL_ROOT_MIGRATION_RECEIPT_FILE)
+            .is_file());
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), plaintext);
         #[cfg(unix)]
         {
@@ -5168,6 +5534,167 @@ mod tests {
                 .unwrap()
                 .exists()
         );
+    }
+
+    #[test]
+    fn offline_upgrade_preflights_every_configured_root_before_mutation() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let first =
+            store_test_principal_root_protection(data_dir.path(), "person:local:first-root");
+        let second =
+            store_test_principal_root_protection(data_dir.path(), "person:local:second-root");
+        let first_uri = format!("{}/Documents/first.txt", first.localhost_root);
+        let first_path = rooted_localhost_fs_path(data_dir.path(), &first_uri).unwrap();
+        std::fs::create_dir_all(first_path.parent().unwrap()).unwrap();
+        std::fs::write(&first_path, b"first plaintext").unwrap();
+        let backup_dir = data_dir
+            .path()
+            .join("backups/principal-root-upgrade-missing-root");
+        let declarations = vec![PrincipalRootUpgradeDeclarationV1 {
+            principal_id: first.principal_id.clone(),
+            localhost_root: first.localhost_root.clone(),
+            inventory: vec![PrincipalRootProtectedObjectDeclarationV1::exact(first_uri)],
+        }];
+
+        let error = migrate_declared_principal_roots_offline(data_dir.path(), &backup_dir, || {
+            Ok(declarations)
+        })
+        .expect_err("omitting a configured protected root must fail before migration");
+
+        assert!(error
+            .to_string()
+            .contains("must exactly match configured protections"));
+        assert_eq!(std::fs::read(first_path).unwrap(), b"first plaintext");
+        assert!(!backup_dir.exists());
+        assert_eq!(
+            load_principal_root_protection(
+                data_dir.path(),
+                &second.principal_id,
+                &second.localhost_root,
+            )
+            .unwrap(),
+            Some(second)
+        );
+    }
+
+    #[test]
+    fn offline_upgrade_rejects_tampered_later_root_before_first_root_mutates() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let first =
+            store_test_principal_root_protection(data_dir.path(), "person:local:first-plaintext");
+        let second =
+            store_test_principal_root_protection(data_dir.path(), "person:local:second-tampered");
+        let first_uri = format!("{}/Documents/first.txt", first.localhost_root);
+        let second_uri = format!("{}/Documents/second.txt", second.localhost_root);
+        let first_path = rooted_localhost_fs_path(data_dir.path(), &first_uri).unwrap();
+        let second_path = rooted_localhost_fs_path(data_dir.path(), &second_uri).unwrap();
+        std::fs::create_dir_all(first_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(second_path.parent().unwrap()).unwrap();
+        std::fs::write(&first_path, b"first plaintext").unwrap();
+        let second_data_key =
+            principal_root_data_key_from_protection(data_dir.path(), &second).unwrap();
+        let mut second_envelope: PrincipalRootObjectEnvelopeV1 = serde_json::from_slice(
+            &encrypt_principal_root_object_bytes(
+                &second.principal_id,
+                &second.localhost_root,
+                &second_uri,
+                &second,
+                &second_data_key,
+                b"second protected",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let replacement = if second_envelope.ciphertext.starts_with('A') {
+            "B"
+        } else {
+            "A"
+        };
+        second_envelope.ciphertext.replace_range(..1, replacement);
+        let tampered = serde_json::to_vec_pretty(&second_envelope).unwrap();
+        std::fs::write(&second_path, &tampered).unwrap();
+        let declarations = vec![
+            PrincipalRootUpgradeDeclarationV1 {
+                principal_id: first.principal_id.clone(),
+                localhost_root: first.localhost_root.clone(),
+                inventory: vec![PrincipalRootProtectedObjectDeclarationV1::exact(first_uri)],
+            },
+            PrincipalRootUpgradeDeclarationV1 {
+                principal_id: second.principal_id.clone(),
+                localhost_root: second.localhost_root.clone(),
+                inventory: vec![PrincipalRootProtectedObjectDeclarationV1::exact(second_uri)],
+            },
+        ];
+        let backup_dir = data_dir
+            .path()
+            .join("backups/principal-root-upgrade-tampered-root");
+
+        let error = migrate_declared_principal_roots_offline(data_dir.path(), &backup_dir, || {
+            Ok(declarations)
+        })
+        .expect_err("tampering in a later root must fail the complete preflight");
+
+        assert!(error.to_string().contains("envelope authentication failed"));
+        assert_eq!(std::fs::read(first_path).unwrap(), b"first plaintext");
+        assert_eq!(std::fs::read(second_path).unwrap(), tampered);
+        assert!(!backup_dir.exists());
+    }
+
+    #[test]
+    fn offline_upgrade_recovers_incomplete_journal_and_requires_an_explicit_rerun() {
+        let fixture = OfflineMigrationFixture::new(2);
+        inject_principal_root_migration_test_fault(
+            fixture.data_dir.path(),
+            PrincipalRootMigrationTestFault::CrashAfterCommit(0),
+        );
+        migrate_principal_root_objects_offline(
+            fixture.data_dir.path(),
+            &fixture.plan_path,
+            &fixture.backup_dir,
+        )
+        .expect_err("simulated crash must leave a journal");
+        assert!(
+            principal_root_migration_journal_path(fixture.data_dir.path())
+                .unwrap()
+                .exists()
+        );
+        let backup_dir = fixture
+            .data_dir
+            .path()
+            .join("backups/principal-root-upgrade-rerun");
+        let declaration = PrincipalRootUpgradeDeclarationV1 {
+            principal_id: fixture.principal_id.clone(),
+            localhost_root: fixture.localhost_root.clone(),
+            inventory: vec![PrincipalRootProtectedObjectDeclarationV1::root(format!(
+                "{}/.AppData/LocalHost/GBA",
+                fixture.localhost_root
+            ))],
+        };
+        let readiness_error = verify_declared_principal_roots_ready(
+            fixture.data_dir.path(),
+            std::slice::from_ref(&declaration),
+        )
+        .expect_err("startup readiness must reject an incomplete journal");
+        assert!(readiness_error
+            .to_string()
+            .contains("migration is incomplete"));
+
+        let error =
+            migrate_declared_principal_roots_offline(fixture.data_dir.path(), &backup_dir, || {
+                Ok(vec![declaration])
+            })
+            .expect_err("recovery must stop this upgrade attempt");
+
+        assert!(error
+            .to_string()
+            .contains("recovered an incomplete principal-root migration"));
+        fixture.assert_all_plaintext();
+        assert!(
+            !principal_root_migration_journal_path(fixture.data_dir.path())
+                .unwrap()
+                .exists()
+        );
+        assert!(!backup_dir.exists());
     }
 
     #[cfg(unix)]
