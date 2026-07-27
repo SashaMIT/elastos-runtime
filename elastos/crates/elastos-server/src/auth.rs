@@ -54,15 +54,38 @@ pub const PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED: &str =
 const PRINCIPAL_ROOT_OBJECT_AAD_DOMAIN: &str = "elastos.principal-root.object.v1";
 pub const PRINCIPAL_ROOT_MIGRATION_REQUIRED_SCHEMA: &str =
     "elastos.principal-root.migration-required/v1";
+pub const PRINCIPAL_ROOT_MIGRATION_PLAN_SCHEMA: &str = "elastos.principal-root.migration-plan/v1";
+pub const PRINCIPAL_ROOT_MIGRATION_RECEIPT_SCHEMA: &str =
+    "elastos.principal-root.migration-receipt/v1";
+const PRINCIPAL_ROOT_MIGRATION_JOURNAL_SCHEMA: &str = "elastos.principal-root.migration-journal/v1";
+const PRINCIPAL_ROOT_MIGRATION_JOURNAL_FILE: &str = "principal-root-migration-journal.json";
 const MAX_PRINCIPAL_ROOT_INVENTORY_DECLARATIONS: usize = 128;
 const MAX_PRINCIPAL_ROOT_INVENTORY_OBJECTS: usize = 1024;
 const MAX_PRINCIPAL_ROOT_INVENTORY_DEPTH: usize = 16;
+const MAX_MIGRATION_OBJECTS: usize = 64;
 const MAX_MIGRATION_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MIGRATION_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
 static AUTH_STATE_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static AUDIT_CHAIN_ACTIVATION_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static PRINCIPAL_ROOT_OBJECT_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrincipalRootMigrationTestFault {
+    Backup(usize),
+    Stage(usize),
+    JournalPrepared,
+    JournalCommitting,
+    Commit(usize),
+    JournalCommitted,
+    CrashAfterCommit(usize),
+}
+
+#[cfg(test)]
+static PRINCIPAL_ROOT_MIGRATION_TEST_FAULTS: OnceLock<
+    Mutex<HashMap<PathBuf, PrincipalRootMigrationTestFault>>,
+> = OnceLock::new();
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +125,70 @@ pub(crate) fn consume_recovery_reassignment_test_fault(
     if faults.get(data_dir) == Some(&fault) {
         faults.remove(data_dir);
         anyhow::bail!("injected recovery reassignment {fault:?} failure");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn inject_principal_root_migration_test_fault(
+    data_dir: &Path,
+    fault: PrincipalRootMigrationTestFault,
+) {
+    PRINCIPAL_ROOT_MIGRATION_TEST_FAULTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("principal-root migration test fault lock")
+        .insert(data_dir.to_path_buf(), fault);
+}
+
+#[cfg(test)]
+fn consume_principal_root_migration_test_fault(
+    data_dir: &Path,
+    fault: PrincipalRootMigrationTestFault,
+) -> anyhow::Result<()> {
+    let faults = PRINCIPAL_ROOT_MIGRATION_TEST_FAULTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut faults = faults
+        .lock()
+        .map_err(|_| anyhow!("principal-root migration test fault lock poisoned"))?;
+    if faults.get(data_dir) == Some(&fault) {
+        faults.remove(data_dir);
+        if matches!(fault, PrincipalRootMigrationTestFault::CrashAfterCommit(_)) {
+            return Err(SimulatedPrincipalRootMigrationCrash.into());
+        }
+        anyhow::bail!("injected principal-root migration {fault:?} failure");
+    }
+    Ok(())
+}
+
+fn maybe_inject_principal_root_migration_indexed_fault(
+    data_dir: &Path,
+    stage: PrincipalRootMigrationIndexedFaultStage,
+    index: usize,
+) -> anyhow::Result<()> {
+    #[cfg(test)]
+    {
+        let fault = match stage {
+            PrincipalRootMigrationIndexedFaultStage::Backup => {
+                PrincipalRootMigrationTestFault::Backup(index)
+            }
+            PrincipalRootMigrationIndexedFaultStage::Stage => {
+                PrincipalRootMigrationTestFault::Stage(index)
+            }
+            PrincipalRootMigrationIndexedFaultStage::Commit => {
+                PrincipalRootMigrationTestFault::Commit(index)
+            }
+        };
+        consume_principal_root_migration_test_fault(data_dir, fault)?;
+        if matches!(stage, PrincipalRootMigrationIndexedFaultStage::Commit) {
+            consume_principal_root_migration_test_fault(
+                data_dir,
+                PrincipalRootMigrationTestFault::CrashAfterCommit(index),
+            )?;
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (data_dir, stage, index);
     }
     Ok(())
 }
@@ -179,6 +266,104 @@ impl std::fmt::Display for PrincipalRootMigrationRequiredV1 {
 }
 
 impl std::error::Error for PrincipalRootMigrationRequiredV1 {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalRootMigrationPlanV1 {
+    pub schema: String,
+    pub principal_id: String,
+    pub localhost_root: String,
+    pub objects: Vec<PrincipalRootMigrationSelectionV1>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalRootMigrationSelectionV1 {
+    pub object_uri: String,
+    pub plaintext_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PrincipalRootMigrationReceiptV1 {
+    pub schema: String,
+    pub status: String,
+    pub plan_sha256: String,
+    pub principal_binding_sha256: String,
+    pub object_count: usize,
+    pub objects: Vec<PrincipalRootMigrationObjectReceiptV1>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PrincipalRootMigrationObjectReceiptV1 {
+    pub object_uri_sha256: String,
+    pub plaintext_sha256: String,
+    pub backup_sha256: String,
+    pub encrypted_sha256: String,
+    pub round_trip_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum PrincipalRootMigrationJournalPhaseV1 {
+    Prepared,
+    Committing,
+    Committed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrincipalRootMigrationJournalV1 {
+    schema: String,
+    phase: PrincipalRootMigrationJournalPhaseV1,
+    plan_sha256: String,
+    principal_id: String,
+    localhost_root: String,
+    data_key_id: String,
+    backup_dir: PathBuf,
+    stage_dir: PathBuf,
+    objects: Vec<PrincipalRootMigrationJournalObjectV1>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrincipalRootMigrationJournalObjectV1 {
+    object_uri: String,
+    plaintext_sha256: String,
+    backup_path: PathBuf,
+    backup_sha256: String,
+    stage_path: PathBuf,
+    encrypted_sha256: String,
+    original_mode: u32,
+}
+
+#[derive(Debug)]
+struct PreparedPrincipalRootMigrationObject {
+    journal: PrincipalRootMigrationJournalObjectV1,
+    path: PathBuf,
+    plaintext: Vec<u8>,
+    encrypted: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PrincipalRootMigrationIndexedFaultStage {
+    Backup,
+    Stage,
+    Commit,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct SimulatedPrincipalRootMigrationCrash;
+
+#[cfg(test)]
+impl std::fmt::Display for SimulatedPrincipalRootMigrationCrash {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("simulated principal-root migration crash")
+    }
+}
+
+#[cfg(test)]
+impl std::error::Error for SimulatedPrincipalRootMigrationCrash {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredAuthChallenge {
@@ -2742,6 +2927,679 @@ fn decrypt_aes256_gcm_bytes_with_aad(
         .map_err(|_| anyhow!("principal-root decrypt failed"))
 }
 
+pub fn migrate_principal_root_objects_offline(
+    data_dir: &Path,
+    plan_path: &Path,
+    backup_dir: &Path,
+) -> anyhow::Result<PrincipalRootMigrationReceiptV1> {
+    if !data_dir.is_absolute() || !plan_path.is_absolute() || !backup_dir.is_absolute() {
+        anyhow::bail!("principal-root migration data, plan, and backup paths must all be absolute");
+    }
+    let _host_guard = crate::host_lock::acquire_host_process_lock(
+        data_dir,
+        "principal-root-migration",
+        "offline",
+    )?;
+    let _object_guard = principal_root_object_mutation_lock()
+        .lock()
+        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
+    recover_principal_root_migration_journal(data_dir)?;
+
+    match migrate_principal_root_objects_offline_locked(data_dir, plan_path, backup_dir) {
+        Ok(receipt) => Ok(receipt),
+        Err(error) => {
+            #[cfg(test)]
+            if error
+                .downcast_ref::<SimulatedPrincipalRootMigrationCrash>()
+                .is_some()
+            {
+                return Err(error);
+            }
+            if let Err(recovery_error) = recover_principal_root_migration_journal(data_dir) {
+                return Err(anyhow!(
+                    "{error}; principal-root migration recovery also failed: {recovery_error}"
+                ));
+            }
+            Err(error)
+        }
+    }
+}
+
+fn migrate_principal_root_objects_offline_locked(
+    data_dir: &Path,
+    plan_path: &Path,
+    backup_dir: &Path,
+) -> anyhow::Result<PrincipalRootMigrationReceiptV1> {
+    let plan_metadata = std::fs::symlink_metadata(plan_path)
+        .with_context(|| format!("failed to inspect migration plan {plan_path:?}"))?;
+    if plan_metadata.file_type().is_symlink() || !plan_metadata.is_file() {
+        anyhow::bail!("principal-root migration plan must be a regular non-symlink file");
+    }
+    if plan_metadata.len() > 256 * 1024 {
+        anyhow::bail!("principal-root migration plan exceeds 256 KiB");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if plan_metadata.permissions().mode() & 0o077 != 0 {
+            anyhow::bail!("principal-root migration plan must be owner-only");
+        }
+    }
+    let plan_bytes = std::fs::read(plan_path)?;
+    let plan_sha256 = sha256_label(&plan_bytes);
+    let plan: PrincipalRootMigrationPlanV1 = serde_json::from_slice(&plan_bytes)
+        .context("failed to decode principal-root migration plan")?;
+    validate_principal_root_migration_plan(&plan)?;
+
+    let protection =
+        load_principal_root_protection(data_dir, &plan.principal_id, &plan.localhost_root)?
+            .ok_or_else(|| {
+                anyhow!("principal-root migration requires existing verified Runtime protection")
+            })?;
+    let data_key = principal_root_data_key_from_protection(data_dir, &protection)?;
+
+    if backup_dir.exists() {
+        anyhow::bail!("principal-root migration backup directory must not already exist");
+    }
+    let journal_path = principal_root_migration_journal_path(data_dir)?;
+    if journal_path.exists() {
+        anyhow::bail!("principal-root migration journal already exists");
+    }
+    let stage_dir = journal_path.with_file_name(format!(
+        ".principal-root-migration-{}.stage",
+        &plan_sha256["sha256:".len()..][..24]
+    ));
+    if stage_dir.exists() {
+        anyhow::bail!("principal-root migration stage directory already exists");
+    }
+
+    let mut prepared = Vec::with_capacity(plan.objects.len());
+    let mut total_bytes = 0u64;
+    for (index, selection) in plan.objects.iter().enumerate() {
+        let path = rooted_localhost_fs_path(data_dir, &selection.object_uri)
+            .ok_or_else(|| anyhow!("migration object path is invalid"))?;
+        ensure_no_symlink_components(data_dir, &path)?;
+        let metadata = std::fs::symlink_metadata(&path)
+            .with_context(|| format!("failed to inspect selected migration object {path:?}"))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            anyhow::bail!("selected migration object must be a regular non-symlink file");
+        }
+        if metadata.len() > MAX_MIGRATION_OBJECT_BYTES {
+            anyhow::bail!("selected migration object exceeds 16 MiB");
+        }
+        total_bytes = total_bytes
+            .checked_add(metadata.len())
+            .ok_or_else(|| anyhow!("migration object byte total overflow"))?;
+        if total_bytes > MAX_MIGRATION_TOTAL_BYTES {
+            anyhow::bail!("selected migration objects exceed 64 MiB");
+        }
+        let plaintext = std::fs::read(&path)?;
+        let plaintext_sha256 = sha256_label(&plaintext);
+        if plaintext_sha256 != selection.plaintext_sha256 {
+            anyhow::bail!("selected migration object plaintext hash mismatch");
+        }
+        if is_bound_principal_root_object_envelope(
+            &plaintext,
+            &plan.principal_id,
+            &plan.localhost_root,
+            &selection.object_uri,
+        ) {
+            anyhow::bail!("selected migration object is already encrypted");
+        }
+        let backup_name = format!(
+            "{index:03}-{}.plaintext.backup",
+            &hex::encode(Sha256::digest(selection.object_uri.as_bytes()))[..24]
+        );
+        let backup_path = backup_dir.join(backup_name);
+        let stage_path = stage_dir.join(format!("{index:03}.encrypted"));
+        let encrypted = encrypt_principal_root_object_bytes(
+            &plan.principal_id,
+            &plan.localhost_root,
+            &selection.object_uri,
+            &protection,
+            &data_key,
+            &plaintext,
+        )?;
+        verify_migrated_principal_root_object(
+            &encrypted,
+            &plan.principal_id,
+            &plan.localhost_root,
+            &selection.object_uri,
+            &protection,
+            &data_key,
+            &selection.plaintext_sha256,
+        )?;
+        prepared.push(PreparedPrincipalRootMigrationObject {
+            journal: PrincipalRootMigrationJournalObjectV1 {
+                object_uri: selection.object_uri.clone(),
+                plaintext_sha256: selection.plaintext_sha256.clone(),
+                backup_path,
+                backup_sha256: plaintext_sha256,
+                stage_path,
+                encrypted_sha256: sha256_label(&encrypted),
+                original_mode: principal_root_file_mode(&metadata),
+            },
+            path,
+            plaintext,
+            encrypted,
+        });
+    }
+
+    create_owner_only_dir(backup_dir)?;
+    create_owner_only_dir(&stage_dir)?;
+    let mut journal = PrincipalRootMigrationJournalV1 {
+        schema: PRINCIPAL_ROOT_MIGRATION_JOURNAL_SCHEMA.to_string(),
+        phase: PrincipalRootMigrationJournalPhaseV1::Prepared,
+        plan_sha256: plan_sha256.clone(),
+        principal_id: plan.principal_id.clone(),
+        localhost_root: plan.localhost_root.clone(),
+        data_key_id: protection.data_key_id.clone(),
+        backup_dir: backup_dir.to_path_buf(),
+        stage_dir,
+        objects: prepared
+            .iter()
+            .map(|object| object.journal.clone())
+            .collect(),
+    };
+    write_principal_root_migration_journal(data_dir, &journal)?;
+    #[cfg(test)]
+    consume_principal_root_migration_test_fault(
+        data_dir,
+        PrincipalRootMigrationTestFault::JournalPrepared,
+    )?;
+
+    for (index, object) in prepared.iter().enumerate() {
+        write_owner_only_new_file(&object.journal.backup_path, &object.plaintext)?;
+        if sha256_label(&std::fs::read(&object.journal.backup_path)?)
+            != object.journal.backup_sha256
+        {
+            anyhow::bail!("principal-root migration backup verification failed");
+        }
+        maybe_inject_principal_root_migration_indexed_fault(
+            data_dir,
+            PrincipalRootMigrationIndexedFaultStage::Backup,
+            index,
+        )?;
+    }
+    for (index, object) in prepared.iter().enumerate() {
+        write_owner_only_new_file(&object.journal.stage_path, &object.encrypted)?;
+        let staged = std::fs::read(&object.journal.stage_path)?;
+        if sha256_label(&staged) != object.journal.encrypted_sha256 {
+            anyhow::bail!("principal-root migration staged ciphertext hash mismatch");
+        }
+        verify_migrated_principal_root_object(
+            &staged,
+            &plan.principal_id,
+            &plan.localhost_root,
+            &object.journal.object_uri,
+            &protection,
+            &data_key,
+            &object.journal.plaintext_sha256,
+        )?;
+        maybe_inject_principal_root_migration_indexed_fault(
+            data_dir,
+            PrincipalRootMigrationIndexedFaultStage::Stage,
+            index,
+        )?;
+    }
+
+    journal.phase = PrincipalRootMigrationJournalPhaseV1::Committing;
+    write_principal_root_migration_journal(data_dir, &journal)?;
+    #[cfg(test)]
+    consume_principal_root_migration_test_fault(
+        data_dir,
+        PrincipalRootMigrationTestFault::JournalCommitting,
+    )?;
+
+    for (index, object) in prepared.iter().enumerate() {
+        verify_plaintext_migration_target(data_dir, object)?;
+        let staged = std::fs::read(&object.journal.stage_path)?;
+        if sha256_label(&staged) != object.journal.encrypted_sha256 {
+            anyhow::bail!("principal-root migration stage changed before commit");
+        }
+        verify_migrated_principal_root_object(
+            &staged,
+            &journal.principal_id,
+            &journal.localhost_root,
+            &object.journal.object_uri,
+            &protection,
+            &data_key,
+            &object.journal.plaintext_sha256,
+        )?;
+        tempfile::TempPath::try_from_path(object.journal.stage_path.clone())?
+            .persist(&object.path)
+            .map_err(|error| error.error)
+            .context("failed to atomically commit staged principal-root object")?;
+        sync_parent_directory(&object.path)?;
+        maybe_inject_principal_root_migration_indexed_fault(
+            data_dir,
+            PrincipalRootMigrationIndexedFaultStage::Commit,
+            index,
+        )?;
+    }
+
+    for object in &journal.objects {
+        verify_journal_encrypted_object(data_dir, &journal, object, &protection, &data_key)?;
+    }
+    journal.phase = PrincipalRootMigrationJournalPhaseV1::Committed;
+    write_principal_root_migration_journal(data_dir, &journal)?;
+    #[cfg(test)]
+    consume_principal_root_migration_test_fault(
+        data_dir,
+        PrincipalRootMigrationTestFault::JournalCommitted,
+    )?;
+
+    let object_receipts = journal
+        .objects
+        .iter()
+        .map(|object| PrincipalRootMigrationObjectReceiptV1 {
+            object_uri_sha256: sha256_label(object.object_uri.as_bytes()),
+            plaintext_sha256: object.plaintext_sha256.clone(),
+            backup_sha256: object.backup_sha256.clone(),
+            encrypted_sha256: object.encrypted_sha256.clone(),
+            round_trip_verified: true,
+        })
+        .collect::<Vec<_>>();
+    cleanup_principal_root_migration_journal(data_dir, &journal)?;
+    Ok(PrincipalRootMigrationReceiptV1 {
+        schema: PRINCIPAL_ROOT_MIGRATION_RECEIPT_SCHEMA.to_string(),
+        status: "migrated".to_string(),
+        plan_sha256,
+        principal_binding_sha256: sha256_label(
+            format!("{}\n{}", plan.principal_id, plan.localhost_root).as_bytes(),
+        ),
+        object_count: object_receipts.len(),
+        objects: object_receipts,
+    })
+}
+
+fn validate_principal_root_migration_plan(
+    plan: &PrincipalRootMigrationPlanV1,
+) -> anyhow::Result<()> {
+    if plan.schema != PRINCIPAL_ROOT_MIGRATION_PLAN_SCHEMA {
+        anyhow::bail!("unsupported principal-root migration plan schema");
+    }
+    validate_principal_root_object_binding(
+        &plan.principal_id,
+        &plan.localhost_root,
+        &plan.localhost_root,
+    )?;
+    if plan.objects.is_empty() || plan.objects.len() > MAX_MIGRATION_OBJECTS {
+        anyhow::bail!("migration plan must select 1-64 objects");
+    }
+    let mut uris = std::collections::BTreeSet::new();
+    for selection in &plan.objects {
+        validate_principal_root_object_binding(
+            &plan.principal_id,
+            &plan.localhost_root,
+            &selection.object_uri,
+        )?;
+        if !is_sha256_label(&selection.plaintext_sha256) {
+            anyhow::bail!("migration plaintext hash must be sha256:<64 lowercase hex>");
+        }
+        if !uris.insert(selection.object_uri.as_str()) {
+            anyhow::bail!("migration plan contains duplicate object URIs");
+        }
+    }
+    Ok(())
+}
+
+fn encrypt_principal_root_object_bytes(
+    principal_id: &str,
+    localhost_root: &str,
+    object_uri: &str,
+    protection: &PrincipalRootProtectionV1,
+    data_key: &[u8; 32],
+    plaintext: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let mut envelope = PrincipalRootObjectEnvelopeV1 {
+        schema: PRINCIPAL_ROOT_OBJECT_SCHEMA.to_string(),
+        principal_id: principal_id.to_string(),
+        localhost_root: localhost_root.to_string(),
+        data_key_id: protection.data_key_id.clone(),
+        object_uri: object_uri.to_string(),
+        cipher: DEFAULT_PRINCIPAL_ROOT_CIPHER.to_string(),
+        nonce: b64_url(&nonce),
+        ciphertext: String::new(),
+    };
+    envelope.ciphertext = encrypt_aes256_gcm_bytes_with_aad(
+        data_key,
+        &nonce,
+        plaintext,
+        principal_root_object_aad(&envelope).as_bytes(),
+    )?;
+    serde_json::to_vec_pretty(&envelope).map_err(Into::into)
+}
+
+fn verify_migrated_principal_root_object(
+    encrypted: &[u8],
+    principal_id: &str,
+    localhost_root: &str,
+    object_uri: &str,
+    protection: &PrincipalRootProtectionV1,
+    data_key: &[u8; 32],
+    plaintext_sha256: &str,
+) -> anyhow::Result<()> {
+    let envelope: PrincipalRootObjectEnvelopeV1 = serde_json::from_slice(encrypted)?;
+    validate_principal_root_object_envelope(
+        &envelope,
+        principal_id,
+        localhost_root,
+        &protection.data_key_id,
+        object_uri,
+    )?;
+    let nonce = b64_url_decode(&envelope.nonce)?;
+    if nonce.len() != 12 {
+        anyhow::bail!("principal-root object nonce must be 12 bytes");
+    }
+    let ciphertext = b64_url_decode(&envelope.ciphertext)?;
+    let plaintext = decrypt_aes256_gcm_bytes_with_aad(
+        data_key,
+        &nonce,
+        &ciphertext,
+        principal_root_object_aad(&envelope).as_bytes(),
+    )?;
+    if sha256_label(&plaintext) != plaintext_sha256 {
+        anyhow::bail!("principal-root migration round-trip verification failed");
+    }
+    Ok(())
+}
+
+fn verify_plaintext_migration_target(
+    data_dir: &Path,
+    object: &PreparedPrincipalRootMigrationObject,
+) -> anyhow::Result<()> {
+    ensure_no_symlink_components(data_dir, &object.path)?;
+    let metadata = std::fs::symlink_metadata(&object.path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        anyhow::bail!("selected migration object changed type before commit");
+    }
+    if sha256_label(&std::fs::read(&object.path)?) != object.journal.plaintext_sha256 {
+        anyhow::bail!("selected migration object changed before commit");
+    }
+    Ok(())
+}
+
+fn principal_root_migration_journal_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    let auth_state = auth_state_path(data_dir)?;
+    Ok(auth_state.with_file_name(PRINCIPAL_ROOT_MIGRATION_JOURNAL_FILE))
+}
+
+fn write_principal_root_migration_journal(
+    data_dir: &Path,
+    journal: &PrincipalRootMigrationJournalV1,
+) -> anyhow::Result<()> {
+    validate_principal_root_migration_journal(journal)?;
+    let bytes = serde_json::to_vec_pretty(journal)?;
+    if bytes.len() > 256 * 1024 {
+        anyhow::bail!("principal-root migration journal exceeds 256 KiB");
+    }
+    durable_atomic_replace(
+        &principal_root_migration_journal_path(data_dir)?,
+        &bytes,
+        0o600,
+    )
+}
+
+fn validate_principal_root_migration_journal(
+    journal: &PrincipalRootMigrationJournalV1,
+) -> anyhow::Result<()> {
+    if journal.schema != PRINCIPAL_ROOT_MIGRATION_JOURNAL_SCHEMA {
+        anyhow::bail!("unsupported principal-root migration journal schema");
+    }
+    if !is_sha256_label(&journal.plan_sha256) {
+        anyhow::bail!("principal-root migration journal plan hash is invalid");
+    }
+    validate_principal_root_object_binding(
+        &journal.principal_id,
+        &journal.localhost_root,
+        &journal.localhost_root,
+    )?;
+    if journal.objects.is_empty() || journal.objects.len() > MAX_MIGRATION_OBJECTS {
+        anyhow::bail!("principal-root migration journal object count is invalid");
+    }
+    let mut uris = std::collections::BTreeSet::new();
+    for object in &journal.objects {
+        validate_principal_root_object_binding(
+            &journal.principal_id,
+            &journal.localhost_root,
+            &object.object_uri,
+        )?;
+        if !uris.insert(object.object_uri.as_str())
+            || !is_sha256_label(&object.plaintext_sha256)
+            || !is_sha256_label(&object.backup_sha256)
+            || !is_sha256_label(&object.encrypted_sha256)
+            || object.backup_path.parent() != Some(journal.backup_dir.as_path())
+            || object.stage_path.parent() != Some(journal.stage_dir.as_path())
+        {
+            anyhow::bail!("principal-root migration journal object is invalid");
+        }
+    }
+    Ok(())
+}
+
+fn recover_principal_root_migration_journal(data_dir: &Path) -> anyhow::Result<bool> {
+    let path = principal_root_migration_journal_path(data_dir)?;
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err).context("failed to inspect principal-root migration journal"),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        anyhow::bail!("principal-root migration journal must be a regular non-symlink file");
+    }
+    if metadata.len() > 256 * 1024 {
+        anyhow::bail!("principal-root migration journal exceeds 256 KiB");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            anyhow::bail!("principal-root migration journal must be owner-only");
+        }
+    }
+    let journal: PrincipalRootMigrationJournalV1 =
+        serde_json::from_slice(&std::fs::read(&path)?)
+            .context("failed to decode principal-root migration journal")?;
+    validate_principal_root_migration_journal(&journal)?;
+    let protection =
+        load_principal_root_protection(data_dir, &journal.principal_id, &journal.localhost_root)?
+            .ok_or_else(|| anyhow!("principal-root migration journal has no existing protection"))?;
+    if protection.data_key_id != journal.data_key_id {
+        anyhow::bail!("principal-root migration journal protection binding mismatch");
+    }
+    let data_key = principal_root_data_key_from_protection(data_dir, &protection)?;
+
+    match journal.phase {
+        PrincipalRootMigrationJournalPhaseV1::Prepared => {
+            for object in &journal.objects {
+                verify_journal_plaintext_object(data_dir, &journal, object)?;
+            }
+        }
+        PrincipalRootMigrationJournalPhaseV1::Committing => {
+            for object in &journal.objects {
+                restore_journal_plaintext_object(data_dir, &journal, object)?;
+            }
+        }
+        PrincipalRootMigrationJournalPhaseV1::Committed => {
+            let retain_encrypted = journal.objects.iter().all(|object| {
+                verify_journal_encrypted_object(data_dir, &journal, object, &protection, &data_key)
+                    .is_ok()
+            });
+            if !retain_encrypted {
+                for object in &journal.objects {
+                    restore_journal_plaintext_object(data_dir, &journal, object)?;
+                }
+            }
+        }
+    }
+    cleanup_principal_root_migration_journal(data_dir, &journal)?;
+    Ok(true)
+}
+
+fn verify_journal_plaintext_object(
+    data_dir: &Path,
+    journal: &PrincipalRootMigrationJournalV1,
+    object: &PrincipalRootMigrationJournalObjectV1,
+) -> anyhow::Result<()> {
+    let path = rooted_localhost_fs_path(data_dir, &object.object_uri)
+        .ok_or_else(|| anyhow!("principal-root migration journal object path is invalid"))?;
+    ensure_no_symlink_components(data_dir, &path)?;
+    validate_principal_root_object_binding(
+        &journal.principal_id,
+        &journal.localhost_root,
+        &object.object_uri,
+    )?;
+    let metadata = std::fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        anyhow::bail!("selected migration object changed type before recovery");
+    }
+    if sha256_label(&std::fs::read(path)?) != object.plaintext_sha256 {
+        anyhow::bail!("selected migration object changed before recovery");
+    }
+    Ok(())
+}
+
+fn verify_journal_encrypted_object(
+    data_dir: &Path,
+    journal: &PrincipalRootMigrationJournalV1,
+    object: &PrincipalRootMigrationJournalObjectV1,
+    protection: &PrincipalRootProtectionV1,
+    data_key: &[u8; 32],
+) -> anyhow::Result<()> {
+    let path = rooted_localhost_fs_path(data_dir, &object.object_uri)
+        .ok_or_else(|| anyhow!("principal-root migration journal object path is invalid"))?;
+    ensure_no_symlink_components(data_dir, &path)?;
+    let metadata = std::fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        anyhow::bail!("migrated principal-root object must be a regular non-symlink file");
+    }
+    let encrypted = std::fs::read(&path)?;
+    if sha256_label(&encrypted) != object.encrypted_sha256 {
+        anyhow::bail!("migrated principal-root object ciphertext hash mismatch");
+    }
+    verify_migrated_principal_root_object(
+        &encrypted,
+        &journal.principal_id,
+        &journal.localhost_root,
+        &object.object_uri,
+        protection,
+        data_key,
+        &object.plaintext_sha256,
+    )
+}
+
+fn restore_journal_plaintext_object(
+    data_dir: &Path,
+    journal: &PrincipalRootMigrationJournalV1,
+    object: &PrincipalRootMigrationJournalObjectV1,
+) -> anyhow::Result<()> {
+    let metadata = std::fs::symlink_metadata(&object.backup_path)
+        .context("failed to inspect principal-root migration backup")?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        anyhow::bail!("principal-root migration backup must be a regular non-symlink file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            anyhow::bail!("principal-root migration backup must be owner-only");
+        }
+    }
+    let plaintext = std::fs::read(&object.backup_path)?;
+    if sha256_label(&plaintext) != object.backup_sha256
+        || object.backup_sha256 != object.plaintext_sha256
+    {
+        anyhow::bail!("principal-root migration backup hash mismatch");
+    }
+    let path = rooted_localhost_fs_path(data_dir, &object.object_uri)
+        .ok_or_else(|| anyhow!("principal-root migration journal object path is invalid"))?;
+    ensure_no_symlink_components(data_dir, &path)?;
+    validate_principal_root_object_binding(
+        &journal.principal_id,
+        &journal.localhost_root,
+        &object.object_uri,
+    )?;
+    durable_atomic_replace(&path, &plaintext, object.original_mode)?;
+    if sha256_label(&std::fs::read(path)?) != object.plaintext_sha256 {
+        anyhow::bail!("principal-root migration rollback verification failed");
+    }
+    Ok(())
+}
+
+fn cleanup_principal_root_migration_journal(
+    data_dir: &Path,
+    journal: &PrincipalRootMigrationJournalV1,
+) -> anyhow::Result<()> {
+    for object in &journal.objects {
+        match std::fs::remove_file(&object.stage_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err).context("failed to remove migration stage object"),
+        }
+    }
+    match std::fs::remove_dir(&journal.stage_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err).context("failed to remove migration stage directory"),
+    }
+    let journal_path = principal_root_migration_journal_path(data_dir)?;
+    std::fs::remove_file(&journal_path)?;
+    sync_parent_directory(&journal_path)
+}
+
+fn create_owner_only_dir(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)?;
+    Ok(())
+}
+
+fn durable_atomic_replace(path: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("durable replacement path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(if mode == 0 {
+                0o600
+            } else {
+                mode
+            }))?;
+    }
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)
+        .map_err(|error| error.error)
+        .context("failed to durably replace file")?;
+    sync_parent_directory(path)
+}
+
+fn principal_root_file_mode(metadata: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        0
+    }
+}
+
 fn ensure_no_symlink_components(data_dir: &Path, path: &Path) -> anyhow::Result<()> {
     let relative = path
         .strip_prefix(data_dir)
@@ -2761,6 +3619,30 @@ fn ensure_no_symlink_components(data_dir: &Path, path: &Path) -> anyhow::Result<
         }
     }
     Ok(())
+}
+
+fn write_owner_only_new_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn sha256_label(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+fn is_sha256_label(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -4013,9 +4895,284 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), encrypted);
     }
 
+    #[test]
+    fn offline_migration_uses_explicit_hashes_owner_only_backups_and_round_trip() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let operator_dir = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:offline-migration";
+        let protection = store_test_principal_root_protection(data_dir.path(), principal_id);
+        let object_uri = format!(
+            "{}/.AppData/LocalHost/GBA/ucity/rom-id.sav",
+            protection.localhost_root
+        );
+        let path = rooted_localhost_fs_path(data_dir.path(), &object_uri).unwrap();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let plaintext = b"legacy save bytes";
+        std::fs::write(&path, plaintext).unwrap();
+        let plan = PrincipalRootMigrationPlanV1 {
+            schema: PRINCIPAL_ROOT_MIGRATION_PLAN_SCHEMA.to_string(),
+            principal_id: principal_id.to_string(),
+            localhost_root: protection.localhost_root.clone(),
+            objects: vec![PrincipalRootMigrationSelectionV1 {
+                object_uri: object_uri.clone(),
+                plaintext_sha256: sha256_label(plaintext),
+            }],
+        };
+        let plan_path = operator_dir.path().join("migration-plan.json");
+        let plan_bytes = serde_json::to_vec_pretty(&plan).unwrap();
+        let plan_text = String::from_utf8(plan_bytes.clone()).unwrap();
+        assert!(!plan_text.contains("recovery_kit"));
+        assert!(!plan_text.contains("recovery_phrase"));
+        assert!(!plan_text.contains("wrapped_data_key"));
+        assert!(!plan_text.contains("encrypted_root_descriptor"));
+        let mut plan_with_secret = serde_json::to_value(&plan).unwrap();
+        plan_with_secret["recovery_kit"] =
+            serde_json::json!({"recovery_phrase": "must never enter a plan"});
+        assert!(serde_json::from_value::<PrincipalRootMigrationPlanV1>(plan_with_secret).is_err());
+        write_owner_only_new_file(&plan_path, &plan_bytes).unwrap();
+        let backup_dir = operator_dir.path().join("backups");
+
+        let receipt =
+            migrate_principal_root_objects_offline(data_dir.path(), &plan_path, &backup_dir)
+                .unwrap();
+
+        assert_eq!(receipt.schema, PRINCIPAL_ROOT_MIGRATION_RECEIPT_SCHEMA);
+        assert_eq!(receipt.object_count, 1);
+        assert!(receipt.objects[0].round_trip_verified);
+        assert!(!serde_json::to_string(&receipt)
+            .unwrap()
+            .contains(&object_uri));
+        assert_ne!(std::fs::read(&path).unwrap(), plaintext);
+        assert_eq!(
+            read_principal_root_object(
+                data_dir.path(),
+                principal_id,
+                &protection.localhost_root,
+                &object_uri,
+                &path,
+            )
+            .unwrap(),
+            plaintext
+        );
+        let backups = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(backups[0].path()).unwrap(), plaintext);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&backup_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                backups[0].metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    struct OfflineMigrationFixture {
+        data_dir: tempfile::TempDir,
+        operator_dir: tempfile::TempDir,
+        principal_id: String,
+        localhost_root: String,
+        object_uris: Vec<String>,
+        object_paths: Vec<PathBuf>,
+        plaintexts: Vec<Vec<u8>>,
+        plan_path: PathBuf,
+        backup_dir: PathBuf,
+    }
+
+    impl OfflineMigrationFixture {
+        fn new(object_count: usize) -> Self {
+            let data_dir = tempfile::tempdir().unwrap();
+            let operator_dir = tempfile::tempdir().unwrap();
+            let principal_id = "person:local:migration-fixture".to_string();
+            let protection = store_test_principal_root_protection(data_dir.path(), &principal_id);
+            let mut object_uris = Vec::new();
+            let mut object_paths = Vec::new();
+            let mut plaintexts = Vec::new();
+            let mut objects = Vec::new();
+            for index in 0..object_count {
+                let object_uri = format!(
+                    "{}/.AppData/LocalHost/GBA/ucity/save-{index}.sav",
+                    protection.localhost_root
+                );
+                let object_path = rooted_localhost_fs_path(data_dir.path(), &object_uri).unwrap();
+                std::fs::create_dir_all(object_path.parent().unwrap()).unwrap();
+                let plaintext = format!("legacy save {index}").into_bytes();
+                std::fs::write(&object_path, &plaintext).unwrap();
+                objects.push(PrincipalRootMigrationSelectionV1 {
+                    object_uri: object_uri.clone(),
+                    plaintext_sha256: sha256_label(&plaintext),
+                });
+                object_uris.push(object_uri);
+                object_paths.push(object_path);
+                plaintexts.push(plaintext);
+            }
+            let plan = PrincipalRootMigrationPlanV1 {
+                schema: PRINCIPAL_ROOT_MIGRATION_PLAN_SCHEMA.to_string(),
+                principal_id: principal_id.clone(),
+                localhost_root: protection.localhost_root.clone(),
+                objects,
+            };
+            let plan_path = operator_dir.path().join("migration-plan.json");
+            write_owner_only_new_file(&plan_path, &serde_json::to_vec_pretty(&plan).unwrap())
+                .unwrap();
+            let backup_dir = operator_dir.path().join("backups");
+            Self {
+                data_dir,
+                operator_dir,
+                principal_id,
+                localhost_root: protection.localhost_root,
+                object_uris,
+                object_paths,
+                plaintexts,
+                plan_path,
+                backup_dir,
+            }
+        }
+
+        fn assert_all_plaintext(&self) {
+            for (path, plaintext) in self.object_paths.iter().zip(&self.plaintexts) {
+                assert_eq!(std::fs::read(path).unwrap(), *plaintext);
+            }
+        }
+
+        fn assert_all_encrypted(&self) {
+            for ((uri, path), plaintext) in self
+                .object_uris
+                .iter()
+                .zip(&self.object_paths)
+                .zip(&self.plaintexts)
+            {
+                let stored = std::fs::read(path).unwrap();
+                assert_ne!(stored, *plaintext);
+                assert_eq!(
+                    read_principal_root_object(
+                        self.data_dir.path(),
+                        &self.principal_id,
+                        &self.localhost_root,
+                        uri,
+                        path,
+                    )
+                    .unwrap(),
+                    *plaintext
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn offline_migration_changes_only_exactly_selected_objects() {
+        let fixture = OfflineMigrationFixture::new(1);
+        let unselected_uri = format!(
+            "{}/.AppData/LocalHost/GBA/ucity/unselected.sav",
+            fixture.localhost_root
+        );
+        let unselected_path =
+            rooted_localhost_fs_path(fixture.data_dir.path(), &unselected_uri).unwrap();
+        std::fs::write(&unselected_path, b"unselected legacy save").unwrap();
+
+        migrate_principal_root_objects_offline(
+            fixture.data_dir.path(),
+            &fixture.plan_path,
+            &fixture.backup_dir,
+        )
+        .unwrap();
+
+        fixture.assert_all_encrypted();
+        assert_eq!(
+            std::fs::read(unselected_path).unwrap(),
+            b"unselected legacy save"
+        );
+    }
+
+    #[test]
+    fn offline_migration_faults_leave_all_plaintext_or_all_verified_encrypted() {
+        for fault in [
+            PrincipalRootMigrationTestFault::Backup(0),
+            PrincipalRootMigrationTestFault::Backup(1),
+            PrincipalRootMigrationTestFault::Stage(0),
+            PrincipalRootMigrationTestFault::Stage(1),
+            PrincipalRootMigrationTestFault::JournalPrepared,
+            PrincipalRootMigrationTestFault::JournalCommitting,
+            PrincipalRootMigrationTestFault::Commit(0),
+            PrincipalRootMigrationTestFault::Commit(1),
+            PrincipalRootMigrationTestFault::JournalCommitted,
+        ] {
+            let fixture = OfflineMigrationFixture::new(2);
+            inject_principal_root_migration_test_fault(fixture.data_dir.path(), fault);
+            migrate_principal_root_objects_offline(
+                fixture.data_dir.path(),
+                &fixture.plan_path,
+                &fixture.backup_dir,
+            )
+            .expect_err("injected migration fault must fail");
+
+            if fault == PrincipalRootMigrationTestFault::JournalCommitted {
+                fixture.assert_all_encrypted();
+            } else {
+                fixture.assert_all_plaintext();
+            }
+            assert!(
+                !principal_root_migration_journal_path(fixture.data_dir.path())
+                    .unwrap()
+                    .exists()
+            );
+        }
+    }
+
+    #[test]
+    fn offline_migration_recovers_partial_commit_after_restart() {
+        let fixture = OfflineMigrationFixture::new(2);
+        inject_principal_root_migration_test_fault(
+            fixture.data_dir.path(),
+            PrincipalRootMigrationTestFault::CrashAfterCommit(0),
+        );
+        migrate_principal_root_objects_offline(
+            fixture.data_dir.path(),
+            &fixture.plan_path,
+            &fixture.backup_dir,
+        )
+        .expect_err("simulated crash must interrupt migration");
+        assert!(
+            principal_root_migration_journal_path(fixture.data_dir.path())
+                .unwrap()
+                .exists()
+        );
+        assert_ne!(
+            std::fs::read(&fixture.object_paths[0]).unwrap(),
+            fixture.plaintexts[0]
+        );
+        assert_eq!(
+            std::fs::read(&fixture.object_paths[1]).unwrap(),
+            fixture.plaintexts[1]
+        );
+
+        migrate_principal_root_objects_offline(
+            fixture.data_dir.path(),
+            &fixture.plan_path,
+            &fixture.backup_dir,
+        )
+        .expect_err("recovered backups remain operator-owned and require a fresh target");
+
+        fixture.assert_all_plaintext();
+        assert!(
+            !principal_root_migration_journal_path(fixture.data_dir.path())
+                .unwrap()
+                .exists()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
-    fn declarative_inventory_rejects_symlinks() {
+    fn declarative_inventory_and_migration_reject_symlinks() {
         use std::os::unix::fs::symlink;
 
         let data_dir = tempfile::tempdir().unwrap();
@@ -4035,10 +5192,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("rejects symlinks"));
+
+        let fixture = OfflineMigrationFixture::new(1);
+        std::fs::remove_file(&fixture.object_paths[0]).unwrap();
+        let outside = fixture.operator_dir.path().join("outside.sav");
+        std::fs::write(&outside, &fixture.plaintexts[0]).unwrap();
+        symlink(outside, &fixture.object_paths[0]).unwrap();
+        let error = migrate_principal_root_objects_offline(
+            fixture.data_dir.path(),
+            &fixture.plan_path,
+            &fixture.backup_dir,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("symlink"));
     }
 
     #[test]
-    fn declarative_inventory_is_bounded() {
+    fn declarative_inventory_and_migration_plans_are_bounded() {
         let data_dir = tempfile::tempdir().unwrap();
         let principal_id = "person:local:inventory-bound";
         let localhost_root = principal_localhost_root(principal_id);
@@ -4075,6 +5245,20 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("depth bound"));
+
+        let plan = PrincipalRootMigrationPlanV1 {
+            schema: PRINCIPAL_ROOT_MIGRATION_PLAN_SCHEMA.to_string(),
+            principal_id: principal_id.to_string(),
+            localhost_root: localhost_root.clone(),
+            objects: (0..=MAX_MIGRATION_OBJECTS)
+                .map(|index| PrincipalRootMigrationSelectionV1 {
+                    object_uri: format!("{localhost_root}/Documents/{index}.txt"),
+                    plaintext_sha256: sha256_label(format!("{index}").as_bytes()),
+                })
+                .collect(),
+        };
+        let error = validate_principal_root_migration_plan(&plan).unwrap_err();
+        assert!(error.to_string().contains("1-64 objects"));
     }
 
     #[test]
