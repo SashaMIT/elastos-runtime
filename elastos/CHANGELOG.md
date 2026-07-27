@@ -26,6 +26,18 @@ part of the 0.5.0 release history.
 - Extracted People from Home into a standalone first-party app capsule with an
   app-scoped launch token while keeping profile, discovery, requests, contacts,
   removal, and Chat handoff Runtime-mediated.
+- Added signed Home launch-token v4 authority with exact resource, actor,
+  principal, proof, grant, session, lifetime, and non-delegatable bindings.
+- Added the typed Wallet Bus v2.3 boundary: Wallet Provider owns keys, accounts,
+  proofs, approval execution, and validated chain outcomes, while Runtime owns
+  launch authorization, its private adapter, and durable effects.
+- Added durable exact-intent passkey step-up capabilities bound to the original
+  launch, operation, and canonical request digest with one-shot consumption.
+- Added managed Wallet recovery-set handling, Full Recovery content binding,
+  exact completion verification, and atomic auth-root reassignment.
+- Added Runtime-owned durable transaction effects that reconcile uncertain or
+  recorded Chain dispatch without rebroadcasting, plus a trusted Home edge
+  adapter for typed injected-connector handoffs.
 
 ### Fixed
 - Fixed Home launch classification so browser projections are attached as
@@ -39,6 +51,12 @@ part of the 0.5.0 release history.
 - Made passkey session refresh atomically revoke its predecessor, restricted
   first-owner enrollment to local Runtime access, and removed unauthenticated
   capsule bootstrap plus obsolete standalone Recovery Kit routes.
+- Made authority-bearing writes activate signed, retained audit checkpoints
+  that reject rollback, same-sequence substitution, truncation, foreign
+  signatures, and unsupported unchained history.
+- Closed generic Wallet authority paths so production routes require typed
+  operations and Wallet authority derived from successful launch-token
+  validation rather than caller input, partial context, or provider data.
 - Rejected archive links and host-path escapes during capsule install and
   browser asset serving.
 

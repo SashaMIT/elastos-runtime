@@ -33,15 +33,19 @@ That means:
 - authority must be narrow, auditable, and revocable
 - missing authority should fail closed
 
-## 4. Carrier Plane For Local And Off-Box
+## 4. Carrier Plane For Local And Off-Box Is Not The Capsule Contract
 
-Capsule communication should default to the Carrier capability plane whether the
-target is local or remote.
+Capsules invoke typed, capability-secured ElastOS Bus resources whether the
+target is local or remote. Runtime owns authority, routing, lifecycle, and
+audit; providers own operation and protocol semantics. Carrier is the
+authenticated transport for off-box peer or content communication when Runtime
+routing selects it, not the capsule API or a required local envelope.
 
 That means:
-- capsules should know Carrier-style capability calls, not host routes, raw sockets, browser endpoints, or provider internals
+- capsules should know typed ElastOS Bus resources, not host routes, raw sockets, browser endpoints, or provider internals
 - moving a target between same-runtime, same-device, LAN, or remote peer must not require capsule code changes
 - local loopback, HTTP, WebSocket, `postMessage`, stdio, or in-process calls are host adapters below the capsule contract
+- Carrier remains the authenticated off-box transport, discovery, replication, and content-delivery plane behind those resources
 - content publication should go through a content/availability provider contract, not raw IPFS/Kubo/gateway calls from app capsules
 - ordinary public-web substitutes are a bug unless explicitly approved as edge adapters
 - bootstrap exceptions must stay narrow, visible, and fail-closed

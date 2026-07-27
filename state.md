@@ -1,6 +1,6 @@
 # State
 
-Last updated: 2026-07-16 UTC
+Last updated: 2026-07-27 UTC
 
 This file records public-safe current truth for the 0.5.0 line and active
 feature branches. Historical
@@ -78,6 +78,56 @@ the public repository.
   branch; any future algorithm change requires an explicit schema version,
   algorithm identifier, golden vectors, and a signed transition anchor rather
   than rewriting retained history.
+
+## Authority And Wallet Truth
+
+- Home-launched authority uses signed `elastos.home.launch-token/v4` envelopes.
+  Runtime validation binds the selected resource, executable and authority
+  actors, principal, proof binding, grant, session, lifetime, and
+  non-delegatability. Wallet authority is projected only from that successful
+  validation, never from caller input, provider data, or a partial Home context.
+- Authority-bearing writes activate a signed, SHA-256-linked audit checkpoint.
+  The retained activation anchor advances with the chain and fails closed on
+  rollback, same-sequence substitution, truncation, foreign signatures, or
+  unsupported unchained history.
+- Wallet Bus v2.3 is the typed Runtime/Wallet Provider boundary. Wallet
+  Provider owns keys, accounts, wallet proofs, approval execution, and
+  validated chain-outcome projection; Runtime owns launch authorization,
+  orchestration, the private adapter, and durable effects. Startup accepts only
+  the exact provider identity and protocol version.
+- Passkey step-up is a durable, one-shot exact-intent capability bound to the
+  original signed launch, principal/session/proof context, operation, and
+  canonical request digest. It cannot be substituted, delegated, or replayed.
+- Managed Recovery keeps Wallet key semantics inside Wallet Provider. Full
+  Recovery binds the principal-root bundle to the complete managed Wallet set,
+  verifies exact completion, and atomically reassigns auth-root ownership before
+  returning the terminal success response.
+- Root-protection activation inventories the bounded protected-object
+  declarations supplied by storage owners. A protection record or syntactically
+  valid envelope is not proof of protection: every declared existing envelope
+  must authenticate and decrypt under the exact retained protection, while
+  Recovery import or reassignment verifies the exact Recovery Kit-derived
+  candidate key before archive, protection, principal/session, or audit
+  mutation. Plaintext returns a bounded migration-required outcome; malformed,
+  tampered, wrong-key, and undecryptable envelopes fail closed distinctly.
+  Fresh Recovery export requires an empty declared inventory before consuming
+  step-up authority. Recovery status keeps configured protection distinct from
+  all declared objects being encrypted. Recovery surfaces expose only bounded
+  counts and action codes, never object paths or key material. The offline
+  journaled helper repairs only exact selected objects on an already-protected
+  offline root; it does not activate an unprotected legacy root. BrowserProfiles
+  and provider-internal logs remain outside the protected-object inventory.
+- Runtime owns durable transaction-effect state before Wallet or Chain
+  dispatch. It binds approval, signed transaction, validated Wallet outcome,
+  Chain observation, receipt, and audit work to one effect identity; retry
+  reconciles recorded or uncertain dispatch and never rebroadcasts it.
+- Generic Wallet authority paths are closed. Runtime production routes use
+  typed operations plus verified Wallet authority; retired generic provider
+  operations and caller-supplied authority are rejected before dispatch.
+- The Home connector bridge is a trusted edge adapter. Dedicated connector
+  projections may use their browser wallet APIs, while Home validates launch
+  and handoff authority and relays only typed Wallet effects. Ordinary apps and
+  Browser pages do not receive injected-wallet or raw Wallet Provider authority.
 
 ## Proof Path Ledger
 

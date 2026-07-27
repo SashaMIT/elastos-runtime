@@ -260,9 +260,12 @@ The same capsule kernel call may route to:
 - a remote runtime over Carrier
 - a provider capsule that owns a protocol such as IPFS, BTC, ELA, DID, or WebSpace
 
-The capsule must not branch on those cases. The runtime and provider plane own
-routing, authorization, transport, and audit. This is the practical meaning of
-"capsules know only Carrier."
+The capsule invokes only typed, capability-secured ElastOS Bus resources and
+must not branch on those cases. Runtime owns authorization, routing, lifecycle,
+and audit, while providers own operation and protocol semantics. Carrier is an
+optional authenticated transport adapter behind those resources when Runtime
+routing selects remote peer or content communication; it is not the capsule API
+and is not required for local dispatch.
 
 DID signing follows the same rule. Provider capsules may hold DID material, but
 ordinary capsules must request typed signing intents such as `sign_chat_message`
@@ -277,7 +280,7 @@ These rules keep the model coherent:
    - they depend on WebSpace/provider contracts
 
 2. **Capsules have no ambient network**
-   - the default capsule contract is Carrier-only communication with the node/runtime
+   - the capsule contract is typed, capability-secured ElastOS Bus resources
    - internet access, local host access, or third-party fetches are granted capabilities, not guest NICs
    - if a capsule needs broader network behavior, that should be explicit in the manifest and enforced by the node
 
@@ -350,8 +353,8 @@ Guest networking is useful, but it is not the default ElastOS model.
 The preferred model is:
 
 - capsules get no ambient network
-- capsules talk to the node through Carrier and the Capsule Runtime bridge
-- the node brokers allowed effects through `carrier_invoke` calls and capability grants
+- capsules invoke typed, capability-secured ElastOS Bus resources through the Capsule Runtime bridge
+- the node brokers allowed effects through capability grants and typed resource calls; Carrier transports remote peer or content communication when Runtime routing selects it
 
 That means:
 
@@ -363,11 +366,12 @@ Guest networking remains useful as an explicit compatibility mode for:
 
 - provider capsules that must expose or consume real guest TCP services
 - legacy workloads that assume raw sockets or a conventional Linux network stack
-- migration paths while a workload is being adapted to the Carrier/provider model
+- migration paths while a workload is being adapted to the Bus/provider model
 
 So the long-term rule is:
 
-- **Carrier-only by default**
+- **typed ElastOS Bus resources by default**
+- **Carrier transport only for selected off-box peer or content communication**
 - **guest network only when explicitly requested and justified**
 
 ## SmartWeb Alignment

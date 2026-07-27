@@ -44,7 +44,7 @@ ambient internet authority.
 The capsule-facing contract must be the same whether an effect is local or
 remote:
 
-`capsule -> runtime capability -> Carrier/provider plane -> object/service`
+`capsule -> typed ElastOS Bus resource -> Runtime authority/routing -> provider operation`
 
 People surfaces are discovery and trust views, not authority shortcuts. A
 contact may advertise typed `elastos.service.offer/v1` cards for conversation,
@@ -64,17 +64,19 @@ vault/content/key contract exists.
 
 That means app, viewer, and content capsules do not branch on "local file",
 "IPFS", "Telegram", "browser", or "internet". They request a capability-scoped
-operation against an object or service. The runtime authorizes and routes it.
-Carrier or a provider performs the effect. Protocol-specific code belongs in
-provider capsules or explicit system services, not in ordinary apps and not in
-the gateway edge.
+operation against an object or service. Runtime owns authority, routing,
+lifecycle, and audit; providers own operation and protocol semantics. Carrier
+transports authenticated off-box peer or content communication when Runtime
+routing selects it; it is not the capsule API and is not required for local
+dispatch. Protocol-specific code belongs in provider capsules or explicit
+system services, not in ordinary apps and not in the gateway edge.
 
 For executable capsules, this contract should appear as a capsule-local kernel
-or ABI. The capsule boots against that kernel, uses Carrier-style calls such as
-invoke/read/write/subscribe, and receives object handles and capability grants.
-HTTP routes, browser messages, stdio, loopback, and in-process calls may still be
-used by host adapters, but they are below the capsule contract and must not
-become product APIs.
+or ABI. The capsule boots against that kernel, invokes typed,
+capability-secured ElastOS Bus resources, and receives object handles and
+capability grants. HTTP routes, browser messages, stdio, loopback, and
+in-process calls may still be used by host adapters, but they are below the
+capsule contract and must not become product APIs.
 
 The browser follows the same rule. The target browser capsule is not an iframe
 and not a normal host tab with ambient internet. It is a Browser Engine Adapter
@@ -138,6 +140,22 @@ data-key ID, and object URI. Protected roots reject plaintext reads instead of
 silently migrating or falling back. A lost RP domain or deleted passkey must not
 be papered over by a device-global key; if no recovery protector exists, the
 encrypted root is intentionally unrecoverable.
+Before activation, Runtime inventories the bounded protected-object declarations
+supplied by storage owners. Neither a protection record nor envelope syntax is
+proof that an object is protected. With an existing protection, every declared
+existing envelope must bind the principal, root, object URI, and data-key ID and
+must authenticate and decrypt under the exact retained key. Fresh Recovery
+export requires the declared inventory to be empty before step-up consumption,
+archive creation, protection storage, or audit. Recovery import and reassignment
+derive the candidate protection and key only from the verified Recovery Kit,
+then authenticate every declared existing envelope against that exact candidate
+before archive, protection, principal/session, or audit mutation. Plaintext
+returns the bounded migration-required outcome; malformed, tampered,
+wrong-key, and undecryptable envelopes fail closed distinctly. The offline
+journaled helper repairs only exact, hash-bound selected objects on an
+already-protected offline root; it does not activate an unprotected legacy root.
+BrowserProfiles and provider-internal logs remain outside this protected-object
+inventory.
 Recovery envelopes should be crypto-agile and quantum-conscious: AES-256 or
 ChaCha20-Poly1305 for bulk encryption, ML-KEM-768 or stronger for future
 public-key wrapping, HQC as a later backup KEM when standardized, ML-DSA plus
@@ -168,11 +186,16 @@ envelope. If a browser, authenticator, or native host cannot provide the PRF
 extension, the flow must fail honestly or use another explicit protector such as
 Recovery Kit or DID-backed recovery.
 
-Recovery status may report a root as recoverable only when a matching
-`PrincipalRootProtectionV1` record exists for the active principal and rooted
-localhost user area and at least one protector has been verified. Cross-principal
-protection records must not affect another user's status, and malformed matching
-records fail closed instead of silently downgrading into an unprotected status.
+Recovery status keeps `protection_configured` separate from
+`root_encrypted`. It may report `root_encrypted=true` only after every declared
+existing object has authenticated under the exact retained protection, and may
+report a root as recoverable only when a matching `PrincipalRootProtectionV1`
+record exists for the active principal and rooted localhost user area and at
+least one protector has been verified. Declared plaintext leaves
+`root_encrypted=false` with a bounded migration action. Cross-principal,
+malformed, tampered, wrong-key, and undecryptable state fails closed. Recovery
+surfaces expose only bounded counts and action codes, never object paths or key
+material.
 
 ### Identity, Names, and Object Claims
 

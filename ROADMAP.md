@@ -12,7 +12,7 @@ For current state, see [state.md](state.md).
 Make this repository the trusted local runtime layer of ElastOS:
 - execute capsules predictably
 - expose one coherent local object model
-- use the Carrier/provider plane as the secure communication and content contract for local and off-box effects
+- use typed, capability-secured ElastOS Bus resources as the capsule contract, with Carrier selected behind them for authenticated off-box communication and content transport
 - make local and remote effects look like the same capability-scoped plane from the capsule's point of view
 - keep release, install, update, share, and site flows boring
 - give ElastOS a stable default Home without weakening the runtime model
@@ -30,16 +30,20 @@ That includes the default local front door, the capsule execution model, and the
 
 The PC2 idea is not "no connectivity." It is "no ambient internet."
 Capsules should not see raw network, host files, IPFS APIs, databases, or other
-capsules as things they can directly reach. They see capability-scoped runtime
-operations. The runtime authorizes the request, Carrier or a provider performs
-the effect, and audit/provenance records stay attached to the operation.
+capsules as things they can directly reach. They invoke typed,
+capability-secured ElastOS Bus resources. Runtime owns authority, routing,
+lifecycle, and audit; providers own operation and protocol semantics. Carrier
+transports authenticated off-box peer or content communication when Runtime
+routing selects it.
 
 The correct local/remote abstraction is therefore:
 
-`capsule -> runtime capability -> Carrier/provider plane -> object/service`
+`capsule -> typed ElastOS Bus resource -> Runtime authority/routing -> provider operation`
 
 HTTP/TLS, browser frames, localhost ports, IPFS, Matrix, Telegram, Nostr, or a
-hosted social-network drive can all exist underneath that line. They are adapters
+hosted social-network drive can all exist underneath that line. Carrier may
+transport remote peer or content effects behind the resource/provider boundary,
+but it is not the capsule API or required for local dispatch. These are adapters
 or provider implementations, not the capsule contract and not the product truth.
 
 Out-of-the-box authentication should start with passkeys/WebAuthn because it gives
@@ -203,9 +207,11 @@ Future plans should pass this gate before implementation:
 
 ## Near-Term Direction
 
-### 0. Enforce capsule authority through the runtime/Carrier plane
+### 0. Enforce capsule authority through typed ElastOS Bus resources
 
-Normal app, viewer, and content capsules should be Carrier-only by default:
+Normal app, viewer, and content capsules should invoke typed,
+capability-secured ElastOS Bus resources without branching on local versus
+remote topology:
 - no `guest_network`
 - no host process execution
 - no raw off-box transport
