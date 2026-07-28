@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -47,6 +47,7 @@ const DISPLAY_HEIGHT_BOOT_ARG: &str = "elastos.browser_height";
 const DEFAULT_HIBERNATION_MAX_ENTRIES: u32 = 4;
 const DEFAULT_HIBERNATION_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 const HIBERNATION_LIFETIME_LOCK: &str = ".lifetime.lock";
+const DISK_LIFETIME_LOCK_SUFFIX: &str = ".lifetime.lock";
 const VM_ICE_ENV_KEYS: [&str; 8] = [
     "ELASTOS_BROWSER_VM_ICE_SERVER",
     "ELASTOS_BROWSER_VM_ICE_SERVERS_JSON",
@@ -652,24 +653,30 @@ impl Drop for LifetimeFileLock {
 }
 
 impl LifetimeFileLock {
-    fn acquire_existing(path: &Path, resource: &str) -> Result<Self, String> {
-        Self::acquire(path, resource, false)
-    }
-
     fn acquire_lock_file(path: &Path, resource: &str) -> Result<Self, String> {
-        Self::acquire(path, resource, true)
+        Self::acquire(path, path, resource)
     }
 
-    fn acquire(path: &Path, resource: &str, create: bool) -> Result<Self, String> {
-        let file = open_lifetime_lock(path, create)?;
+    fn acquire_disk_sidecar(disk_path: &Path, resource: &str) -> Result<Self, String> {
+        Self::acquire(&disk_lifetime_lock_path(disk_path), disk_path, resource)
+    }
+
+    fn acquire(lock_path: &Path, resource_path: &Path, resource: &str) -> Result<Self, String> {
+        let file = open_lifetime_lock(lock_path, true)?;
         match try_lock_exclusive(&file)? {
             true => Ok(Self {
-                _path: path.to_path_buf(),
+                _path: lock_path.to_path_buf(),
                 file,
             }),
-            false => Err(resources_in_use_error(resource, path)),
+            false => Err(resources_in_use_error(resource, resource_path)),
         }
     }
+}
+
+fn disk_lifetime_lock_path(disk_path: &Path) -> PathBuf {
+    let mut lock_path = disk_path.as_os_str().to_os_string();
+    lock_path.push(DISK_LIFETIME_LOCK_SUFFIX);
+    PathBuf::from(lock_path)
 }
 
 fn open_lifetime_lock(path: &Path, create: bool) -> Result<File, String> {
@@ -681,7 +688,12 @@ fn open_lifetime_lock(path: &Path, create: bool) -> Result<File, String> {
         }
         options.create(true).mode(0o600);
     }
-    options.open(path).map_err(|err| err.to_string())
+    let file = options.open(path).map_err(|err| err.to_string())?;
+    if create {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(file)
 }
 
 fn try_lock_exclusive(file: &File) -> Result<bool, String> {
@@ -1164,7 +1176,7 @@ fn prepare_launch_rootfs(
     {
         return Ok(PreparedLaunchRootfs {
             path: paths.rootfs_path.clone(),
-            _lock: Some(LifetimeFileLock::acquire_existing(
+            _lock: Some(LifetimeFileLock::acquire_disk_sidecar(
                 &paths.rootfs_path,
                 "shared writable Browser VZ rootfs",
             )?),
@@ -1288,7 +1300,10 @@ fn prepare_browser_profile_disk(request: &Value) -> Result<PreparedBrowserProfil
     ensure_sparse_profile_disk(&disk_path)?;
     Ok(PreparedBrowserProfileDisk {
         profile_key,
-        _lock: LifetimeFileLock::acquire_existing(&disk_path, "principal Browser profile disk")?,
+        _lock: LifetimeFileLock::acquire_disk_sidecar(
+            &disk_path,
+            "principal Browser profile disk",
+        )?,
         path: disk_path,
     })
 }
@@ -2745,12 +2760,24 @@ mod tests {
             }
         });
         let owner = prepare_browser_profile_disk(&request).unwrap();
+        let lock_path = disk_lifetime_lock_path(&disk_path);
+        assert_eq!(
+            lock_path,
+            PathBuf::from(format!(
+                "{}{}",
+                disk_path.display(),
+                DISK_LIFETIME_LOCK_SUFFIX
+            ))
+        );
+        assert_eq!(fs::metadata(&lock_path).unwrap().mode() & 0o777, 0o600);
+        assert_disk_inode_is_unlocked(&disk_path);
 
         let error = prepare_browser_profile_disk(&request).unwrap_err();
         let typed: Value = serde_json::from_str(&error).unwrap();
         assert_eq!(typed["schema"], "elastos.browser.engine.launch-error/v1");
         assert_eq!(typed["code"], "resources_in_use");
         assert_eq!(typed["resource"], "principal Browser profile disk");
+        assert_eq!(typed["path"], disk_path.to_string_lossy().as_ref());
 
         drop(owner);
         prepare_browser_profile_disk(&request).unwrap();
@@ -2946,14 +2973,39 @@ mod tests {
         std::env::set_var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH", "0");
         let (paths, _) = hibernation_fixture_paths(tmp.path());
         let owner = prepare_launch_rootfs(&paths, None).unwrap();
+        let lock_path = disk_lifetime_lock_path(&paths.rootfs_path);
+        assert_eq!(
+            lock_path,
+            PathBuf::from(format!(
+                "{}{}",
+                paths.rootfs_path.display(),
+                DISK_LIFETIME_LOCK_SUFFIX
+            ))
+        );
+        assert_eq!(fs::metadata(&lock_path).unwrap().mode() & 0o777, 0o600);
+        assert_disk_inode_is_unlocked(&paths.rootfs_path);
 
         let error = prepare_launch_rootfs(&paths, None).unwrap_err();
         let typed: Value = serde_json::from_str(&error).unwrap();
         assert_eq!(typed["code"], "resources_in_use");
         assert_eq!(typed["resource"], "shared writable Browser VZ rootfs");
+        assert_eq!(typed["path"], paths.rootfs_path.to_string_lossy().as_ref());
 
         drop(owner);
         prepare_launch_rootfs(&paths, None).unwrap();
+    }
+
+    fn assert_disk_inode_is_unlocked(disk_path: &Path) {
+        let disk = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(disk_path)
+            .unwrap();
+        assert!(
+            try_lock_exclusive(&disk).unwrap(),
+            "disk inode should remain available to Virtualization.framework"
+        );
+        assert_eq!(unsafe { libc::flock(disk.as_raw_fd(), libc::LOCK_UN) }, 0);
     }
 
     #[test]
