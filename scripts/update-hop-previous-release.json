@@ -1,8 +1,8 @@
 {
-  "head_cid": "QmYkUzB78nsxqz3GFMobdLvonJyTb8cQeKL5gc7xmz49ub",
-  "release_cid": "QmbcBoSKzxNRXeHthZCJBFfSqjAPtjSEQeejP6Nj6E5S7p",
-  "release_sha256": "74fb157f6e7aa39d0f44f3591954ddc90c1e7ac92a8a31629e66bc3978cd5a35",
+  "head_cid": "QmTEjZh4JuXA2UrvG9cwBLnrBUCGCwKNvZbXRX4haAThCH",
+  "release_cid": "QmcM9M5u6uPyqbT5bqmKpb1i3MXZygdKou8WLSMggfB13s",
+  "release_sha256": "a29d6c79eab5bba1db1efc2f84e8b5c8012a4ab947e067162a8b7b24b9fe4b88",
   "schema": "elastos.update-hop.previous-release/v1",
   "signer_did": "did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe",
-  "version": "2.0.2-rc.3"
+  "version": "2.0.2"
 }
