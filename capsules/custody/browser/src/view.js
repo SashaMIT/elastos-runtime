@@ -80,7 +80,8 @@ const FOUND_STATUS_LINES = Object.freeze({
   unreachable: "Not reachable right now",
   needs_update: NEEDS_UPDATE_LINE,
 });
-const OFFER_SWITCH_LABEL = "Offer custody to my contacts";
+const OFFER_SWITCH_ON = "Stop pool hosting";
+const OFFER_SWITCH_OFF = "Allow pool hosting";
 const OFFER_PRIVACY_LINE = "Your contacts can see that this Home offers custody, with its Run by, Location and roles.";
 const MESSAGES_OFF_LINE = "Custody messages are off. Contacts cannot send this Home requests until you enable them.";
 
@@ -165,10 +166,41 @@ export function createView(state) {
       || `Share ${share}`;
   }
 
-  // Every Pools screen ends with the pools this Home uses (Plan B T4.3).
+  // Every Pools screen ends with served and known pools in separate cards.
   function poolsMarkup() {
     const main = ownPoolMarkup();
-    return state.summary ? `${main}${knownPoolsMarkup()}` : main;
+    if (!state.summary) {
+      return main;
+    }
+    return `${main}${servedPoolsOverviewMarkup()}${knownPoolsMarkup()}`;
+  }
+
+  function summaryBadge() {
+    if (!state.summary || typeof state.summary !== "object" || Array.isArray(state.summary)) {
+      return { text: "Loading", tone: "pending", servingCount: 0 };
+    }
+    const summary = state.summary;
+    const servings = arrayValue(summary.serving);
+    const servingCount = servings.length;
+    if (summary.pool_installed === true) {
+      if (servingCount > 0) {
+        const word = servingCount === 1 ? "pool" : "pools";
+        return { text: `Serving ${servingCount} ${word}`, tone: "ok", servingCount };
+      }
+      if (homeNeedsRestart()) {
+        return { text: "Needs setup", tone: "pending", servingCount };
+      }
+      return { text: "Ready", tone: "ok", servingCount };
+    }
+    const key = summary.signing_key?.present === true;
+    const chain = summary.chain?.ready === true;
+    if (!key || !chain) {
+      return { text: "Needs setup", tone: "pending", servingCount };
+    }
+    if (state.step === "sign") {
+      return { text: "Signing", tone: "pending", servingCount };
+    }
+    return { text: "Needs setup", tone: "pending", servingCount };
   }
 
   function ownPoolMarkup() {
@@ -729,6 +761,38 @@ export function createView(state) {
       </div>`;
   }
 
+  // Read-only list of pools this Home serves, on the Pools tab.
+  function servedPoolsOverviewMarkup() {
+    const summary = objectValue(state.summary);
+    const servings = arrayValue(summary.serving).map(readServing).filter(Boolean);
+    if (!servings.length) {
+      if (state.servedPools?.failed === true) {
+        return `<section class="cp-card cp-card-raised" aria-labelledby="served-pools-title">
+            <h2 class="cp-section-title" id="served-pools-title">Pools this Home serves</h2>
+            <p class="cp-help" data-tone="danger">The served pools could not be read.</p>
+          </section>`;
+      }
+      return "";
+    }
+    const rows = servings.map((serving) => {
+      const status = servingStatus(serving);
+      const name = serving.ownerName
+        ? escapeHtml(serving.ownerName)
+        : (serving.ownerDid ? `<code>${escapeHtml(middleTruncate(serving.ownerDid, 12, 8))}</code>` : "Another Home");
+      const chips = [
+        chipMarkup(status.word, status.tone),
+        serving.runBy ? chipMarkup(`Run by ${serving.runBy}`) : "",
+        serving.location ? chipMarkup(serving.location) : "",
+      ].join("");
+      return `<div class="cp-row" role="listitem"><div><h4 class="cp-row-title">${name}</h4><div class="cp-row-meta">${chips}</div></div></div>`;
+    }).join("");
+    return `<section class="cp-card cp-card-raised" aria-labelledby="served-pools-title">
+        <h2 class="cp-section-title" id="served-pools-title">Pools this Home serves</h2>
+        <p class="cp-desc">Open the Nodes tab to manage hosting, offers, and stop serving.</p>
+        <div class="cp-list" role="list">${rows}</div>
+      </section>`;
+  }
+
   // The pools this Home uses to buy and play, and Add a pool.
   function knownPoolsMarkup() {
     const known = objectValue(state.knownPools);
@@ -752,7 +816,7 @@ export function createView(state) {
     const error = add.error ? `<p class="cp-help" data-tone="danger" role="alert">${escapeHtml(add.error)}</p>` : "";
     const added = add.added ? `<p class="cp-help" role="status">${escapeHtml(add.added)}</p>` : "";
     return `<section class="cp-card cp-card-raised" aria-labelledby="known-pools-title">
-        <h2 class="cp-section-title" id="known-pools-title">Pools this Home uses</h2>
+        <h2 class="cp-section-title" id="known-pools-title">Pools this Home uses for content</h2>
         <p class="cp-desc">${escapeHtml(KNOWN_POOLS_LINE)}</p>
         ${list}
         <div class="cp-field"><label for="pool-address">Pool address</label><input class="cp-input" id="pool-address" type="text" autocomplete="off" spellcheck="false" data-field="pool-address" data-focus="pool-address" value="${escapeHtml(readText(add.address))}"${add.error ? ' aria-invalid="true"' : ""}${busy}></div>
@@ -953,7 +1017,8 @@ export function createView(state) {
     const messages = view.messagesEnabled || blocked
       ? ""
       : `<div class="cp-stack cp-offer-messages"><p class="cp-help" data-tone="pending">${escapeHtml(MESSAGES_OFF_LINE)}</p><div><button class="cp-btn cp-btn-sm" type="button" data-action="offer-messages"${busy ? " disabled" : ""}>Enable custody messages</button></div></div>`;
-    return card(`<div><button class="cp-switch" type="button" role="switch" aria-checked="${view.enabled}" aria-describedby="offer-privacy" data-action="offer-switch" data-focus="offer-switch"${switchOff}><span class="cp-switch-label">${escapeHtml(OFFER_SWITCH_LABEL)}</span><span class="cp-switch-track" aria-hidden="true"></span></button>
+    const switchLabel = view.enabled ? OFFER_SWITCH_ON : OFFER_SWITCH_OFF;
+    return card(`<div><button class="cp-switch" type="button" role="switch" aria-checked="${view.enabled}" aria-describedby="offer-privacy" data-action="offer-switch" data-focus="offer-switch"${switchOff}><span class="cp-switch-label">${escapeHtml(switchLabel)}</span><span class="cp-switch-track" aria-hidden="true"></span></button>
         <p class="cp-help" id="offer-privacy">${escapeHtml(OFFER_PRIVACY_LINE)}</p></div>
         ${blocked ? `<p class="cp-note">${escapeHtml(HOLDS_CUSTODY_LINE)}</p>` : ""}
         ${field("offer-run-by", "Run by", "offer_run_by", runBy, RUN_BY_HELP, runByBad)}
@@ -980,5 +1045,6 @@ export function createView(state) {
     shareName,
     poolsMarkup,
     hostingMarkup,
+    summaryBadge,
   };
 }

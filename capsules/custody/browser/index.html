@@ -6,9 +6,8 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
   <title>Custody · ElastOS</title>
   <script src="./elastos-theme.js"></script>
-  <script src="./elastos-drawer.js"></script>
   <link rel="stylesheet" href="./elastos-ui.css">
-  <link rel="stylesheet" href="./style.css?v=custody-20261027e">
+  <link rel="stylesheet" href="./style.css?v=custody-20261130a">
 </head>
 <body>
   <section id="locked-shell" class="locked-shell hidden">
@@ -20,36 +19,52 @@
   </section>
 
   <main id="custody-shell" class="cp-shell hidden" aria-label="Custody">
-    <aside id="custody-sidebar" class="cp-sidebar" aria-label="Custody sections" data-el-drawer>
-      <button class="cp-nav" type="button" data-el-drawer-close data-section-target="pools" aria-current="page">
-        <span class="cp-icon cp-icon-pool" aria-hidden="true"></span>
-        <span>Pools</span>
-      </button>
-      <button class="cp-nav" type="button" data-el-drawer-close data-section-target="hosting">
-        <span class="cp-icon cp-icon-host" aria-hidden="true"></span>
-        <span>Hosting</span>
-      </button>
-    </aside>
+    <header class="cp-topbar" aria-label="Custody navigation">
+      <div class="cp-topbar-brand">
+        <span class="cp-brand-title">Custody</span>
+      </div>
+      <nav class="cp-topbar-tabs" aria-label="Custody sections">
+        <button class="cp-tab" type="button" data-section-target="pools" aria-current="page">
+          <span>Pools</span>
+        </button>
+        <button class="cp-tab" type="button" data-section-target="nodes">
+          <span>Nodes</span>
+          <span id="nodes-tab-badge" class="cp-tab-badge tnum hidden" aria-hidden="true"></span>
+        </button>
+      </nav>
+      <div class="cp-topbar-end">
+        <span id="custody-summary-badge" class="cp-summary-badge" role="status" data-tone="pending">Loading</span>
+      </div>
+    </header>
 
-    <section class="cp-main" data-el-drawer-room="custody-sidebar">
+    <section class="cp-main">
       <div class="cp-content">
         <div class="cp-content-inner">
-          <div class="cp-page-head">
-            <button type="button" class="el-drawer-toggle" data-el-drawer-toggle="custody-sidebar" aria-label="Show sections"></button>
-            <h1 class="cp-page-title">Pools</h1>
-          </div>
-
-          <section id="pools" class="cp-section cp-stack" aria-label="Pools"></section>
-
-          <section id="hosting" class="cp-section cp-stack" aria-label="Hosting" hidden>
-            <section class="cp-card cp-card-raised cp-hosting" aria-labelledby="hosting-title">
+          <section id="pools" class="cp-section cp-stack" aria-label="Pools">
+            <header class="cp-page-head">
               <div>
-                <h2 class="cp-section-title cp-hosting-title" id="hosting-title">Pools this Home serves</h2>
+                <h1 class="cp-page-title">Pools</h1>
+                <p class="cp-desc">Form the custody pool for this Home and register pools you buy from.</p>
+              </div>
+            </header>
+            <div id="pools-body" class="cp-stack"></div>
+          </section>
+
+          <section id="nodes" class="cp-section cp-stack" aria-label="Nodes" hidden>
+            <header class="cp-page-head">
+              <div>
+                <h1 class="cp-page-title">Nodes</h1>
+                <p class="cp-desc">Set up this Home's node and manage custody you offer or serve.</p>
+              </div>
+            </header>
+            <section class="cp-card cp-card-raised cp-hosting" aria-labelledby="nodes-serving-title">
+              <div>
+                <h2 class="cp-section-title cp-hosting-title" id="nodes-serving-title">Pools this Home serves</h2>
                 <p class="cp-desc">This Home keeps shares for the pools below. A pool owner asks this Home to join; you approve in Inbox.</p>
               </div>
               <p class="cp-note">To make this Home one of the nodes in its own pool, use <b>Include this Home</b> in Pools.</p>
             </section>
-            <div id="hosting-node" class="cp-stack" hidden></div>
+            <div id="hosting-node" class="cp-stack"></div>
           </section>
         </div>
       </div>
@@ -57,6 +72,6 @@
   </main>
 
   <input id="card-file" class="hidden" type="file" accept=".node-card,text/plain" tabindex="-1" aria-hidden="true">
-  <script type="module" src="./main.js?v=custody-20261113e"></script>
+  <script type="module" src="./main.js?v=custody-20261130a"></script>
 </body>
 </html>
