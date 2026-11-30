@@ -92,40 +92,24 @@ fn test_market_directory_bounds_what_the_index_says() {
     assert_eq!(channels[0].categories.len(), 8);
 }
 
-/// Marketplace's approval is its own. The Creator's channel-list approval must
-/// not enable it, and its own must not enable the Creator's -- one endpoint is
-/// not one consent, and the two surfaces ask for different things.
+/// Creator and Marketplace ask different read-only questions of the same Base
+/// directory. One approval grants that public read boundary to both surfaces;
+/// request and audit identities remain separate.
 #[test]
-fn test_market_directory_is_not_approved_by_the_creator_s_approval() {
-    let creator_policy = || {
-        Some(OnchainDirectoryPolicy {
-            schema: "elastos.creator.channel-directory-policy/v1".to_string(),
-            source: "onchain_graphql".to_string(),
-            external_http_approved: true,
-            approved_by_principal_id: "did:example:someone".to_string(),
-            approved_at: 1_731_000_000,
-        })
-    };
-    let market_policy = || {
-        Some(OnchainDirectoryPolicy {
-            schema: "elastos.marketplace.directory-policy/v1".to_string(),
-            source: "onchain_graphql".to_string(),
-            external_http_approved: true,
-            approved_by_principal_id: "did:example:someone".to_string(),
-            approved_at: 1_731_000_000,
-        })
-    };
-    // `load_policy` is what refuses a file written for another surface, so the
-    // schemas are asserted to differ rather than the decision being asked to
-    // tell them apart after the fact.
-    assert_ne!(
+fn test_market_and_creator_share_the_public_directory_grant() {
+    assert_eq!(
         CREATOR_CHANNEL_DIRECTORY.policy_schema,
         MARKET_DIRECTORY.policy_schema
     );
-    assert_ne!(
+    assert_eq!(
+        CREATOR_CHANNEL_DIRECTORY.policy_root,
+        MARKET_DIRECTORY.policy_root
+    );
+    assert_eq!(
         CREATOR_CHANNEL_DIRECTORY.policy_file,
         MARKET_DIRECTORY.policy_file
     );
+    // The two Inbox requests and audit streams still identify their callers.
     assert_ne!(
         CREATOR_CHANNEL_DIRECTORY.approve_action_id,
         MARKET_DIRECTORY.approve_action_id
@@ -134,19 +118,62 @@ fn test_market_directory_is_not_approved_by_the_creator_s_approval() {
         CREATOR_CHANNEL_DIRECTORY.request_id,
         MARKET_DIRECTORY.request_id
     );
-    // Neither surface reads the other's environment variables either.
-    assert_ne!(
-        CREATOR_CHANNEL_DIRECTORY.approved_env,
-        MARKET_DIRECTORY.approved_env
-    );
-    assert!(MARKET_DIRECTORY
-        .source_decision(|_| None, creator_policy)
-        .is_ok());
+
+    let dir = tempfile::tempdir().unwrap();
+    CREATOR_CHANNEL_DIRECTORY
+        .store_policy(dir.path(), "did:example:creator-admin", 1_731_000_000)
+        .unwrap();
+    assert!(MARKET_DIRECTORY.validate_source(dir.path()).is_ok());
+
+    let other = tempfile::tempdir().unwrap();
+    MARKET_DIRECTORY
+        .store_policy(other.path(), "did:example:market-admin", 1_731_000_001)
+        .unwrap();
     assert!(CREATOR_CHANNEL_DIRECTORY
-        .source_decision(|_| None, market_policy)
+        .validate_source(other.path())
         .is_ok());
-    // Nothing configured approves nothing.
-    assert!(MARKET_DIRECTORY.source_decision(|_| None, || None).is_err());
+
+    // An approval recorded before unification also bridges in both
+    // directions when no shared decision has replaced it.
+    let legacy = tempfile::tempdir().unwrap();
+    let legacy_root =
+        rooted_localhost_fs_path(legacy.path(), CREATOR_CHANNELS_LEGACY_POLICY_ROOT).unwrap();
+    std::fs::create_dir_all(&legacy_root).unwrap();
+    std::fs::write(
+        legacy_root.join(CREATOR_CHANNELS_LEGACY_POLICY_FILE),
+        serde_json::to_vec(&OnchainDirectoryPolicy {
+            schema: CREATOR_CHANNELS_LEGACY_POLICY_SCHEMA.to_string(),
+            source: ONCHAIN_DIRECTORY_SOURCE_GRAPHQL.to_string(),
+            external_http_approved: true,
+            approved_by_principal_id: "did:example:legacy-admin".to_string(),
+            approved_at: 1_731_000_001,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(MARKET_DIRECTORY.validate_source(legacy.path()).is_ok());
+
+    let denied = tempfile::tempdir().unwrap();
+    MARKET_DIRECTORY
+        .store_policy(denied.path(), "did:example:admin", 1_731_000_002)
+        .unwrap();
+    assert!(MARKET_DIRECTORY.validate_source(denied.path()).is_ok());
+    assert!(CREATOR_CHANNEL_DIRECTORY
+        .validate_source(denied.path())
+        .is_ok());
+    CREATOR_CHANNEL_DIRECTORY
+        .append_policy_audit(
+            denied.path(),
+            "did:example:admin",
+            "session:deny",
+            "rejected",
+            "Rejected shared public directory HTTP source through Inbox",
+        )
+        .unwrap();
+    assert!(MARKET_DIRECTORY.validate_source(denied.path()).is_err());
+    assert!(CREATOR_CHANNEL_DIRECTORY
+        .validate_source(denied.path())
+        .is_err());
 }
 
 /// Only a refusal the person can resolve raises an Inbox item. A directory

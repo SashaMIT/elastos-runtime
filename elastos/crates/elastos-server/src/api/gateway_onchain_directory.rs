@@ -2,7 +2,7 @@
 //!
 //! Two surfaces now ask this Home to contact an external index: the Creator's
 //! channel picker, and the Marketplace's Shops and Earnings. They ask
-//! different questions of the same kind of source, under the same terms --
+//! different read-only questions of the same public source, under the same terms --
 //! off until the person approves it through the Inbox, the approval recorded
 //! with who gave it, every fetch audited, and a failure degrading to a note
 //! rather than a refusal.
@@ -11,12 +11,9 @@
 //! its question and its answer's shape; what it borrows is the machinery that
 //! decides whether the question may be asked at all.
 //!
-//! **One endpoint is not one consent.** Each surface carries its own request
-//! id, approve action, policy file and audit stream, so approving the channel
-//! picker approves the channel picker and nothing else. A descriptor exists
-//! precisely so that adding a surface is a new set of those identifiers
-//! rather than a second copy of the rules -- the rules drifting apart between
-//! copies is the failure this shape is here to prevent.
+//! The public directory has one read-only grant. Each surface keeps its own
+//! request and audit identity, while either approval records the same grant.
+//! Wallet, signing and write authority remain outside this policy.
 //!
 //! **None of it is authority.** A directory says what to OFFER. The chain
 //! decides what is permitted, and every economic act is verified against the
@@ -47,12 +44,21 @@ pub(in crate::api::gateway) struct OnchainDirectory {
     pub policy_schema: &'static str,
     pub policy_root: &'static str,
     pub policy_file: &'static str,
+    /// Pre-unification policies accepted only when the shared policy is absent.
+    pub legacy_policies: &'static [LegacyOnchainDirectoryPolicy],
     /// The audit event type without its trailing verb, e.g.
     /// `creator.channel_directory`.
     pub audit_prefix: &'static str,
     pub request_title: &'static str,
     pub request_body: &'static str,
     pub user_agent: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::api::gateway) struct LegacyOnchainDirectoryPolicy {
+    pub schema: &'static str,
+    pub root: &'static str,
+    pub file: &'static str,
 }
 
 impl OnchainDirectory {
@@ -307,12 +313,36 @@ impl OnchainDirectory {
         data_dir: &FsPath,
     ) -> anyhow::Result<OnchainDirectoryPolicy> {
         let path = self.policy_path(data_dir)?;
-        let bytes = std::fs::read(&path)?;
-        let policy = serde_json::from_slice::<OnchainDirectoryPolicy>(&bytes)?;
-        // A policy file written for another surface is not this surface's
-        // consent, whatever it says inside.
-        if policy.schema != self.policy_schema {
-            anyhow::bail!("unsupported {} policy schema", self.subject);
+        match self.load_policy_at(&path, self.policy_schema) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            result => return result.map_err(anyhow::Error::from),
+        }
+        for legacy in self.legacy_policies {
+            let root = rooted_localhost_fs_path(data_dir, legacy.root)
+                .ok_or_else(|| anyhow::anyhow!("invalid {} legacy policy root", self.subject))?;
+            match self.load_policy_at(&root.join(legacy.file), legacy.schema) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                result => return result.map_err(anyhow::Error::from),
+            }
+        }
+        Err(anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::NotFound,
+        )))
+    }
+
+    fn load_policy_at(
+        &self,
+        path: &FsPath,
+        schema: &str,
+    ) -> Result<OnchainDirectoryPolicy, std::io::Error> {
+        let bytes = std::fs::read(path)?;
+        let policy = serde_json::from_slice::<OnchainDirectoryPolicy>(&bytes)
+            .map_err(std::io::Error::other)?;
+        if policy.schema != schema {
+            return Err(std::io::Error::other(format!(
+                "unsupported {} policy schema",
+                self.subject
+            )));
         }
         Ok(policy)
     }
@@ -323,12 +353,22 @@ impl OnchainDirectory {
         principal_id: &str,
         approved_at: u64,
     ) -> anyhow::Result<()> {
+        self.store_policy_decision(data_dir, principal_id, approved_at, true)
+    }
+
+    fn store_policy_decision(
+        &self,
+        data_dir: &FsPath,
+        principal_id: &str,
+        decided_at: u64,
+        approved: bool,
+    ) -> anyhow::Result<()> {
         let policy = OnchainDirectoryPolicy {
             schema: self.policy_schema.to_string(),
             source: ONCHAIN_DIRECTORY_SOURCE_GRAPHQL.to_string(),
-            external_http_approved: true,
+            external_http_approved: approved,
             approved_by_principal_id: principal_id.to_string(),
-            approved_at,
+            approved_at: decided_at,
         };
         let path = self.policy_path(data_dir)?;
         if let Some(parent) = path.parent() {
@@ -377,6 +417,13 @@ impl OnchainDirectory {
         result: &str,
         reason: &str,
     ) -> anyhow::Result<()> {
+        // The Inbox deny paths already converge here. Record their negative
+        // decision in the shared policy before the audit, so a refusal from
+        // either surface also revokes an earlier shared approval. A denial
+        // has no approval time; its audit line owns the event timestamp.
+        if result == "rejected" {
+            self.store_policy_decision(data_dir, principal_id, 0, false)?;
+        }
         self.append_audit(
             data_dir,
             DirectoryAuditEntry {

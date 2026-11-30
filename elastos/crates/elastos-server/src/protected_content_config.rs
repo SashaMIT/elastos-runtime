@@ -957,6 +957,64 @@ pub fn ensure_default_chain_provider_config(data_dir: &Path) -> anyhow::Result<b
     Ok(true)
 }
 
+/// Optional deployment default for Homes that have no custody pool of their
+/// own and have not pinned one. The value is a generic `elastos-pool:`
+/// address; deployments may point it at any pool.
+pub(crate) const DEFAULT_CUSTODY_POOL_ADDRESS_ENV: &str = "ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS";
+
+fn custody_pool_auto_pin_candidate(
+    custom_configured: bool,
+    discovered_default: Option<&str>,
+) -> Option<&str> {
+    (!custom_configured)
+        .then_some(discovered_default?)
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+}
+
+fn custom_custody_pool_configured(data_dir: &Path) -> anyhow::Result<bool> {
+    Ok(crate::custody_pool_setup::pool_installed(data_dir)?
+        || !crate::custody_consent::served_pools(data_dir)?
+            .entries
+            .is_empty()
+        || !crate::custody_pool_resolver::known_pools(data_dir)?.is_empty())
+}
+
+/// Pin a deployment's default pool only for a Home with no custom pool.
+///
+/// `add_known_pool` resolves the address's `pool_did`, fetches the pool's
+/// signed descriptor, verifies that the descriptor names the same pool, and
+/// retains its signed member routes. This function supplies no WCI-specific
+/// identity or endpoint; a custom pool and a future deployment use the same
+/// path.
+pub(crate) async fn ensure_default_custody_pool(
+    data_dir: &Path,
+    registry: std::sync::Arc<elastos_runtime::provider::ProviderRegistry>,
+    discovered_default: Option<&str>,
+    now: u64,
+) -> anyhow::Result<bool> {
+    if !crate::protected_content_runtime::protected_content_enabled(data_dir) {
+        return Ok(false);
+    }
+    let Some(address) = custody_pool_auto_pin_candidate(
+        custom_custody_pool_configured(data_dir)?,
+        discovered_default,
+    ) else {
+        return Ok(false);
+    };
+    crate::custody_pool_descriptor::parse_pool_address(address)
+        .context("the default custody pool address is invalid")?;
+
+    let write = crate::custody_consent::lock_custody_writes().await;
+    // A person may have pinned a custom pool while the default descriptor was
+    // being considered. Recheck under the shared custody write lock.
+    if custom_custody_pool_configured(data_dir)? {
+        return Ok(false);
+    }
+    crate::custody_pool_resolver::add_known_pool(&write, data_dir, registry, address, now).await?;
+    Ok(true)
+}
+
 /// Doc-backed shape rule for private chain endpoints (see the chain-provider
 /// capsule's admission checks): https, or http against loopback only, and no
 /// credentials in the URL.
@@ -2750,6 +2808,20 @@ pub(crate) mod tests {
 
         assert!(!ensure_default_chain_provider_config(&data_dir).unwrap());
         assert!(!data_dir.join("protected-content").exists());
+    }
+
+    #[test]
+    fn default_pool_auto_pin_is_generic_and_yields_to_custom_configuration() {
+        assert_eq!(
+            custody_pool_auto_pin_candidate(true, Some("elastos-pool:custom-default")),
+            None
+        );
+        assert_eq!(
+            custody_pool_auto_pin_candidate(false, Some("elastos-pool:discovered-default")),
+            Some("elastos-pool:discovered-default")
+        );
+        assert_eq!(custody_pool_auto_pin_candidate(false, None), None);
+        assert_eq!(custody_pool_auto_pin_candidate(false, Some("  ")), None);
     }
 
     #[cfg(unix)]

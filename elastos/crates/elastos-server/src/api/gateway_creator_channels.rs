@@ -338,9 +338,7 @@ pub(in crate::api::gateway) fn creator_channels_from_directory_payload(
     Ok(channels)
 }
 
-/// This surface's directory. Its identifiers are its own: approving the
-/// channel picker approves the channel picker, and nothing else this Home
-/// reads from the same index.
+/// This surface's view of the shared read-only public directory grant.
 pub(in crate::api::gateway) const CREATOR_CHANNEL_DIRECTORY: OnchainDirectory = OnchainDirectory {
     capsule_id: CREATOR_CAPSULE_ID,
     subject: "channel directory",
@@ -350,9 +348,21 @@ pub(in crate::api::gateway) const CREATOR_CHANNEL_DIRECTORY: OnchainDirectory = 
     deny_action_suffix: "onchain-graphql",
     source_env: CREATOR_CHANNELS_SOURCE_ENV,
     approved_env: CREATOR_CHANNELS_HTTP_APPROVED_ENV,
-    policy_schema: CREATOR_CHANNELS_POLICY_SCHEMA,
-    policy_root: CREATOR_CHANNELS_POLICY_ROOT,
-    policy_file: CREATOR_CHANNELS_POLICY_FILE,
+    policy_schema: PUBLIC_DIRECTORY_POLICY_SCHEMA,
+    policy_root: PUBLIC_DIRECTORY_POLICY_ROOT,
+    policy_file: PUBLIC_DIRECTORY_POLICY_FILE,
+    legacy_policies: &[
+        LegacyOnchainDirectoryPolicy {
+            schema: CREATOR_CHANNELS_LEGACY_POLICY_SCHEMA,
+            root: CREATOR_CHANNELS_LEGACY_POLICY_ROOT,
+            file: CREATOR_CHANNELS_LEGACY_POLICY_FILE,
+        },
+        LegacyOnchainDirectoryPolicy {
+            schema: MARKETPLACE_DIRECTORY_LEGACY_POLICY_SCHEMA,
+            root: MARKETPLACE_DIRECTORY_LEGACY_POLICY_ROOT,
+            file: MARKETPLACE_DIRECTORY_LEGACY_POLICY_FILE,
+        },
+    ],
     audit_prefix: "creator.channel_directory",
     request_title: "Creator requests your channel list",
     request_body: "Creator wants approved HTTP access to an on-chain index, to list the channels you can publish into. Publishing works without it; you would type a channel address instead.",

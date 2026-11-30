@@ -273,7 +273,7 @@ fn object_operation_action(op: &str) -> Option<Action> {
         // Keep the previous Stable's object authority contract until a Stable
         // updater accepts the Buy declaration. Wallet approval and exact
         // purchase settlement remain separate requirements in the coordinator.
-        "buy" => Some(Action::Write),
+        "buy" | "buy_offer" => Some(Action::Write),
         "delete_permanently" | "empty_trash" => Some(Action::Delete),
         _ => None,
     }
@@ -408,6 +408,7 @@ fn object_resource(op: &str) -> Result<String, String> {
             "list_runtime_custody",
             "import_runtime_custody",
             "buy",
+            "buy_offer",
             "download_owned_copy",
             "open_viewer",
             "read_viewer",
@@ -1514,8 +1515,13 @@ mod tests {
     }
 
     #[test]
-    fn buy_uses_stable_write_authority_until_buy_can_be_declared() {
+    fn buy_operations_use_stable_write_authority_until_they_can_be_declared() {
         assert_eq!(object_operation_action("buy"), Some(Action::Write));
+        assert_eq!(object_operation_action("buy_offer"), Some(Action::Write));
+        assert_eq!(
+            build_capability_resource("object", "buy_offer", &serde_json::json!({})).unwrap(),
+            "elastos://object/buy_offer"
+        );
         // Exercise the real declaration, not a locally constructed fixture.
         let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
             "../../../../capsules/object-provider/capsule.json"
