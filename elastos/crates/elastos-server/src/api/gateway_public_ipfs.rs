@@ -91,6 +91,9 @@ pub(super) async fn creator_public_ipfs_read(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
+        return super::gateway_custody::custody_refusal_response("protected_content_off", None);
+    }
     let refused = |error: anyhow::Error| system_error_response(error);
     let launch =
         match require_home_launch_token_binding(&state.data_dir, &headers, &[CREATOR_CAPSULE_ID]) {

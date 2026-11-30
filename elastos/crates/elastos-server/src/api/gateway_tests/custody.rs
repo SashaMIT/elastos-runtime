@@ -552,12 +552,55 @@ async fn protected_content_absent_or_false_refuses_its_http_routes() {
         }
         for (method, uri, body) in [
             ("GET", "/api/creator/channels", None),
+            ("GET", "/api/apps/creator/public-ipfs", None),
             ("GET", "/api/apps/marketplace/channels", None),
+            ("GET", "/api/apps/marketplace/pay-tokens", None),
+            ("GET", "/api/apps/marketplace/items", None),
+            (
+                "POST",
+                "/api/apps/marketplace/channel-access",
+                Some(json!({ "channels": [] })),
+            ),
             (
                 "POST",
                 "/api/apps/marketplace/listing",
                 Some(json!({ "start": "not-a-start" })),
             ),
+            (
+                "POST",
+                "/api/provider/object/list_runtime_custody",
+                Some(json!({})),
+            ),
+            (
+                "POST",
+                "/api/provider/object/publish_progress",
+                Some(json!({})),
+            ),
+            (
+                "POST",
+                "/api/provider/object/unfinished_protections",
+                Some(json!({})),
+            ),
+            (
+                "POST",
+                "/api/provider/object/discard_protection",
+                Some(json!({})),
+            ),
+            (
+                "POST",
+                "/api/provider/object/import_runtime_custody",
+                Some(json!({})),
+            ),
+            ("POST", "/api/provider/object/buy", Some(json!({}))),
+            ("POST", "/api/provider/object/buy_offer", Some(json!({}))),
+            (
+                "POST",
+                "/api/provider/object/download_owned_copy",
+                Some(json!({})),
+            ),
+            ("POST", "/api/provider/object/open_viewer", Some(json!({}))),
+            ("POST", "/api/provider/object/read_viewer", Some(json!({}))),
+            ("POST", "/api/provider/object/close_viewer", Some(json!({}))),
             ("GET", "/api/apps/custody/summary", None),
         ] {
             let (status, answer) =

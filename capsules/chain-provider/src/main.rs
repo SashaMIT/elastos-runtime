@@ -211,6 +211,7 @@ const PROTECTED_CONTENT_CHANNEL_ACCESS_MAX: usize = 64;
 const PROTECTED_CONTENT_CHANNEL_ACCESS_WORKERS: usize = 8;
 const PROTECTED_CONTENT_PURCHASE_ACCESS_MAX_FINALIZED_AGE_SECS: u64 = 30 * 60;
 const PROTECTED_CONTENT_PURCHASE_ACCESS_MAX_FUTURE_SKEW_SECS: u64 = 30;
+const PROTECTED_CONTENT_KEY_RELEASE_MAX_FINALIZED_AGE_SECS: u64 = 60 * 60;
 const PROTECTED_CONTENT_UNBOUND_CONTENT_ID_SELECTOR: [u8; 4] = [0xca, 0xd8, 0x82, 0x23];
 /// `error IPAlreadyBound(bytes16 contentId);` (v3-drm-protocol ed00fe4,
 /// `contracts/storage/IIPTracker.sol:15`; selector from Foundry `cast sig`).
@@ -258,6 +259,9 @@ struct ChainProvider {
     /// tests can shorten them.
     rights_read_budget: Duration,
     rights_read_request_timeout: Duration,
+    /// The oldest finalized block that can authorize an irreversible key
+    /// release. Configurable for deployments and focused tests.
+    protected_content_max_finalized_block_age_secs: u64,
 }
 
 impl ChainProvider {
@@ -290,6 +294,8 @@ impl ChainProvider {
             rate_limited_origins: Mutex::new(HashMap::new()),
             rights_read_budget: RIGHTS_READ_BUDGET,
             rights_read_request_timeout: RIGHTS_READ_REQUEST_TIMEOUT,
+            protected_content_max_finalized_block_age_secs:
+                PROTECTED_CONTENT_KEY_RELEASE_MAX_FINALIZED_AGE_SECS,
         }
     }
 
@@ -514,6 +520,17 @@ impl ChainProvider {
 
     fn init(&mut self, config: Value) -> Response {
         let extra = config.get("extra").unwrap_or(&config);
+        let next_max_finalized_block_age =
+            match extra.get("protected_content_max_finalized_block_age_secs") {
+                Some(value) => match value.as_u64() {
+                    Some(value) if value > 0 => value,
+                    _ => return Response::error(
+                        "invalid_config",
+                        "protected_content_max_finalized_block_age_secs must be a positive integer",
+                    ),
+                },
+                None => self.protected_content_max_finalized_block_age_secs,
+            };
         let configured_networks = config
             .get("extra")
             .and_then(|extra| extra.get("networks"))
@@ -627,6 +644,7 @@ impl ChainProvider {
             self.node_supervisor = supervisor;
         }
         self.protected_content_runtime_issuer = next_runtime_issuer;
+        self.protected_content_max_finalized_block_age_secs = next_max_finalized_block_age;
         Response::ok(json!({
             "provider": "chain",
             "protocol_version": "1.0",
@@ -1259,6 +1277,15 @@ impl ChainProvider {
             Ok(observation) => observation,
             Err(response) => return response,
         };
+        let observed_at = (self.now_unix_seconds)().max(now);
+        if let Err(err) = validate_finalized_observation_freshness(
+            observation.finalized_block_timestamp,
+            observed_at,
+            self.protected_content_max_finalized_block_age_secs,
+            PROTECTED_CONTENT_PURCHASE_ACCESS_MAX_FUTURE_SKEW_SECS,
+        ) {
+            return Response::error("stale_rights_finalized_observation", &err);
+        }
         let has_access = match observation.outcome {
             ProtectedContentRightsObservationKind::HasAccess(has_access) => has_access,
             ProtectedContentRightsObservationKind::Unbound(_) => {
@@ -1271,7 +1298,7 @@ impl ChainProvider {
         // The evidence is as old as the chain read that produced it, so it is
         // stamped when that read ends. Stamped with the clock read before the
         // read, a slow read returned evidence that had already expired.
-        let acquired_at = (self.now_unix_seconds)().max(now);
+        let acquired_at = observed_at;
         let expires_at = match acquired_at
             .checked_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)
             .map(|expires_at| expires_at.min(operation_expires_at))

@@ -2188,6 +2188,88 @@ fn protected_content_rights_evidence_returns_canonical_evidence_at_finalized_blo
 }
 
 #[test]
+fn protected_content_rights_evidence_rejects_stale_finalized_block() {
+    let operation = protected_content_signed_operation();
+    let expected_data = encode_has_access_by_content_id_call(
+        "0x12345678",
+        operation
+            .statement()
+            .policy_body()
+            .content_access_id()
+            .as_bytes(),
+        &wallet_subject_hex(&operation),
+    )
+    .unwrap();
+    let block_hash = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sequence = vec![
+        ("eth_chainId", json!([]), json!("0x14")),
+        (
+            "eth_getBlockByNumber",
+            json!(["finalized", false]),
+            finalized_block_json_at("0x27", block_hash, RIGHTS_EVIDENCE_NOW - 3_601),
+        ),
+        (
+            "eth_call",
+            json!([
+                { "to": "0x0000000000000000000000000000000000000001", "data": expected_data },
+                { "blockHash": block_hash, "requireCanonical": true }
+            ]),
+            evm_bool_word(true),
+        ),
+    ];
+    let mut provider = provider_with_rights_rpc_and_policies(
+        "http://127.0.0.1:9".to_string(),
+        "0x12345678",
+        protected_content_policy_sources(
+            "view",
+            vec![
+                spawn_rpc_sequence_asserting_server(sequence.clone()),
+                spawn_rpc_sequence_asserting_server(sequence),
+            ],
+        ),
+    );
+
+    assert_eq!(
+        error_code(provider.handle(Request::ProtectedContentRightsEvidence {
+            signed_runtime_release_operation: contract_hex(&operation),
+        })),
+        "stale_rights_finalized_observation"
+    );
+}
+
+#[test]
+fn protected_content_rights_evidence_rejects_missing_finalized_block_timestamp() {
+    let operation = protected_content_signed_operation();
+    let block_hash = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sequence = vec![
+        ("eth_chainId", json!([]), json!("0x14")),
+        (
+            "eth_getBlockByNumber",
+            json!(["finalized", false]),
+            json!({ "number": "0x27", "hash": block_hash }),
+        ),
+    ];
+    let mut provider = provider_with_rights_rpc_and_policies(
+        "http://127.0.0.1:9".to_string(),
+        "0x12345678",
+        protected_content_policy_sources(
+            "view",
+            vec![
+                spawn_rpc_sequence_asserting_server(sequence.clone()),
+                spawn_rpc_sequence_asserting_server(sequence),
+            ],
+        ),
+    );
+
+    assert_eq!(
+        error_code(provider.handle(Request::ProtectedContentRightsEvidence {
+            signed_runtime_release_operation: contract_hex(&operation),
+        })),
+        "insufficient_rights_observations"
+    );
+}
+
+#[test]
 fn protected_content_rights_evidence_captures_denial_without_caller_supplied_result() {
     let operation = protected_content_signed_operation();
     let policy = operation.statement().policy_body();
@@ -7713,6 +7795,35 @@ fn resolve_protected_content_purchase_access_block_defaults_to_the_head_on_the_w
         panic!("expected a purchase access request");
     };
     assert_eq!(block, ProtectedContentAccessBlock::Latest);
+}
+
+#[test]
+fn key_release_finalized_age_boundary_is_closed_and_configurable() {
+    assert!(validate_finalized_observation_freshness(6_400, 10_000, 3_600, 30).is_ok());
+    assert_eq!(
+        validate_finalized_observation_freshness(6_399, 10_000, 3_600, 30).unwrap_err(),
+        "finalized observation is too stale"
+    );
+
+    let mut provider = ChainProvider::new();
+    assert_eq!(
+        provider.protected_content_max_finalized_block_age_secs,
+        super::PROTECTED_CONTENT_KEY_RELEASE_MAX_FINALIZED_AGE_SECS
+    );
+    let response = provider.handle(Request::Init {
+        config: json!({
+            "extra": { "protected_content_max_finalized_block_age_secs": 17 }
+        }),
+    });
+    assert!(matches!(response, Response::Ok { .. }));
+    assert_eq!(provider.protected_content_max_finalized_block_age_secs, 17);
+
+    let response = provider.handle(Request::Init {
+        config: json!({
+            "extra": { "protected_content_max_finalized_block_age_secs": 0 }
+        }),
+    });
+    assert_eq!(error_code(response), "invalid_config");
 }
 
 #[test]

@@ -287,6 +287,16 @@ pub(super) async fn gateway_provider_proxy_inner(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir)
+        && scheme == "object"
+        && (protected_content_object_operation(&op)
+            || protected_content_publish_request(&op, &body))
+    {
+        return super::super::gateway_custody::custody_refusal_response(
+            "protected_content_off",
+            None,
+        );
+    }
     let allowed_apps: &[&str] = match scheme.as_str() {
         "documents" => match op.as_str() {
             "summary" | "get" => &[DOCUMENTS_CAPSULE_ID, LIBRARY_CAPSULE_ID],
@@ -946,6 +956,30 @@ pub(super) async fn gateway_provider_proxy_inner(
         http_response.extensions_mut().insert(outcome);
     }
     http_response
+}
+
+fn protected_content_object_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "publish_progress"
+            | "unfinished_protections"
+            | "discard_protection"
+            | "list_runtime_custody"
+            | "import_runtime_custody"
+            | "buy"
+            | "buy_offer"
+            | "download_owned_copy"
+            | "open_viewer"
+            | "read_viewer"
+            | "close_viewer"
+    )
+}
+
+fn protected_content_publish_request(operation: &str, body: &[u8]) -> bool {
+    operation == "publish"
+        && serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .is_some_and(|request| request.get("protection").is_some())
 }
 
 async fn resolve_runtime_custody_creator_account(
