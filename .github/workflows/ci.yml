@@ -163,9 +163,19 @@ jobs:
     steps:
       - name: install engine build tools
         run: |
-          apt-get update -qq
           read -r -a tools <<< "$ENGINE_BUILD_TOOLS"
-          apt-get install -y -qq --no-install-recommends "${tools[@]}"
+          # This runs before checkout, so it cannot use ci-apt-prerequisites.sh.
+          # Same rule: bounded attempts, and an index that failed to download is
+          # an error instead of an empty package list.
+          for attempt in 1 2 3; do
+            if timeout --kill-after=5s 90s apt-get -qq -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=20 update &&
+              timeout --kill-after=5s 300s apt-get install -y -qq --no-install-recommends "${tools[@]}"; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            echo "apt attempt ${attempt}/3 failed" >&2
+            sleep $((attempt * 15))
+          done
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
@@ -230,9 +240,19 @@ jobs:
     steps:
       - name: install engine build tools
         run: |
-          apt-get update -qq
           read -r -a tools <<< "$ENGINE_BUILD_TOOLS"
-          apt-get install -y -qq --no-install-recommends "${tools[@]}"
+          # This runs before checkout, so it cannot use ci-apt-prerequisites.sh.
+          # Same rule: bounded attempts, and an index that failed to download is
+          # an error instead of an empty package list.
+          for attempt in 1 2 3; do
+            if timeout --kill-after=5s 90s apt-get -qq -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=20 update &&
+              timeout --kill-after=5s 300s apt-get install -y -qq --no-install-recommends "${tools[@]}"; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            echo "apt attempt ${attempt}/3 failed" >&2
+            sleep $((attempt * 15))
+          done
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
@@ -471,8 +491,7 @@ jobs:
       - name: install browser layout smoke tools
         timeout-minutes: 20
         run: |
-          sudo apt-get update
-          sudo apt-get install -y just
+          CI_APT_PACKAGES=just bash scripts/ci-apt-prerequisites.sh
           npm ci --prefix elastos/tools/browser-playwright-engine
           npx --prefix elastos/tools/browser-playwright-engine playwright install --with-deps chromium webkit
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
