@@ -31,10 +31,10 @@ const MEDIA_PROVIDER_MAX_SEGMENT_COUNT_V1: usize = MAX_PROTECT_MEDIA_SEGMENTS_V1
 
 const MEDIA_PROVIDER_MAX_TOTAL_OUTPUT_BYTES_V1: u64 = 2 << 30;
 
-/// The verified copies a new mint asks the content plane for. One: pool
-/// members hold no copies until the pool redesign raises this. It is never
-/// below the accepted floor.
-pub(crate) const PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET: u32 = 1;
+/// The verified copies a new mint asks the content plane for: the publisher's
+/// local pin plus two independently proven remote replicas. It is never below
+/// the accepted floor, which stays at one for existing listings.
+pub(crate) const PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET: u32 = 3;
 
 /// Whether a check that asks for `minimum_replicas` copies also asks for a live
 /// proof from another peer: only when it asks for another copy. Each check

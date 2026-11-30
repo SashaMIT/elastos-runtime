@@ -1796,6 +1796,7 @@ fn accepted_floor_never_exceeds_new_mint_target() {
     let floor = super::super::PROTECTED_CONTENT_ACCEPTED_REPLICA_FLOOR;
     let target = super::super::PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET;
     assert_eq!(floor, 1, "a listing verified with one copy stays valid");
+    assert!(target >= 2, "a new mint keeps at least two verified copies");
     assert_ne!(
         floor.cmp(&target),
         std::cmp::Ordering::Greater,

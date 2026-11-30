@@ -16,7 +16,11 @@ use elastos_runtime::provider::ProviderRegistry;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::sync::Mutex;
 
 use super::{prepare_remote_seal_open, FinalizedRemoteObjectUpload, RemoteObjectUploadStaging};
@@ -28,10 +32,15 @@ use crate::custody_surface::{
 
 const INVALID: &str = "invalid_request";
 const LOST: &str = "seal_session_lost";
+const MAX_ACTIVE_SEALS_PER_CREATOR: usize = 2;
+const MAX_SEAL_OPENS_PER_CREATOR_WINDOW: usize = 8;
+const CREATOR_SEAL_RATE_WINDOW_SECS: u64 = 60;
+const MAX_TRACKED_CREATORS: usize = 1_024;
 
 #[derive(Default)]
 pub(crate) struct RemoteObjectSealService {
     by_request: Mutex<BTreeMap<Digest32, Arc<LiveUpload>>>,
+    creator_admissions: Mutex<BTreeMap<String, VecDeque<u64>>>,
 }
 
 struct LiveUpload {
@@ -39,6 +48,7 @@ struct LiveUpload {
     session: [u8; 16],
     descriptor_digest: Digest32,
     expires_at: u64,
+    storage_root: PathBuf,
     opened: Value,
     state: Mutex<UploadState>,
 }
@@ -117,7 +127,13 @@ impl RemoteObjectSealService {
         let request_hash = request.canonical_hash().map_err(|_| INVALID)?;
         let descriptor_digest = descriptor.canonical_hash().map_err(|_| INVALID)?;
         let mut uploads = self.by_request.lock().await;
-        uploads.retain(|_, upload| now < upload.expires_at);
+        uploads.retain(|_, upload| now < upload.expires_at || Arc::strong_count(upload) > 1);
+        let active_roots: BTreeSet<_> = uploads
+            .values()
+            .map(|upload| upload.storage_root.clone())
+            .collect();
+        super::storage::garbage_collect_expired_unsealed(data_dir, now, &active_roots)
+            .map_err(|_| "host_storage_unavailable")?;
         if let Some(live) = uploads.get(&request_hash) {
             return if live.source == *source && live.descriptor_digest == descriptor_digest {
                 Ok(live.opened.clone())
@@ -128,8 +144,27 @@ impl RemoteObjectSealService {
         if uploads.len() >= usize::from(DEFAULT_MAX_SEALS_PER_SEALER_V1) {
             return Err("pool_busy");
         }
+        let active_for_creator = uploads
+            .values()
+            .filter(|upload| upload.source.endpoint_did == source.endpoint_did)
+            .count();
+        let mut admissions = self.creator_admissions.lock().await;
+        check_creator_admission(
+            &mut admissions,
+            &source.endpoint_did,
+            active_for_creator,
+            now,
+        )?;
+        drop(admissions);
         let reserved_bytes = super::storage::staging_reservation(layout).map_err(|_| INVALID)?;
-        let storage = super::RemoteSealStorage::reserve(data_dir, reserved_bytes).await?;
+        let storage = super::RemoteSealStorage::reserve_for_creator(
+            data_dir,
+            &source.endpoint_did,
+            reserved_bytes,
+            request.statement().expires_at,
+        )
+        .await?;
+        let storage_root = storage.charge_root().to_path_buf();
         let staging = authority
             .open_staged_upload(storage, registry, &request)
             .await
@@ -154,6 +189,7 @@ impl RemoteObjectSealService {
                     session,
                     descriptor_digest,
                     expires_at,
+                    storage_root,
                     opened: opened.clone(),
                     state: Mutex::new(UploadState {
                         staging,
@@ -290,6 +326,39 @@ impl RemoteObjectSealService {
             .find(|upload| upload.session == id && upload.source == *source)
             .cloned()
             .ok_or(LOST)
+    }
+}
+
+fn check_creator_admission(
+    admissions: &mut BTreeMap<String, VecDeque<u64>>,
+    creator: &str,
+    active: usize,
+    now: u64,
+) -> Result<(), &'static str> {
+    if active >= MAX_ACTIVE_SEALS_PER_CREATOR {
+        return Err("creator_busy");
+    }
+    admissions.retain(|_, recent| {
+        prune_creator_admissions(recent, now);
+        !recent.is_empty()
+    });
+    if !admissions.contains_key(creator) && admissions.len() >= MAX_TRACKED_CREATORS {
+        return Err("creator_rate_limited");
+    }
+    let recent = admissions.entry(creator.to_owned()).or_default();
+    if recent.len() >= MAX_SEAL_OPENS_PER_CREATOR_WINDOW {
+        return Err("creator_rate_limited");
+    }
+    recent.push_back(now);
+    Ok(())
+}
+
+fn prune_creator_admissions(recent: &mut VecDeque<u64>, now: u64) {
+    while recent
+        .front()
+        .is_some_and(|opened| now.saturating_sub(*opened) >= CREATOR_SEAL_RATE_WINDOW_SECS)
+    {
+        recent.pop_front();
     }
 }
 
@@ -446,4 +515,56 @@ pub(super) async fn check_expiry_during_part(
     drop(live);
     assert!(!spool.exists());
     assert_eq!(host_custody_storage_bytes(data_dir).unwrap(), baseline);
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn creator_admission_refuses_concurrent_and_rate_limit_overflow() {
+        let mut admissions = BTreeMap::new();
+        assert_eq!(
+            check_creator_admission(
+                &mut admissions,
+                "did:key:creator",
+                MAX_ACTIVE_SEALS_PER_CREATOR,
+                100,
+            ),
+            Err("creator_busy")
+        );
+
+        for _ in 0..MAX_SEAL_OPENS_PER_CREATOR_WINDOW {
+            check_creator_admission(&mut admissions, "did:key:creator", 0, 100).unwrap();
+        }
+        assert_eq!(
+            check_creator_admission(&mut admissions, "did:key:creator", 0, 100),
+            Err("creator_rate_limited")
+        );
+        check_creator_admission(
+            &mut admissions,
+            "did:key:creator",
+            0,
+            100 + CREATOR_SEAL_RATE_WINDOW_SECS,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn creator_admission_tracker_is_bounded() {
+        let mut admissions = (0..MAX_TRACKED_CREATORS)
+            .map(|index| (format!("did:key:{index}"), VecDeque::from([100])))
+            .collect();
+        assert_eq!(
+            check_creator_admission(&mut admissions, "did:key:overflow", 0, 100),
+            Err("creator_rate_limited")
+        );
+        check_creator_admission(
+            &mut admissions,
+            "did:key:overflow",
+            0,
+            100 + CREATOR_SEAL_RATE_WINDOW_SECS,
+        )
+        .unwrap();
+    }
 }
