@@ -342,10 +342,7 @@ fn parse_loopback_probe_addr(addr: &str) -> Option<SocketAddr> {
     } else {
         addr.to_string()
     };
-    normalized
-        .to_socket_addrs()
-        .ok()?
-        .find(SocketAddr::is_ipv4)
+    normalized.to_socket_addrs().ok()?.find(SocketAddr::is_ipv4)
 }
 
 fn probe_lock_holder(meta: &HostProcessMeta) -> HostLockHolderStatus {
@@ -368,7 +365,9 @@ fn host_lock_conflict_message(lock_path: &Path, meta: &HostProcessMeta) -> Strin
     let addr_note = match status.addr_health {
         HostAddrHealth::NotApplicable => String::new(),
         HostAddrHealth::Reachable => "; addr accepts TCP on loopback".to_string(),
-        HostAddrHealth::Unreachable => "; addr does not currently accept TCP on loopback".to_string(),
+        HostAddrHealth::Unreachable => {
+            "; addr does not currently accept TCP on loopback".to_string()
+        }
     };
     let detail = format!(
         "pid {} ({liveness}), role '{}', addr {}{addr_note}",
@@ -979,8 +978,8 @@ mod tests {
     #[test]
     fn host_lock_conflict_reports_non_listening_verified_holder_without_false_orphan() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let _first = acquire_host_process_lock(temp.path(), "serve", "127.0.0.1:9")
-            .expect("first lock");
+        let _first =
+            acquire_host_process_lock(temp.path(), "serve", "127.0.0.1:9").expect("first lock");
         let err = acquire_host_process_lock(temp.path(), "gateway", "127.0.0.1:10")
             .expect_err("second lock should fail");
         let text = err.to_string();
@@ -1024,7 +1023,10 @@ mod tests {
         };
         let message = host_lock_conflict_message(Path::new("/tmp/host-process.lock"), &meta);
         assert!(message.contains("pid generation unverified"), "{message}");
-        assert!(message.contains("Do not kill that pid blindly"), "{message}");
+        assert!(
+            message.contains("Do not kill that pid blindly"),
+            "{message}"
+        );
         assert!(!message.contains("orphaned"), "{message}");
     }
 
