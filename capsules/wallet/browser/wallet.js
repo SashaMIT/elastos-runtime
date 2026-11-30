@@ -966,7 +966,6 @@ function renderSettingsWallets(accounts) {
     const name = textNode("p", display.name, "wallet-display-name");
     name.dir = "auto";
     row.append(name);
-    if (display.name !== "Your wallet") row.append(textNode("p", "Name reported by wallet"));
     const address = textNode("bdi", getPrivacyMode() ? "••••••" : shortAddress(account.address), "wallet-card-address");
     address.dir = "auto";
     row.append(address);

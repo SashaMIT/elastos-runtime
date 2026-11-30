@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,29 @@ pub struct HostProcessInfo {
     pub addr: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostAddrHealth {
+    NotApplicable,
+    Reachable,
+    Unreachable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPidState {
+    SameProcessAlive,
+    NotRunning,
+    RecycledOrUnverified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostLockHolderStatus {
+    pub pid: u32,
+    pub role: String,
+    pub addr: String,
+    pub pid_state: HostPidState,
+    pub addr_health: HostAddrHealth,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct HostProcessMeta {
     pid: u32,
@@ -76,6 +100,8 @@ struct HostProcessMeta {
     addr: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     generation: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    process_birth: String,
 }
 
 pub fn acquire_host_process_lock(
@@ -97,6 +123,57 @@ pub(crate) fn acquire_principal_root_update_lock(
     acquire_host_process_lock_inner(data_dir, "principal-root-upgrade", "offline")
 }
 
+fn try_lock_preserving_file(file: fs::File) -> Result<FileLock, (std::io::Error, fs::File)> {
+    match file.try_lock() {
+        Ok(()) => Ok(FileLock(Some(file))),
+        Err(err) => Err((err.into(), file)),
+    }
+}
+
+#[cfg(unix)]
+fn lock_matches_path_inode(lock: &fs::File, lock_path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fd_meta = lock.metadata()?;
+    let path_meta = match fs::metadata(lock_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    Ok(fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino())
+}
+
+#[cfg(not(unix))]
+fn lock_matches_path_inode(_lock: &fs::File, _lock_path: &Path) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+fn current_process_birth() -> String {
+    #[cfg(unix)]
+    {
+        elastos_common::process_identity::process_identity(std::process::id())
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+    #[cfg(not(unix))]
+    {
+        String::new()
+    }
+}
+
+fn write_lock_metadata(file: &mut &fs::File, meta: &HostProcessMeta) -> anyhow::Result<()> {
+    let mut payload = serde_json::to_vec_pretty(meta)?;
+    payload.push(b'\n');
+    // Write complete JSON first, then shrink the file to payload length so a
+    // concurrent contender reading our locked descriptor never sees a 0-byte window.
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&payload)?;
+    file.set_len(payload.len() as u64)?;
+    file.sync_data()?;
+    Ok(())
+}
+
 fn acquire_host_process_lock_inner(
     data_dir: &Path,
     role: &str,
@@ -104,46 +181,65 @@ fn acquire_host_process_lock_inner(
 ) -> anyhow::Result<FileLock> {
     fs::create_dir_all(data_dir)?;
     let lock_path = host_lock_path(data_dir);
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("open host lock {}", lock_path.display()))?;
+    for attempt in 0..4 {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("open host lock {}", lock_path.display()))?;
 
-    let lock = match FileLock::try_exclusive(file) {
-        Ok(lock) => lock,
-        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-            let holder = read_lock_metadata(&lock_path);
-            let detail = holder
-                .map(|meta| format!("pid {}, role '{}', addr {}", meta.pid, meta.role, meta.addr))
-                .unwrap_or_else(|| "another ElastOS host process".to_string());
-            return Err(anyhow!(
-                "another ElastOS host already owns {} ({detail}). Stop it before starting a second live host with the same runtime identity. Use exactly one live host for this home, typically `elastos serve` or `elastos gateway`.",
-                lock_path.display()
-            ));
+        let lock = match try_lock_preserving_file(file) {
+            Ok(lock) => lock,
+            Err((err, mut file)) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let holder = read_lock_metadata_from_file(&mut file);
+                let message = holder
+                    .map(|meta| host_lock_conflict_message(&lock_path, &meta))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "another ElastOS host already owns {} (another ElastOS host process). Stop it before starting a second live host with the same runtime identity.",
+                            lock_path.display()
+                        )
+                    });
+                return Err(anyhow!("{message}"));
+            }
+            Err((err, _)) => {
+                return Err(err)
+                    .with_context(|| format!("lock host process file {}", lock_path.display()));
+            }
+        };
+
+        if !lock_matches_path_inode(&lock, &lock_path)
+            .with_context(|| format!("verify host lock inode {}", lock_path.display()))?
+        {
+            drop(lock);
+            if attempt == 3 {
+                return Err(anyhow!(
+                    "host lock {} kept changing inode during acquisition; retry host startup cleanly",
+                    lock_path.display()
+                ));
+            }
+            continue;
         }
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("lock host process file {}", lock_path.display()));
-        }
-    };
 
-    let meta = HostProcessMeta {
-        pid: std::process::id(),
-        role: role.to_string(),
-        addr: addr.to_string(),
-        generation: std::env::var("ELASTOS_UPDATE_GENERATION").unwrap_or_default(),
-    };
-    let mut file: &fs::File = &lock;
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    serde_json::to_writer_pretty(&mut file, &meta)?;
-    writeln!(file)?;
-    file.sync_data()?;
+        let meta = HostProcessMeta {
+            pid: std::process::id(),
+            role: role.to_string(),
+            addr: addr.to_string(),
+            generation: std::env::var("ELASTOS_UPDATE_GENERATION").unwrap_or_default(),
+            process_birth: current_process_birth(),
+        };
+        let mut locked_file: &fs::File = &lock;
+        write_lock_metadata(&mut locked_file, &meta)?;
 
-    Ok(lock)
+        return Ok(lock);
+    }
+
+    Err(anyhow!(
+        "failed to acquire stable host lock inode at {}",
+        lock_path.display()
+    ))
 }
 
 pub fn authorize_host_process_start(data_dir: &Path) -> anyhow::Result<()> {
@@ -162,15 +258,17 @@ pub fn active_host_process(data_dir: &Path) -> anyhow::Result<Option<HostProcess
         .open(&lock_path)
         .with_context(|| format!("open host lock {}", lock_path.display()))?;
 
-    match FileLock::try_exclusive(file) {
+    match try_lock_preserving_file(file) {
         Ok(free) => {
             free.release()?;
             Ok(None)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-            Ok(read_lock_metadata(&lock_path).map(Into::into))
+        Err((err, mut file)) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            Ok(read_lock_metadata_from_file(&mut file).map(Into::into))
         }
-        Err(err) => Err(err).with_context(|| format!("inspect host lock {}", lock_path.display())),
+        Err((err, _)) => {
+            Err(err).with_context(|| format!("inspect host lock {}", lock_path.display()))
+        }
     }
 }
 
@@ -178,8 +276,124 @@ fn host_lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join("host-process.lock")
 }
 
-fn read_lock_metadata(lock_path: &Path) -> Option<HostProcessMeta> {
-    serde_json::from_slice(&fs::read(lock_path).ok()?).ok()
+fn read_lock_metadata_from_file(file: &mut fs::File) -> Option<HostProcessMeta> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn host_pid_state(pid: u32, process_birth: &str) -> HostPidState {
+    if pid == 0 {
+        return HostPidState::NotRunning;
+    }
+    #[cfg(unix)]
+    {
+        if !process_birth.is_empty() {
+            match elastos_common::process_identity::process_identity(pid) {
+                Ok(Some(current)) if current == process_birth => {
+                    return HostPidState::SameProcessAlive;
+                }
+                Ok(Some(_)) => return HostPidState::RecycledOrUnverified,
+                Ok(None) => return HostPidState::NotRunning,
+                Err(_) => return legacy_pid_state_platform(pid),
+            }
+        }
+        legacy_pid_state_platform(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = process_birth;
+        HostPidState::RecycledOrUnverified
+    }
+}
+
+#[cfg(unix)]
+fn legacy_pid_state_platform(pid: u32) -> HostPidState {
+    let ret = unsafe { libc::kill(pid as i32, 0) };
+    if ret == 0 {
+        return HostPidState::RecycledOrUnverified;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        // EPERM proves a live process owns this PID under another user/sandbox.
+        Some(libc::EPERM) => HostPidState::RecycledOrUnverified,
+        Some(libc::ESRCH) => HostPidState::NotRunning,
+        _ => HostPidState::RecycledOrUnverified,
+    }
+}
+
+fn probe_host_addr(addr: &str) -> HostAddrHealth {
+    if matches!(addr, "offline" | "fixture" | "online") || addr.trim().is_empty() {
+        return HostAddrHealth::NotApplicable;
+    }
+    let Some(target) = parse_loopback_probe_addr(addr) else {
+        return HostAddrHealth::NotApplicable;
+    };
+    if TcpStream::connect_timeout(&target, Duration::from_millis(250)).is_ok() {
+        HostAddrHealth::Reachable
+    } else {
+        HostAddrHealth::Unreachable
+    }
+}
+
+fn parse_loopback_probe_addr(addr: &str) -> Option<SocketAddr> {
+    let normalized = if let Some(port) = addr.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{port}")
+    } else {
+        addr.to_string()
+    };
+    normalized.to_socket_addrs().ok()?.find(SocketAddr::is_ipv4)
+}
+
+fn probe_lock_holder(meta: &HostProcessMeta) -> HostLockHolderStatus {
+    HostLockHolderStatus {
+        pid: meta.pid,
+        role: meta.role.clone(),
+        addr: meta.addr.clone(),
+        pid_state: host_pid_state(meta.pid, &meta.process_birth),
+        addr_health: probe_host_addr(&meta.addr),
+    }
+}
+
+fn host_lock_conflict_message(lock_path: &Path, meta: &HostProcessMeta) -> String {
+    let status = probe_lock_holder(meta);
+    let liveness = match status.pid_state {
+        HostPidState::SameProcessAlive => "running, birth verified",
+        HostPidState::NotRunning => "not running",
+        HostPidState::RecycledOrUnverified => "pid generation unverified",
+    };
+    let addr_note = match status.addr_health {
+        HostAddrHealth::NotApplicable => String::new(),
+        HostAddrHealth::Reachable => "; addr accepts TCP on loopback".to_string(),
+        HostAddrHealth::Unreachable => {
+            "; addr does not currently accept TCP on loopback".to_string()
+        }
+    };
+    let detail = format!(
+        "pid {} ({liveness}), role '{}', addr {}{addr_note}",
+        status.pid, status.role, status.addr
+    );
+    let recovery = match (status.pid_state, status.addr_health) {
+        (HostPidState::NotRunning, _) => {
+            "The recorded pid is not running, but another process still holds host-process.lock for this data root. Stop any stray elastos host for this home before starting another.".to_string()
+        }
+        (HostPidState::RecycledOrUnverified, _) => {
+            "The recorded pid could not be verified as the same process generation holding host-process.lock (the pid may have been recycled or belong to another user). Do not kill that pid blindly; check `ps` or your service manager and use `elastos stop` for this home.".to_string()
+        }
+        (HostPidState::SameProcessAlive, HostAddrHealth::Unreachable) => {
+            format!(
+                "Pid {} still holds host-process.lock while addr {} is not currently accepting TCP on loopback (it may still be starting up or be unresponsive). Wait briefly if it just started, or run `elastos stop` for this home (stop pid {} only after confirming it is hung).",
+                status.pid, status.addr, status.pid
+            )
+        }
+        (HostPidState::SameProcessAlive, _) => {
+            "Stop it before starting a second live host with the same runtime identity. Use exactly one live host for this home, typically `elastos serve` or `elastos gateway`.".to_string()
+        }
+    };
+    format!(
+        "another ElastOS host already owns {} ({detail}). {recovery}",
+        lock_path.display()
+    )
 }
 
 impl From<HostProcessMeta> for HostProcessInfo {
@@ -730,5 +944,136 @@ mod tests {
 
         let reason = watch.superseded_reason_with(&reader).expect("superseded");
         assert!(reason.contains("replaced on disk"), "{reason}");
+    }
+
+    #[test]
+    fn host_pid_state_reports_dead_verified_and_mismatched_birth() {
+        assert_eq!(host_pid_state(0, ""), HostPidState::NotRunning);
+        assert_eq!(host_pid_state(9_999_999, ""), HostPidState::NotRunning);
+        assert_eq!(
+            host_pid_state(std::process::id(), ""),
+            HostPidState::RecycledOrUnverified
+        );
+        let birth = current_process_birth();
+        if !birth.is_empty() {
+            assert_eq!(
+                host_pid_state(std::process::id(), &birth),
+                HostPidState::SameProcessAlive
+            );
+            assert_eq!(
+                host_pid_state(std::process::id(), "mismatched-birth"),
+                HostPidState::RecycledOrUnverified
+            );
+        }
+    }
+
+    #[test]
+    fn probe_host_addr_reports_unreachable_when_nothing_listens() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        assert_eq!(probe_host_addr("127.0.0.1:1"), HostAddrHealth::Unreachable);
+        let reachable = listener.local_addr().expect("addr").to_string();
+        assert_eq!(probe_host_addr(&reachable), HostAddrHealth::Reachable);
+    }
+
+    #[test]
+    fn host_lock_conflict_reports_non_listening_verified_holder_without_false_orphan() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _first =
+            acquire_host_process_lock(temp.path(), "serve", "127.0.0.1:9").expect("first lock");
+        let err = acquire_host_process_lock(temp.path(), "gateway", "127.0.0.1:10")
+            .expect_err("second lock should fail");
+        let text = err.to_string();
+        assert!(
+            text.contains("not currently accepting TCP on loopback"),
+            "unexpected error: {text}"
+        );
+        assert!(text.contains("elastos stop"), "{text}");
+        assert!(text.contains("pid"), "{text}");
+    }
+
+    #[test]
+    fn probe_lock_holder_surfaces_structured_owner_metadata() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let meta = HostProcessMeta {
+            pid: std::process::id(),
+            role: "gateway".to_string(),
+            addr,
+            generation: String::new(),
+            process_birth: current_process_birth(),
+        };
+        let status = probe_lock_holder(&meta);
+        if !meta.process_birth.is_empty() {
+            assert_eq!(status.pid_state, HostPidState::SameProcessAlive);
+        } else {
+            assert_eq!(status.pid_state, HostPidState::RecycledOrUnverified);
+        }
+        assert_eq!(status.role, "gateway");
+        assert_eq!(status.addr_health, HostAddrHealth::Reachable);
+    }
+
+    #[test]
+    fn recycled_or_unverified_pid_refuses_blind_kill_advice() {
+        let meta = HostProcessMeta {
+            pid: std::process::id(),
+            role: "serve".to_string(),
+            addr: "127.0.0.1:8090".to_string(),
+            generation: String::new(),
+            process_birth: "stale-generation".to_string(),
+        };
+        let message = host_lock_conflict_message(Path::new("/tmp/host-process.lock"), &meta);
+        assert!(message.contains("pid generation unverified"), "{message}");
+        assert!(
+            message.contains("Do not kill that pid blindly"),
+            "{message}"
+        );
+        assert!(!message.contains("orphaned"), "{message}");
+    }
+
+    #[test]
+    fn host_lock_conflict_reports_dead_recorded_pid() {
+        let meta = HostProcessMeta {
+            pid: 9_999_999,
+            role: "serve".to_string(),
+            addr: "127.0.0.1:8090".to_string(),
+            generation: String::new(),
+            process_birth: String::new(),
+        };
+        let message = host_lock_conflict_message(Path::new("/tmp/host-process.lock"), &meta);
+        assert!(message.contains("not running"), "{message}");
+        assert!(message.contains("pid 9999999"), "{message}");
+    }
+
+    #[test]
+    fn write_lock_metadata_truncates_cleanly_on_shorter_payload() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("host-process.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open");
+        let long_meta = HostProcessMeta {
+            pid: 123,
+            role: "very-long-role-name-for-padding-test".to_string(),
+            addr: "127.0.0.1:8090".to_string(),
+            generation: "gen-longer-string".to_string(),
+            process_birth: "birth-longer-string".to_string(),
+        };
+        let short_meta = HostProcessMeta {
+            pid: 45,
+            role: "s".to_string(),
+            addr: "127.0.0.1:9".to_string(),
+            generation: String::new(),
+            process_birth: String::new(),
+        };
+        write_lock_metadata(&mut &file, &long_meta).expect("write long");
+        write_lock_metadata(&mut &file, &short_meta).expect("write short");
+        let mut reader = OpenOptions::new().read(true).open(&path).expect("reopen");
+        let read_back = read_lock_metadata_from_file(&mut reader).expect("valid short json");
+        assert_eq!(read_back.pid, 45);
+        assert_eq!(read_back.role, "s");
     }
 }

@@ -622,6 +622,20 @@ async function waitFor(check, timeoutMs, label) {
   throw new Error(`timed out waiting for ${label}: ${JSON.stringify({ pageErrors, serverErrors: state.errors })}`);
 }
 
+// The early-press probe must record a press inside the open guard. Wait until
+// the sheet is visible and the probe observer stamped shownAt, then press with
+// no extra visible wait that can expire the guard under load.
+async function waitForExternalLinkEarlyPressReady(page, label) {
+  await waitFor(
+    () => page.evaluate(() => {
+      const root = document.querySelector("#home-link-prompt");
+      return Boolean(root && !root.hidden && window.__earlyPress?.shownAt !== null);
+    }),
+    BOOT_TIMEOUT_MS,
+    label,
+  );
+}
+
 function homeGuiFrame(page) {
   return page.frames().find((frame) => frame.url().includes("/apps/home-gui/")) || null;
 }
@@ -1089,13 +1103,18 @@ async function probeExternalLink(page, dir, target) {
           timing.releaseAt = performance.now();
         }, { capture: true, once: true });
       }, kind);
+      const openLink = page.locator("#home-link-open");
+      const boxPromise = openLink.boundingBox();
       await ask(url);
-      await page.locator("#home-link-prompt").waitFor({ state: "visible", timeout: BOOT_TIMEOUT_MS });
+      await waitForExternalLinkEarlyPressReady(page, `early ${kind} link sheet`);
       const before = { pages: context.pages().length, requests: destinationRequests.length };
       if (kind === "pointer") {
         // Native input at the button's centre, without hover's animation-frame
         // stability wait while the page clock is paused.
-        const box = await page.locator("#home-link-open").boundingBox();
+        let box = await boxPromise;
+        if (!box) {
+          box = await openLink.boundingBox();
+        }
         assert(box, "Open link has a box for the early pointer press");
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
         await page.mouse.down();
@@ -1103,7 +1122,7 @@ async function probeExternalLink(page, dir, target) {
         await page.mouse.up();
       } else {
         const key = kind === "space" ? "Space" : "Enter";
-        await page.locator("#home-link-open").focus();
+        await openLink.focus();
         await page.keyboard.down(key);
         await page.clock.runFor(EARLY_PRESS_HOLD_MS);
         if (kind === "enter-repeat") {
@@ -3647,6 +3666,9 @@ function shellFailures(run) {
     }
     const capsuleLimit = CAPSULE_TARGET_BASELINE[run.profile]?.[surface.target];
     const capsuleSmall = surface.capsule?.smallTargets.length ?? 0;
+    if (capsuleLimit !== undefined && surface.capsule?.overflow) {
+      failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule horizontal overflow`);
+    }
     if (capsuleLimit !== undefined && capsuleSmall > capsuleLimit) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: ${capsuleSmall} capsule targets < ${MIN_TARGET_PX}px (baseline ${capsuleLimit})`);
     }
