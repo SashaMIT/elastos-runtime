@@ -1,6 +1,7 @@
 //! First-class operator CLI for custody host, node, and pool readiness.
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::Path;
 
 use anyhow::Context as _;
 use clap::Subcommand;
@@ -141,9 +142,7 @@ fn nodes_output(data_dir: &Path, check: bool) -> anyhow::Result<serde_json::Valu
     let peers = crate::operator_control::load_operator_control(data_dir)?.peers;
     let nodes = peers
         .into_iter()
-        .filter(|peer| {
-            peer.provides.is_empty() || peer.provides.iter().any(|provided| provided == "custody")
-        })
+        .filter(|peer| peer.provides.iter().any(|provided| provided == "custody"))
         .map(|peer| NodeOutput {
             preflight: check.then(|| custody_pool_setup::peer_preflight(&peer)),
             did: peer.did,
@@ -171,6 +170,7 @@ fn pool_check_output(data_dir: &Path) -> serde_json::Value {
 async fn pool_health_output(data_dir: &Path) -> anyhow::Result<serde_json::Value> {
     Ok(serde_json::json!({
         "schema": "elastos.custody.pool-health/v1",
+        "probe_source": "cli_direct",
         "health": custody_pool_setup::pool_health(data_dir, None).await?,
     }))
 }
@@ -182,81 +182,78 @@ fn pool_verify_output(data_dir: &Path) -> anyhow::Result<serde_json::Value> {
     }))
 }
 
-fn print_output(value: &serde_json::Value, json: bool) -> anyhow::Result<()> {
-    if json {
-        println!("{}", serde_json::to_string_pretty(value)?);
-        return Ok(());
-    }
+fn format_human_lines(value: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+    let mut lines = Vec::new();
     if value["schema"] == "elastos.custody.status/v1" {
-        println!(
+        lines.push(format!(
             "Host trust: {}",
             value["host_trust"].as_str().unwrap_or("refused")
-        );
-        println!(
+        ));
+        lines.push(format!(
             "Storage cap: {}",
             value["max_storage_bytes"]
                 .as_u64()
                 .map(|bytes| format!("{bytes} bytes"))
                 .unwrap_or_else(|| "unset".to_string())
-        );
-        println!(
+        ));
+        lines.push(format!(
             "Owned pool: {}",
             if value["owned_pool"].is_object() {
                 "configured"
             } else {
                 "none"
             }
-        );
-        println!(
+        ));
+        lines.push(format!(
             "Served pools: {}",
             value["served_pools"].as_u64().unwrap_or(0)
-        );
+        ));
     }
     if let Some(nodes) = value.get("nodes").and_then(serde_json::Value::as_array) {
         if nodes.is_empty() {
-            println!("No custody nodes are known.");
-            return Ok(());
+            lines.push("No custody nodes are known.".to_string());
+            return Ok(lines);
         }
         for node in nodes {
             let label = node["label"].as_str().filter(|label| !label.is_empty());
-            println!(
+            lines.push(format!(
                 "{}{}",
                 label.map(|label| format!("{label}: ")).unwrap_or_default(),
                 node["did"].as_str().unwrap_or("unknown")
-            );
+            ));
             if let Some(preflight) = node.get("preflight") {
-                println!(
+                lines.push(format!(
                     "  Readiness: {}",
                     if preflight["ready"].as_bool().unwrap_or(false) {
                         "ready"
                     } else {
                         "needs attention"
                     }
-                );
+                ));
                 for check in preflight["checks"].as_array().into_iter().flatten() {
                     if !check["passed"].as_bool().unwrap_or(false) {
-                        println!(
+                        lines.push(format!(
                             "  {}: fail; fix: {}",
                             check["id"].as_str().unwrap_or("check"),
                             check["fix"].as_str().unwrap_or("inspect this node")
-                        );
+                        ));
                     }
                 }
             }
         }
-        return Ok(());
+        return Ok(lines);
     }
     if let Some(preflight) = value.get("preflight") {
-        println!(
+        lines.push(format!(
             "Custody readiness: {}",
             if preflight["ready"].as_bool().unwrap_or(false) {
                 "ready"
             } else {
                 "needs attention"
             }
-        );
+        ));
         for check in preflight["checks"].as_array().into_iter().flatten() {
-            println!(
+            lines.push(format!(
                 "{}: {}",
                 check["id"].as_str().unwrap_or("check"),
                 if check["passed"].as_bool().unwrap_or(false) {
@@ -264,40 +261,55 @@ fn print_output(value: &serde_json::Value, json: bool) -> anyhow::Result<()> {
                 } else {
                     "fail"
                 }
-            );
+            ));
             if let Some(fix) = check["fix"].as_str() {
-                println!("  Fix: {fix}");
+                lines.push(format!("  Fix: {fix}"));
             }
         }
+        if value["restart_required"].as_bool() == Some(true) {
+            lines.push(
+                "Restart required: restart this Home so the running process loads the updated host trust and storage cap.".to_string(),
+            );
+        }
+        return Ok(lines);
+    }
+    if value["probe_source"].as_str() == Some("cli_direct") {
+        lines.push(
+            "Probe source: cli_direct (short-lived CLI dial; live continuous probes run inside the Home daemon)."
+                .to_string(),
+        );
+    }
+    lines.push(serde_json::to_string_pretty(value)?);
+    Ok(lines)
+}
+
+fn print_output(value: &serde_json::Value, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(value)?);
         return Ok(());
     }
-    println!("{}", serde_json::to_string_pretty(value)?);
+    for line in format_human_lines(value)? {
+        println!("{line}");
+    }
     Ok(())
 }
 
-fn setup_data_home(data_dir: &Path) -> anyhow::Result<PathBuf> {
-    let name = data_dir.file_name().and_then(|name| name.to_str());
-    if name != Some("elastos") {
-        anyhow::bail!(
-            "custody host init needs a data directory named 'elastos'; got {}",
-            data_dir.display()
-        );
-    }
-    data_dir
-        .parent()
-        .map(Path::to_path_buf)
-        .context("custody data directory has no parent")
+fn host_init_setup_args(data_dir: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("--data-dir"),
+        data_dir.as_os_str().to_os_string(),
+        OsString::from("setup"),
+        OsString::from("--with"),
+        OsString::from(HOST_COMPONENTS.join(",")),
+    ]
 }
 
 async fn install_host_components(data_dir: &Path, quiet: bool) -> anyhow::Result<()> {
     let executable = std::env::current_exe().context("find the elastos executable")?;
     let mut command = tokio::process::Command::new(executable);
     command
-        .arg("setup")
-        .arg("--with")
-        .arg(HOST_COMPONENTS.join(","))
-        .env("XDG_DATA_HOME", setup_data_home(data_dir)?)
-        .env_remove("ELASTOS_DATA_DIR");
+        .args(host_init_setup_args(data_dir))
+        .env("ELASTOS_DATA_DIR", data_dir);
     if quiet {
         let output = command
             .output()
@@ -330,6 +342,9 @@ async fn host_init(
 ) -> anyhow::Result<serde_json::Value> {
     if !wci_operated {
         anyhow::bail!("custody host init requires --wci-operated");
+    }
+    if max_storage_bytes == 0 {
+        anyhow::bail!("a WCI-operated host needs a storage maximum above zero: pass --max-storage-bytes <bytes>");
     }
     install_host_components(data_dir, json).await?;
     crate::setup::choose_host_trust_mode(
@@ -443,6 +458,7 @@ mod tests {
 
         let health = pool_health_output(&data_dir).await.unwrap();
         assert_eq!(health["schema"], "elastos.custody.pool-health/v1");
+        assert_eq!(health["probe_source"], "cli_direct");
         assert!(health.get("health").is_some());
 
         let error = pool_verify_output(&data_dir).unwrap_err();
@@ -456,16 +472,100 @@ mod tests {
     }
 
     #[test]
-    fn host_init_json_shape_names_every_component() {
+    fn host_init_setup_args_preserves_custom_non_elastos_data_dir() {
+        let custom = Path::new("/tmp/sandbox-custom-home/node-a");
+        let args = host_init_setup_args(custom);
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("--data-dir"),
+                OsString::from("/tmp/sandbox-custom-home/node-a"),
+                OsString::from("setup"),
+                OsString::from("--with"),
+                OsString::from(HOST_COMPONENTS.join(",")),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn host_init_refuses_zero_storage_before_invoking_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("sandbox-a");
+        std::fs::create_dir(&data_dir).unwrap();
+        let err = host_init(&data_dir, true, 0, true).await.unwrap_err();
+        assert!(err.to_string().contains("storage maximum"), "{err}");
+    }
+
+    #[test]
+    fn host_init_human_output_surfaces_restart_required() {
         let value = serde_json::json!({
             "schema": "elastos.custody.host-init/v1",
             "configured": true,
             "restart_required": true,
             "max_storage_bytes": 4096,
             "components": HOST_COMPONENTS,
+            "preflight": {
+                "ready": false,
+                "checks": [
+                    { "id": "host_trust", "passed": true }
+                ]
+            }
         });
         assert_eq!(value["schema"], "elastos.custody.host-init/v1");
         assert_eq!(value["components"].as_array().unwrap().len(), 4);
         assert_eq!(value["max_storage_bytes"], 4096);
+        let lines = format_human_lines(&value).unwrap();
+        assert!(
+            lines.iter().any(|line| line.contains("Restart required")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn nodes_output_excludes_peers_without_custody_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("node");
+        let empty_peer_dir = dir.path().join("peer-a");
+        let custody_peer_dir = dir.path().join("peer-b");
+        std::fs::create_dir(&data_dir).unwrap();
+        std::fs::create_dir(&empty_peer_dir).unwrap();
+        std::fs::create_dir(&custody_peer_dir).unwrap();
+        let empty_did = elastos_identity::load_or_create_did(&empty_peer_dir)
+            .unwrap()
+            .1;
+        let custody_did = elastos_identity::load_or_create_did(&custody_peer_dir)
+            .unwrap()
+            .1;
+        crate::operator_control::upsert_peer(
+            &data_dir,
+            crate::operator_control::OperatorPeer {
+                did: empty_did,
+                provides: vec![],
+                ..crate::operator_control::OperatorPeer::default()
+            },
+        )
+        .unwrap();
+        crate::operator_control::upsert_peer(
+            &data_dir,
+            crate::operator_control::OperatorPeer {
+                did: custody_did.clone(),
+                provides: vec![
+                    "chain".to_string(),
+                    "custody".to_string(),
+                    "ipfs".to_string(),
+                ],
+                ..crate::operator_control::OperatorPeer::default()
+            },
+        )
+        .unwrap();
+
+        let list = nodes_output(&data_dir, false).unwrap();
+        let dids: Vec<_> = list["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["did"].as_str().unwrap())
+            .collect();
+        assert_eq!(dids, vec![custody_did.as_str()]);
     }
 }

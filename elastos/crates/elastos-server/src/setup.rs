@@ -291,7 +291,7 @@ pub async fn run(
     .await
 }
 
-async fn run_with_data_dir(
+pub async fn run_with_data_dir(
     data_dir: PathBuf,
     profile: Option<String>,
     with: Vec<String>,
@@ -3087,11 +3087,21 @@ pub fn choose_host_trust(
     choice: HostTrustChoice,
     max_storage_bytes: Option<u64>,
 ) -> anyhow::Result<()> {
+    choose_host_trust_for_data_dir(&data_dir()?, choice, max_storage_bytes)
+}
+
+/// Records the operator's host trust choice for a specific `data_dir`. A
+/// WCI-operated host also records its storage maximum (Plan B POOL-MINT).
+pub fn choose_host_trust_for_data_dir(
+    data_dir: &Path,
+    choice: HostTrustChoice,
+    max_storage_bytes: Option<u64>,
+) -> anyhow::Result<()> {
     let mode = match choice {
         HostTrustChoice::Everyday => crate::host_trust::HostTrustModeV1::Everyday,
         HostTrustChoice::WciOperated => crate::host_trust::HostTrustModeV1::WciOperated,
     };
-    choose_host_trust_mode(&data_dir()?, mode, max_storage_bytes)?;
+    choose_host_trust_mode(data_dir, mode, max_storage_bytes)?;
     println!(
         "Host trust set to {}. It takes effect when this Home next starts.",
         match choice {

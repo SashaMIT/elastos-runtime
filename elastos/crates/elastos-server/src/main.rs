@@ -1658,7 +1658,8 @@ async fn run() -> anyhow::Result<()> {
                 return Ok(());
             }
             if let Some(host_trust) = host_trust {
-                setup::choose_host_trust(
+                setup::choose_host_trust_for_data_dir(
+                    &data_dir,
                     match host_trust {
                         HostTrustArg::Everyday => setup::HostTrustChoice::Everyday,
                         HostTrustArg::WciOperated => setup::HostTrustChoice::WciOperated,
@@ -1669,7 +1670,8 @@ async fn run() -> anyhow::Result<()> {
             if isolated {
                 setup::choose_isolated_collaboration()?;
             }
-            setup::run(
+            setup::run_with_data_dir(
+                data_dir,
                 profile,
                 with,
                 without,

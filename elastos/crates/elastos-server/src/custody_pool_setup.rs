@@ -242,7 +242,11 @@ fn host_configuration_preflight(data_dir: &Path) -> CustodyPreflight {
     }
 }
 
-fn ensure_host_configuration(data_dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn ensure_host_configuration(data_dir: &Path) -> anyhow::Result<()> {
+    // Include and Install check WCI trust + non-zero storage quota so minimal
+    // test fixtures stay decoupled from host binaries; full operator readiness
+    // (custody-provider, decrypt-provider, Kubo/IPFS, and post-join served_pools)
+    // is surfaced via `local_preflight`.
     if !crate::host_trust::host_trusted(data_dir) {
         return Err(CustodyRefusal::with_fix(
             crate::host_trust::HOST_TRUST_REQUIRED,
@@ -345,18 +349,16 @@ pub(crate) fn peer_preflight(peer: &OperatorPeer) -> CustodyPreflight {
             CUSTODY_PROVIDER_FIX,
         )
     }];
-    checks.push(
-        if has(crate::protected_content_runtime::PROTECTED_CONTENT_DECRYPT_PROVIDER_ID) {
-            passed("decrypt_provider")
-        } else {
-            refused(
-                "decrypt_provider",
-                "decrypt_provider_missing",
-                None,
-                DECRYPT_PROVIDER_FIX,
-            )
-        },
-    );
+    checks.push(if has("ipfs") {
+        passed("content_storage")
+    } else {
+        refused(
+            "content_storage",
+            "content_storage_missing",
+            None,
+            CONTENT_STORAGE_FIX,
+        )
+    });
     checks.push(
         if peer
             .allow
@@ -3889,15 +3891,15 @@ pub(crate) mod tests {
         };
         let report = peer_preflight(&custody_only);
         assert_eq!(report.checks[0], passed("custody_provider"));
-        assert_eq!(report.checks[1].code, Some("decrypt_provider_missing"));
-        assert_eq!(report.checks[1].fix, Some(DECRYPT_PROVIDER_FIX));
+        assert_eq!(report.checks[1].code, Some("content_storage_missing"));
+        assert_eq!(report.checks[1].fix, Some(CONTENT_STORAGE_FIX));
         assert_eq!(report.checks[2].code, Some("served_pools_missing"));
 
         let complete = OperatorPeer {
             provides: vec![
                 "chain".to_string(),
                 "custody".to_string(),
-                "protected-content-decrypt".to_string(),
+                "ipfs".to_string(),
             ],
             allow: vec![crate::operator_control::OPERATOR_ACTION_CONTENT_REPLICA.to_string()],
             ..custody_only

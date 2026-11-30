@@ -122,6 +122,14 @@ struct CustodySlot {
 }
 
 pub(super) fn custody_refusal_response(code: &str, detail: Option<&str>) -> Response {
+    custody_refusal_response_with_fix(code, detail, None)
+}
+
+fn custody_refusal_response_with_fix(
+    code: &str,
+    detail: Option<&str>,
+    fix: Option<&str>,
+) -> Response {
     let status = match code {
         "bad_request"
         | "bad_slot"
@@ -139,16 +147,18 @@ pub(super) fn custody_refusal_response(code: &str, detail: Option<&str>) -> Resp
         | "unknown_request" => StatusCode::NOT_FOUND,
         _ => StatusCode::CONFLICT,
     };
-    (
-        status,
-        Json(serde_json::json!({ "code": code, "detail": detail })),
-    )
-        .into_response()
+    let body = match fix {
+        Some(fix) => serde_json::json!({ "code": code, "detail": detail, "fix": fix }),
+        None => serde_json::json!({ "code": code, "detail": detail }),
+    };
+    (status, Json(body)).into_response()
 }
 
 pub(super) fn custody_error_response(error: anyhow::Error) -> Response {
     match error.downcast_ref::<CustodyRefusal>() {
-        Some(refusal) => custody_refusal_response(refusal.code(), refusal.detail()),
+        Some(refusal) => {
+            custody_refusal_response_with_fix(refusal.code(), refusal.detail(), refusal.fix())
+        }
         None => {
             tracing::warn!(error = %format!("{error:#}"), "custody request failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "custody request failed").into_response()
@@ -1341,5 +1351,30 @@ pub(super) fn install_custody_consent(state: &GatewayState) {
     ));
     if let Err(error) = custody_consent::resume(&state.data_dir, &messages, now_ts()) {
         tracing::warn!(error = %format!("{error:#}"), "custody decisions were not queued again");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn custody_error_response_includes_fix_only_when_present() {
+        let with_fix = custody_error_response(
+            CustodyRefusal::with_fix("host_trust_required", "run elastos custody host init").into(),
+        );
+        assert_eq!(with_fix.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(with_fix.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["code"], "host_trust_required");
+        assert_eq!(json["fix"], "run elastos custody host init");
+
+        let plain = custody_error_response(CustodyRefusal::new("no_pool").into());
+        assert_eq!(plain.status(), StatusCode::NOT_FOUND);
+        let bytes = to_bytes(plain.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["code"], "no_pool");
+        assert!(json.get("fix").is_none());
     }
 }
