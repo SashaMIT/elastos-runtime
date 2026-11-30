@@ -602,3 +602,19 @@ textarea {
 .public-ipfs-gate .status {
   margin: 0 0 12px;
 }
+
+.recovery-bundle-nudge .nudge-text {
+  margin: 0 0 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.recovery-bundle-nudge .nudge-actions {
+  flex-wrap: wrap;
+}
+
+.success-actions .btn-primary#copy-listing-link-button {
+  flex: 1 1 auto;
+  min-width: min(100%, 10rem);
+}

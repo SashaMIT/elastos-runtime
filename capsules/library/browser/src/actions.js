@@ -5,7 +5,6 @@ import {
   canPreviewObject,
   childUri,
   contentCid,
-  decimalIntegerToHexQuantity,
   hasCapability,
   inTrash,
   isArchiveObject,
@@ -22,6 +21,26 @@ import {
   viewerForProtectedContent,
   viewerOptions,
 } from "./model.js?v=download-progress-20261112";
+
+const LOCALHOST_LIBRARY_URI_RE = /^localhost:\/\/[^\s/][^\s]*$/;
+
+/** Query Creator reads on launch after a Library protect-and-list handoff. */
+export function buildCreatorHandoffQuery(object) {
+  const uri = String(object?.uri || "").trim();
+  if (!uri || !LOCALHOST_LIBRARY_URI_RE.test(uri)) {
+    return null;
+  }
+  const query = { library_uri: uri };
+  const revision = String(object?.revision || "").trim();
+  const name = String(object?.name || "").trim();
+  if (revision) {
+    query.library_revision = revision;
+  }
+  if (name) {
+    query.library_name = name;
+  }
+  return query;
+}
 
 export function createLibraryActions({
   clearSelection,
@@ -386,27 +405,23 @@ export function createLibraryActions({
     const operation = (async () => {
       const decision = await showProtectAndListDialog(object);
       if (!decision) return;
-      const copies = decimalIntegerToHexQuantity(decision.copies);
-      const price = decimalIntegerToHexQuantity(decision.price);
-      setStatus(
-        `Protecting ${object.name} as ${decision.copies} ${decision.copies === "1" ? "copy" : "copies"} at ${decision.price} base units...`,
-      );
-      try {
-        await providerApi("publish", {
-          uri: object.uri,
-          if_revision: object.revision,
-          protection: {
-            mode: "runtime_custody",
-            copies,
-            price,
-          },
-        });
-      } catch (error) {
-        setStatus(protectAndListFailureStatus(object, error));
+      const query = buildCreatorHandoffQuery(object);
+      if (!query) {
+        setStatus(`Protection for ${object.name} failed.`);
         return;
       }
-      setStatus(`Protected and listed ${object.name}.`);
-      await loadCurrentFolder();
+      setStatus(`Opening Creator for ${object.name}...`);
+      let opened = openTarget("creator", query);
+      if (opened && typeof opened.then === "function") {
+        opened = await opened;
+      }
+      if (!opened) {
+        setStatus(
+          `Could not open Creator for ${object.name}. Open Creator from Home and protect this file there.`,
+        );
+        return;
+      }
+      setStatus(`Creator is open for ${object.name}. Finish protect and list in Creator.`);
     })();
     protectAndListInFlight.set(operationKey, operation);
     try {
@@ -416,20 +431,6 @@ export function createLibraryActions({
         protectAndListInFlight.delete(operationKey);
       }
     }
-  }
-
-  function protectAndListFailureStatus(object, error) {
-    const message = String(error?.message || error || "");
-    if (/pending/i.test(message)) {
-      return `Protection for ${object.name} is pending approval or confirmation.`;
-    }
-    if (/denied|forbidden|unauthorized|requires verified/i.test(message)) {
-      return `Protection for ${object.name} was denied.`;
-    }
-    if (/unavailable|not configured|missing/i.test(message)) {
-      return `Protection for ${object.name} is unavailable.`;
-    }
-    return `Protection for ${object.name} failed.`;
   }
 
   async function unpublishObject(object) {

@@ -19,6 +19,11 @@ import {
   decimalIntegerToHexQuantity,
   humanSize,
   effectPendingFrom,
+  libraryHandoffFromSearchParams,
+  listingShareLink,
+  protectSubmitDisabled,
+  recoveryBundleNudgeVisible,
+  RECOVERY_BUNDLE_NUDGE_STORAGE_KEY,
   resolveMime,
   scalePriceToBaseUnits,
   creatorMintFrom,
@@ -1599,4 +1604,73 @@ test("STAB-33: a pool node's storage refusal names the pool and the host action,
   }
   assert.equal(creator.poolNodeRefusedFrom({ status: "error", message: "Runtime custody mint failed" }), null);
   assert.deepEqual(recoveryActionsFor({ message: "Runtime custody mint failed" }), []);
+});
+
+test("libraryHandoffFromSearchParams reads Library launch query fields", () => {
+  const params = new URLSearchParams(
+    "library_uri=localhost%3A%2F%2FUsers%2Ftest%2Fclip.mp4&library_revision=rev%3A1&library_name=clip.mp4",
+  );
+  assert.deepEqual(libraryHandoffFromSearchParams(params), {
+    uri: "localhost://Users/test/clip.mp4",
+    name: "clip.mp4",
+    revision: "rev:1",
+  });
+  assert.equal(libraryHandoffFromSearchParams(new URLSearchParams("library_uri=ftp://bad")), null);
+});
+
+test("listingShareLink prefers a published listing_uri and falls back to mint id", () => {
+  assert.equal(
+    listingShareLink(
+      { mint_id: "a".repeat(64) },
+      { listing_uri: "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76" },
+    ),
+    "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76",
+  );
+  assert.equal(listingShareLink({ mint_id: "a".repeat(64) }, null), `elastos://${"a".repeat(64)}`);
+  assert.equal(listingShareLink(null, null), "");
+});
+
+test("protectSubmitDisabled blocks duplicate submission while finality is pending", () => {
+  assert.equal(
+    protectSubmitDisabled({
+      finalityPending: true,
+      sourceReady: true,
+      termsValid: true,
+      resellerValid: true,
+    }),
+    true,
+  );
+  assert.equal(
+    protectSubmitDisabled({
+      listed: true,
+      sourceReady: true,
+      termsValid: true,
+      resellerValid: true,
+    }),
+    true,
+  );
+  assert.equal(
+    protectSubmitDisabled({
+      sourceReady: true,
+      termsValid: true,
+      resellerValid: true,
+    }),
+    false,
+  );
+});
+
+test("recoveryBundleNudgeVisible respects dismiss state and hides after a mint", () => {
+  const storage = new Map();
+  const api = {
+    getItem(key) {
+      return storage.get(key) ?? null;
+    },
+    setItem(key, value) {
+      storage.set(key, value);
+    },
+  };
+  assert.equal(recoveryBundleNudgeVisible(api), true);
+  api.setItem(RECOVERY_BUNDLE_NUDGE_STORAGE_KEY, "1");
+  assert.equal(recoveryBundleNudgeVisible(api), false);
+  assert.equal(recoveryBundleNudgeVisible(api, { listed: true }), false);
 });

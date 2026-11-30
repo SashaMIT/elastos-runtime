@@ -4,7 +4,6 @@ import {
   formatBytes,
   formatTime,
   hasCapability,
-  decimalIntegerToHexQuantity,
   inTrash,
   isBlockedObject,
   isDirectory,
@@ -532,22 +531,13 @@ export function createLibraryDialog({
             <div>
               <p class="eyebrow">Protect and List</p>
               <h2 id="protect-and-list-title" data-protect-and-list-object>${escapeHtml(object.name || "File")}</h2>
-              <p class="subtitle">Protect and list this file. Review the listing terms before you submit them.</p>
+              <p class="subtitle">Creator protects this file and lists it for sale.</p>
             </div>
-            <label class="dialog-field">
-              <span>Copies</span>
-              <input name="copies" type="text" inputmode="numeric" autocomplete="off" value="1" maxlength="78" required>
-            </label>
-            <label class="dialog-field">
-              <span>Price (base units)</span>
-              <input name="price" type="text" inputmode="numeric" autocomplete="off" placeholder="1000000000000000000" maxlength="78" required>
-            </label>
             <p class="dialog-hint protect-and-list-summary" id="protect-and-list-summary" data-protect-and-list-summary></p>
-            <p class="dialog-hint" id="protect-and-list-hint">Price and copies use positive whole-number base units.</p>
-            <p class="dialog-error hidden" role="alert" data-protect-and-list-error></p>
+            <p class="dialog-hint" id="protect-and-list-hint">You set the channel, price, and copies in Creator.</p>
             <div class="button-row">
               <button class="btn" type="button" data-dialog-close>Cancel</button>
-              <button class="btn btn-primary" type="submit">Protect and List</button>
+              <button class="btn btn-primary" type="submit">Open Creator</button>
             </div>
           </form>
         </div>
@@ -555,20 +545,16 @@ export function createLibraryDialog({
       dialog.classList.remove("hidden");
       const form = dialog.querySelector("[data-protect-and-list-form]");
       updateProtectAndListSummary(form);
-      form?.querySelector('input[name="copies"]')?.focus();
+      form?.querySelector('button[type="submit"]')?.focus();
     });
   }
 
   function updateProtectAndListSummary(form) {
     if (!form) return;
     const objectName = form.querySelector("[data-protect-and-list-object]")?.textContent || "this file";
-    const copies = String(form.elements?.copies?.value || "").trim();
-    const price = String(form.elements?.price?.value || "").trim();
     const summary = form.querySelector("[data-protect-and-list-summary]");
     if (!summary) return;
-    summary.textContent = copies && price
-      ? `Protect ${objectName} and request a listing for ${copies} ${copies === "1" ? "copy" : "copies"} at ${price} base units each.`
-      : `Protect ${objectName}, then create one listing with the copies and price shown here.`;
+    summary.textContent = `Open Creator for ${objectName}. Creator keeps your mint-time CEK recovery escrow safe when your Home Recovery Bundle is backed up.`;
   }
 
   function confirmDestructive({ title, message, confirmLabel, targetUris = [] }) {
@@ -700,29 +686,7 @@ export function createLibraryDialog({
       const protectForm = event.target.closest("[data-protect-and-list-form]");
       if (!protectForm) return;
       event.preventDefault();
-      const formData = new FormData(protectForm);
-      const copies = String(formData.get("copies") || "").trim();
-      const price = String(formData.get("price") || "").trim();
-      const error = protectForm.querySelector("[data-protect-and-list-error]");
-      try {
-        decimalIntegerToHexQuantity(copies);
-      } catch (validationError) {
-        if (error) {
-          error.textContent = validationError?.message || "Copies must be a valid quantity.";
-          error.classList.remove("hidden");
-        }
-        return;
-      }
-      try {
-        decimalIntegerToHexQuantity(price);
-      } catch (validationError) {
-        if (error) {
-          error.textContent = validationError?.message || "Price must be a valid quantity.";
-          error.classList.remove("hidden");
-        }
-        return;
-      }
-      resolveDialogDecision({ copies, price });
+      resolveDialogDecision({ confirmed: true });
       hideDialog();
     });
 
