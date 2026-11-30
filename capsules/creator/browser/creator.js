@@ -143,8 +143,17 @@ const MANUAL_CHANNEL_VALUE = "__manual__";
 export const RECOVERY_BUNDLE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-bundle-nudge.dismissed/v1";
 
 const MINT_ID_HEX_RE = /^[0-9a-f]{64}$/;
-const LOCALHOST_LIBRARY_URI_RE = /^localhost:\/\/[^\s/][^\s]{0,511}$/;
+const LOCALHOST_LIBRARY_URI_RE = /^localhost:\/\/[^\s/][^\s]*$/;
+const LOCALHOST_LIBRARY_URI_MAX_LEN = 512;
 const LISTING_URI_RE = /^(?:elastos|ipfs):\/\//i;
+
+/** Total Library handoff URI length including the `localhost://` prefix (max 512). */
+export function creatorHandoffUriWithinBounds(uri) {
+  return typeof uri === "string"
+    && uri.length > "localhost://".length
+    && uri.length <= LOCALHOST_LIBRARY_URI_MAX_LEN
+    && LOCALHOST_LIBRARY_URI_RE.test(uri);
+}
 
 // ---------------------------------------------------------------------------
 // Pure helpers — exported and covered by creator.test.mjs with `node --test`.
@@ -209,7 +218,7 @@ export function libraryHandoffFromSearchParams(params) {
     return null;
   }
   const uri = String(source.get("library_uri") || source.get("objectUri") || "").trim();
-  if (!uri || !LOCALHOST_LIBRARY_URI_RE.test(uri)) {
+  if (!creatorHandoffUriWithinBounds(uri)) {
     return null;
   }
   const nameRaw = String(source.get("library_name") || "").trim() || uri.split("/").pop() || "File";
@@ -217,7 +226,7 @@ export function libraryHandoffFromSearchParams(params) {
     return null;
   }
   const revision = String(source.get("library_revision") || "").trim();
-  if (revision && revision.length > 128) {
+  if (!revision || revision.length > 128) {
     return null;
   }
   return { uri, name: nameRaw, revision };
@@ -227,7 +236,10 @@ export function libraryHandoffFromSearchParams(params) {
 export function libraryHandoffRevisionRefusal(handoffRevision, currentRevision) {
   const expected = String(handoffRevision || "").trim();
   const actual = String(currentRevision || "").trim();
-  if (!expected || expected === actual) {
+  if (!expected) {
+    return "This Library handoff has no revision. Open the file from Library again.";
+  }
+  if (expected === actual) {
     return "";
   }
   return "This Library file changed after you opened it from Library. Open it from Library again, then protect and list.";
@@ -249,13 +261,65 @@ export function creatorSystemSecurityOpenMessage(homeParentOrigin, topIsSelf) {
   return "";
 }
 
-export function creatorSystemSecurityOpenPayload(homeToken) {
+export function creatorSystemSecurityOpenPayload(homeToken, requestId) {
   return {
     type: "home:open-target",
     target: "system",
     query: { settings: "security" },
     homeToken,
+    ...(typeof requestId === "string" && requestId ? { requestId } : {}),
   };
+}
+
+const HOME_OPEN_TARGET_RESULT_TYPE = "home:open-target-result";
+const HOME_OPEN_TARGET_ACK_MS = 35_000;
+
+/** Post an open-target intent and resolve when Home acknowledges it. */
+export function awaitHomeOpenTargetAck({
+  homeParentOrigin = "",
+  homeToken = "",
+  target = "",
+  query = {},
+  topWindow = null,
+  selfWindow = null,
+  randomUUID = () => crypto.randomUUID(),
+  timeoutMs = HOME_OPEN_TARGET_ACK_MS,
+} = {}) {
+  if (!homeParentOrigin || !homeToken || !target || !topWindow || topWindow === selfWindow) {
+    return Promise.resolve(false);
+  }
+  const requestId = randomUUID();
+  return new Promise((resolve) => {
+    const hostWindow = topWindow;
+    const finish = (ok) => {
+      selfWindow?.clearTimeout?.(timer);
+      selfWindow?.removeEventListener?.("message", receive);
+      selfWindow?.removeEventListener?.("pagehide", cancel);
+      resolve(!!ok);
+    };
+    const receive = (event) => {
+      if (event.source !== hostWindow || event.origin !== homeParentOrigin) {
+        return;
+      }
+      if (event.data?.type !== HOME_OPEN_TARGET_RESULT_TYPE || event.data.requestId !== requestId) {
+        return;
+      }
+      finish(event.data.ok === true);
+    };
+    const cancel = () => finish(false);
+    const timer = selfWindow?.setTimeout?.(cancel, timeoutMs);
+    selfWindow?.addEventListener?.("message", receive);
+    selfWindow?.addEventListener?.("pagehide", cancel);
+    const payloadQuery = query && typeof query === "object" && !Array.isArray(query) ? query : {};
+    try {
+      hostWindow.postMessage(
+        { type: "home:open-target", target, query: payloadQuery, homeToken, requestId },
+        homeParentOrigin,
+      );
+    } catch {
+      cancel();
+    }
+  });
 }
 
 /** Shareable listing link once a mint is sealed (prefers published listing_uri). */
@@ -1590,14 +1654,26 @@ function bootCreatorApp() {
     els.recoveryBundleNudge.classList.toggle("hidden", !show);
   }
 
-  function openRecoverySettingsFromHome() {
+  async function openRecoverySettingsFromHome() {
     const refusal = creatorSystemSecurityOpenMessage(homeParentOrigin, window.top === window);
     if (refusal) {
       setStatus(refusal, "err");
       return;
     }
-    window.top.postMessage(creatorSystemSecurityOpenPayload(homeToken), homeParentOrigin);
     setStatus("Opening Recovery settings...", "ok");
+    const opened = await awaitHomeOpenTargetAck({
+      homeParentOrigin,
+      homeToken,
+      target: "system",
+      query: { settings: "security" },
+      topWindow: window.top,
+      selfWindow: window,
+    });
+    if (!opened) {
+      setStatus("Could not open Recovery settings. Open System from Home.", "err");
+      return;
+    }
+    setStatus("Recovery settings are open in System.", "ok");
   }
 
   function applyLibraryHandoff(entry) {

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { readFileSync } from "node:fs";
+
 import {
   buildCreatorHandoffQuery,
   createLibraryActions,
   creatorHandoffQueryWithinHomeBounds,
+  creatorHandoffUriWithinBounds,
 } from "./actions.js";
 import { decimalIntegerToHexQuantity, isSharingBroken } from "./model.js";
 
@@ -252,6 +255,21 @@ test("Library converts positive decimal integers to canonical hex quantities", (
   );
 });
 
+test("Creator handoff URI accepts 512 characters and rejects 513", () => {
+  const ok512 = `localhost://${"x".repeat(500)}`;
+  assert.equal(ok512.length, 512);
+  assert.equal(creatorHandoffUriWithinBounds(ok512), true);
+  const bad513 = `localhost://${"x".repeat(501)}`;
+  assert.equal(bad513.length, 513);
+  assert.equal(creatorHandoffUriWithinBounds(bad513), false);
+});
+
+test("Home libraryCreatorHandoffQuery uses the same 512-character URI bound", () => {
+  const host = readFileSync(new URL("../../../home/browser/home-shell-host.js", import.meta.url), "utf8");
+  assert.match(host, /uri\.length <= 512/);
+  assert.match(host, /libraryHandoffUriWithinBounds/);
+});
+
 test("creatorHandoffQueryWithinHomeBounds matches Home handoff limits", () => {
   assert.deepEqual(
     creatorHandoffQueryWithinHomeBounds({
@@ -265,10 +283,19 @@ test("creatorHandoffQueryWithinHomeBounds matches Home handoff limits", () => {
       library_name: "movie.mp4",
     },
   );
+  assert.equal(
+    creatorHandoffQueryWithinHomeBounds({
+      library_uri: "localhost://Users/test/Videos/movie.mp4",
+      library_name: "movie.mp4",
+    }),
+    null,
+    "library_revision is required",
+  );
   const longName = "n".repeat(257);
   assert.equal(
     creatorHandoffQueryWithinHomeBounds({
       library_uri: "localhost://Users/test/Videos/movie.mp4",
+      library_revision: "rev:movie",
       library_name: longName,
     }),
     null,
@@ -297,6 +324,14 @@ test("Library buildCreatorHandoffQuery carries Library object context for Creato
     },
   );
   assert.equal(buildCreatorHandoffQuery({ uri: "ftp://bad" }), null);
+  assert.equal(
+    buildCreatorHandoffQuery({
+      uri: "localhost://Users/test/Videos/movie.mp4",
+      name: "movie.mp4",
+    }),
+    null,
+    "library_revision is required",
+  );
 });
 
 test("Library protect and list opens Creator with the handoff query", async () => {
@@ -345,9 +380,37 @@ test("Library protect and list opens Creator with the handoff query", async () =
   ]);
   assert.deepEqual(statuses, [
     "Opening Creator for movie.mp4...",
-    "Creator is open for movie.mp4. Finish protect and list in Creator.",
+    "Creator opened for movie.mp4. Finish protect and list in Creator.",
   ]);
   assert.deepEqual(reloads, []);
+});
+
+test("Library protect and list does not claim Creator opened when Home rejects the open", async () => {
+  const statuses = [];
+  const actions = makeActions({
+    openTarget() {
+      return Promise.resolve(false);
+    },
+    setStatus(status) {
+      statuses.push(status);
+    },
+    async showProtectAndListDialog() {
+      return { confirmed: true };
+    },
+  });
+
+  await actions.protectAndListObject({
+    uri: "localhost://Users/test/Videos/movie.mp4",
+    revision: "rev:movie",
+    name: "movie.mp4",
+    mime: "video/mp4",
+    capabilities: ["publish", "protect"],
+  });
+
+  assert.deepEqual(statuses, [
+    "Opening Creator for movie.mp4...",
+    "Could not open Creator for movie.mp4. Open Creator from Home and protect this file there.",
+  ]);
 });
 
 test("Library protect and list does not claim Creator is open when the handoff exceeds Home bounds", async () => {
@@ -680,7 +743,7 @@ test("Library coalesces repeated protect and list clicks for one object", async 
   assert.deepEqual(reloads, []);
   assert.equal(
     statuses.at(-1),
-    "Creator is open for movie.mp4. Finish protect and list in Creator.",
+    "Creator opened for movie.mp4. Finish protect and list in Creator.",
   );
 });
 

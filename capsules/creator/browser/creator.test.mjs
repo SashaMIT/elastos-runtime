@@ -22,6 +22,8 @@ import {
   libraryHandoffFromSearchParams,
   libraryHandoffRevisionRefusal,
   statRevisionForLibraryHandoff,
+  creatorHandoffUriWithinBounds,
+  awaitHomeOpenTargetAck,
   creatorSystemSecurityOpenMessage,
   creatorSystemSecurityOpenPayload,
   listingShareLink,
@@ -1454,9 +1456,22 @@ test("creatorSystemSecurityOpenPayload targets System security settings", () => 
   assert.equal(creatorSystemSecurityOpenMessage("https://home.test", false), "");
 });
 
+test("Creator handoff URI accepts 512 characters and rejects 513", () => {
+  const ok512 = `localhost://${"x".repeat(500)}`;
+  assert.equal(ok512.length, 512);
+  assert.equal(creatorHandoffUriWithinBounds(ok512), true);
+  const bad513 = `localhost://${"x".repeat(501)}`;
+  assert.equal(bad513.length, 513);
+  assert.equal(creatorHandoffUriWithinBounds(bad513), false);
+});
+
 test("libraryHandoffRevisionRefusal fails closed when the Library object changed", () => {
   assert.equal(libraryHandoffRevisionRefusal("rev:1", "rev:1"), "");
-  assert.equal(libraryHandoffRevisionRefusal("", "rev:2"), "");
+  assert.match(libraryHandoffRevisionRefusal("", "rev:2"), /no revision/i);
+  assert.throws(
+    () => statRevisionForLibraryHandoff("", "rev:2"),
+    /no revision/i,
+  );
   assert.match(
     libraryHandoffRevisionRefusal("rev:1", "rev:2"),
     /changed after you opened it from Library/i,
@@ -1662,6 +1677,71 @@ test("libraryHandoffFromSearchParams reads Library launch query fields", () => {
     revision: "rev:1",
   });
   assert.equal(libraryHandoffFromSearchParams(new URLSearchParams("library_uri=ftp://bad")), null);
+  assert.equal(
+    libraryHandoffFromSearchParams(new URLSearchParams("library_uri=localhost%3A%2F%2FUsers%2Ftest%2Fclip.mp4")),
+    null,
+    "library_revision is required",
+  );
+});
+
+test("awaitHomeOpenTargetAck waits for a Home open-target result", async () => {
+  const posts = [];
+  const listeners = new Map();
+  const topWindow = {
+    postMessage(payload, origin) {
+      posts.push({ payload, origin });
+    },
+  };
+  const selfWindow = {
+    addEventListener(type, callback) {
+      if (!listeners.has(type)) {
+        listeners.set(type, []);
+      }
+      listeners.get(type).push(callback);
+    },
+    removeEventListener(type, callback) {
+      const values = listeners.get(type) || [];
+      listeners.set(type, values.filter((entry) => entry !== callback));
+    },
+    setTimeout() {
+      return 0;
+    },
+    clearTimeout() {},
+    dispatchEvent(event) {
+      for (const callback of listeners.get(event.type) || []) {
+        callback(event);
+      }
+    },
+  };
+  const waiting = awaitHomeOpenTargetAck({
+    homeParentOrigin: "https://home.test",
+    homeToken: "creator-token",
+    target: "system",
+    query: { settings: "security" },
+    topWindow,
+    selfWindow,
+    randomUUID: () => "open-target-ack-test",
+  });
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].payload, {
+    type: "home:open-target",
+    target: "system",
+    query: { settings: "security" },
+    homeToken: "creator-token",
+    requestId: "open-target-ack-test",
+  });
+  selfWindow.dispatchEvent({
+    type: "message",
+    source: topWindow,
+    origin: "https://home.test",
+    data: {
+      type: "home:open-target-result",
+      requestId: "open-target-ack-test",
+      target: "system",
+      ok: true,
+    },
+  });
+  assert.equal(await waiting, true);
 });
 
 test("listingShareLink prefers a published listing_uri and falls back to mint id", () => {

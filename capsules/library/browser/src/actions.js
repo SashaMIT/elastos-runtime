@@ -22,8 +22,17 @@ import {
   viewerOptions,
 } from "./model.js?v=download-progress-20261112";
 
-/** Matches Home `libraryCreatorHandoffQuery` URI bounds (<= 512 characters). */
-export const CREATOR_HANDOFF_URI_RE = /^localhost:\/\/[^\s/][^\s]{0,511}$/;
+/** Matches Home `libraryCreatorHandoffQuery` localhost object URI shape. */
+export const CREATOR_HANDOFF_URI_RE = /^localhost:\/\/[^\s/][^\s]*$/;
+export const CREATOR_HANDOFF_URI_MAX_LEN = 512;
+
+/** Total URI length including the `localhost://` prefix (max 512). */
+export function creatorHandoffUriWithinBounds(uri) {
+  return typeof uri === "string"
+    && uri.length > "localhost://".length
+    && uri.length <= CREATOR_HANDOFF_URI_MAX_LEN
+    && CREATOR_HANDOFF_URI_RE.test(uri);
+}
 
 /** Return a bounded Creator handoff query, or null when Home would refuse it. */
 export function creatorHandoffQueryWithinHomeBounds(query) {
@@ -39,17 +48,14 @@ export function creatorHandoffQueryWithinHomeBounds(query) {
     return null;
   }
   const uri = query.library_uri;
-  if (typeof uri !== "string" || !CREATOR_HANDOFF_URI_RE.test(uri)) {
+  if (!creatorHandoffUriWithinBounds(uri)) {
     return null;
   }
-  const bounded = { library_uri: uri };
-  if (query.library_revision !== undefined) {
-    const revision = String(query.library_revision).trim();
-    if (!revision || revision.length > 128) {
-      return null;
-    }
-    bounded.library_revision = revision;
+  const revision = String(query.library_revision ?? "").trim();
+  if (!revision || revision.length > 128) {
+    return null;
   }
+  const bounded = { library_uri: uri, library_revision: revision };
   if (query.library_name !== undefined) {
     const name = String(query.library_name).trim();
     if (!name || name.length > 256) {
@@ -63,18 +69,15 @@ export function creatorHandoffQueryWithinHomeBounds(query) {
 /** Query Creator reads on launch after a Library protect-and-list handoff. */
 export function buildCreatorHandoffQuery(object) {
   const uri = String(object?.uri || "").trim();
-  if (!uri || !CREATOR_HANDOFF_URI_RE.test(uri)) {
+  if (!creatorHandoffUriWithinBounds(uri)) {
     return null;
   }
-  const query = { library_uri: uri };
   const revision = String(object?.revision || "").trim();
-  const name = String(object?.name || "").trim();
-  if (revision) {
-    if (revision.length > 128) {
-      return null;
-    }
-    query.library_revision = revision;
+  if (!revision || revision.length > 128) {
+    return null;
   }
+  const query = { library_uri: uri, library_revision: revision };
+  const name = String(object?.name || "").trim();
   if (name) {
     if (name.length > 256) {
       return null;
@@ -460,10 +463,11 @@ export function createLibraryActions({
       if (!opened) {
         setStatus(
           `Could not open Creator for ${object.name}. Open Creator from Home and protect this file there.`,
+          "err",
         );
         return;
       }
-      setStatus(`Creator is open for ${object.name}. Finish protect and list in Creator.`);
+      setStatus(`Creator opened for ${object.name}. Finish protect and list in Creator.`);
     })();
     protectAndListInFlight.set(operationKey, operation);
     try {

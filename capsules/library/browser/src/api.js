@@ -251,7 +251,35 @@ export function createLibraryRuntime({ getHomeToken }) {
       }
       payloadQuery = bounded;
     }
-    return shellMessage({ type: "home:open-target", target, query: payloadQuery });
+    if (!homeParentOrigin || !window.top || window.top === window) {
+      return false;
+    }
+    const requestId = crypto.randomUUID();
+    const token = getHomeToken();
+    return new Promise((resolve) => {
+      const finish = (ok) => {
+        window.clearTimeout(timer);
+        window.removeEventListener("message", receive);
+        window.removeEventListener("pagehide", cancel);
+        resolve(!!ok);
+      };
+      const receive = (event) => {
+        if (event.source !== window.top || event.origin !== homeParentOrigin) {
+          return;
+        }
+        if (event.data?.type !== "home:open-target-result" || event.data.requestId !== requestId) {
+          return;
+        }
+        finish(getHomeToken() === token && event.data.ok === true);
+      };
+      const cancel = () => finish(false);
+      const timer = window.setTimeout(cancel, 35_000);
+      window.addEventListener("message", receive);
+      window.addEventListener("pagehide", cancel);
+      if (!shellMessage({ type: "home:open-target", target, query: payloadQuery, requestId })) {
+        cancel();
+      }
+    });
   }
 
   function deliverToTarget(target, payload) {
