@@ -116,7 +116,10 @@ const server = createServer(async (req, res) => {
           });
           const app = { targetId: "assistant", homeToken: ${JSON.stringify(homeToken)}, origin: "null",
             parentOrigin: location.origin, source: null, clipboardState: createHomeClipboardFrameState() };
-          window.__home = { written, writes };
+          window.__home = { written, writes, allowClicks: 0 };
+          // Counts the Continue clicks the top document received, so a prompt
+          // left open after the driver's click says whether the click landed.
+          document.querySelector("#home-clipboard-allow").addEventListener("click", () => { window.__home.allowClicks += 1; }, true);
           addEventListener("message", event => {
             const data = event.data;
             if (!data || typeof data !== "object" || data.homeToken !== app.homeToken || event.origin !== app.origin) return;
@@ -254,6 +257,13 @@ try {
         throw new Error(`${label}: Copy did not ask Home to write the clipboard${said ? ` (it said "${said}")` : ""}`);
       });
       await page.locator("#home-clipboard-allow").click();
+      // Continue settles the request and closes the prompt synchronously
+      // (home-clipboard-host.js settle). A prompt still open here is a failure
+      // of the confirmation step, not of the later Copied label.
+      await promptRoot().waitFor({ state: "hidden", timeout: 3000 }).catch(async () => {
+        const clicks = await page.evaluate(() => window.__home.allowClicks).catch(() => "unknown");
+        throw new Error(`${label}: Home prompt stayed open after Continue (Continue clicks received: ${clicks})`);
+      });
       const feedback = status(button).filter({ hasText: /^Copied$/ });
       await feedback.waitFor({ state: "visible", timeout: 10000 });
       // The clicked button must keep visible feedback for a person to read,
