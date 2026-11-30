@@ -1677,7 +1677,7 @@ function renderSystemErrorWindow({
 
 function renderTargetLaunchError(targetId, error) {
   // A selection refusal stays in the existing app, which owns its review feedback.
-  if (error?.selectionOnly) return;
+  if (error?.selectionOnly || error?.catalogGated) return;
   const title = shellState.currentSummary ? targetTitle(shellState.currentSummary, targetId) : targetId;
   console.error(`failed to launch ${targetId}`, error);
   renderSystemErrorWindow({
@@ -1984,6 +1984,12 @@ async function createBrowserTargetWindow(targetId, options = {}) {
   const launched = options.authorizedLaunch
     ? { ...options.authorizedLaunch }
     : await requireWindowHooks().launchTarget(targetId, launchQuery);
+  if (
+    CATALOG_GATED_TARGETS.includes(targetId)
+    && !catalogListsTarget(shellState.currentSummary, targetId)
+  ) {
+    throw Object.assign(new Error("This app is not in the catalog."), { catalogGated: true });
+  }
   launched.title = canonicalTargetTitle(launched.target, launched.title);
   if (launched.attach_kind !== "iframe") {
     throw new Error(`unsupported attach kind: ${launched.attach_kind || "unknown"}`);

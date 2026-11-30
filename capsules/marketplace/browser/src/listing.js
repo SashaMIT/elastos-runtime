@@ -1,3 +1,5 @@
+import { pendingFinalityFromAnswer } from "./market-finality.js";
+
 // The protected-item listing contract, as Runtime publishes it.
 //
 // This module is the consumer half of one written agreement. Its producer is
@@ -307,11 +309,18 @@ export const RUNTIME_LISTING_STATE_CODES = new Set([
 /**
  * User-facing copy for a typed runtime refusal code, or "" when this page has
  * nothing specific to say.
+ *
+ * @param {string} code
+ * @param {object} [answer] When code is `pending_finality`, the full Runtime
+ *   answer; waiting copy is returned only when `ready_at` is valid.
  */
-export function runtimeListingStateCopy(code) {
+export function runtimeListingStateCopy(code, answer) {
   const value = String(code || "").trim();
   if (value === "pending_finality") {
-    return "Waiting for Base to confirm this listing on chain.";
+    if (pendingFinalityFromAnswer(answer) !== null) {
+      return "Waiting for Base to confirm this listing on chain.";
+    }
+    return "";
   }
   if (value === "finalized_unsealed") {
     return "Finalized on chain. Sealing listing metadata.";

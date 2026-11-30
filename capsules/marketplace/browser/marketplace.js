@@ -1812,9 +1812,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       counts.set(id, (counts.get(id) || 0) + 1);
     }
     renderExploreChips(counts, sorted.length);
+    const filteredLocalShelf = state.exploreFilter === "all"
+      ? localShelf
+      : localShelf.filter((listing) => exploreGroupId(listing) === state.exploreFilter);
     const groups = groupExploreListings(marketShelf)
       .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
-    if (!groups.length && !localShelf.length) {
+    if (!groups.length && !filteredLocalShelf.length) {
       els.storeSections.innerHTML = notice + marketNotice() + emptyState(
         "Nothing of that kind",
         "This shelf holds nothing in the kind you picked.",
@@ -1843,7 +1846,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     const arriving = state.mediaTab === "explore" && state.catalogLoading;
-    const localSection = exploreLocalSectionMarkup(localShelf);
+    const localSection = exploreLocalSectionMarkup(filteredLocalShelf);
     els.storeSections.innerHTML = notice + marketNotice() + localSection + groups.map((group) => `
       <section class="section">
         <div class="section-head">
@@ -3100,9 +3103,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (readyAt !== null) {
         throw Object.assign(new Error(finalityCopy(readyAt, Date.now())), { code, readyAt });
       }
-      throw Object.assign(new Error(marketListingErrorMessage(code)), {
-        code: code === PENDING_FINALITY_CODE ? "malformed" : code,
-      });
+      const errorCode = code === PENDING_FINALITY_CODE ? "malformed" : code;
+      throw Object.assign(new Error(marketListingErrorMessage(errorCode)), { code: errorCode });
     }
     return data;
   }
