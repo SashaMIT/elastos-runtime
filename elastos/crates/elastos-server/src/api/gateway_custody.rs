@@ -3,8 +3,9 @@
 //! which own every rule and every file. The Inbox's custody request actions
 //! are adapted here too, so every custody write shares one lock.
 //!
-//! A refusal answers `{code, detail}`: the app shows its own words for the
-//! code and may show the Runtime's reason from `detail`. Any other failure is
+//! A refusal answers `{code, detail}` (plus optional `fix` when actionable
+//! guidance exists): the app shows its own words for the code and may show the
+//! Runtime's reason from `detail` and guidance from `fix`. Any other failure is
 //! logged and answered generically.
 
 use axum::extract::rejection::JsonRejection;

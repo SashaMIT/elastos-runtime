@@ -266,8 +266,13 @@ pub fn validate_provider_runtime<'a>(
 // ── Entry point ─────────────────────────────────────────────────────
 
 /// Explicit Linux Browser opt-in; normal setup keeps the image on demand.
+pub async fn enable_browser_for_data_dir(data_dir: &Path) -> anyhow::Result<()> {
+    browser_linux::enable(data_dir, &detect_platform()).await
+}
+
+/// Explicit Linux Browser opt-in; normal setup keeps the image on demand.
 pub async fn enable_browser() -> anyhow::Result<()> {
-    browser_linux::enable(&data_dir()?, &detect_platform()).await
+    enable_browser_for_data_dir(&data_dir()?).await
 }
 
 pub async fn run(
@@ -3133,9 +3138,15 @@ pub(crate) fn choose_host_trust_mode(
 }
 
 /// Records the person's choice to keep this Home out of the shared
+/// Community room inside the selected `data_dir`.
+pub fn choose_isolated_collaboration_for_data_dir(data_dir: &Path) -> anyhow::Result<()> {
+    crate::collaboration_release_network::choose_isolated(data_dir)
+}
+
+/// Records the person's choice to keep this Home out of the shared
 /// Community room. Setup then leaves the release network uninstalled.
 pub fn choose_isolated_collaboration() -> anyhow::Result<()> {
-    crate::collaboration_release_network::choose_isolated(&data_dir()?)
+    choose_isolated_collaboration_for_data_dir(&data_dir()?)
 }
 
 /// Joins the release-pinned Community network unless this Home is isolated.
@@ -10399,5 +10410,13 @@ pub(crate) mod tests {
             install_signed_model_catalog(&data_dir, &manifest, &source_dir.join("components.json"))
                 .unwrap_err();
         assert!(err.to_string().contains("does not match the pinned"));
+    }
+
+    #[test]
+    fn choose_isolated_collaboration_for_data_dir_writes_into_selected_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let custom = tmp.path().join("custom-node");
+        choose_isolated_collaboration_for_data_dir(&custom).unwrap();
+        assert!(crate::collaboration_release_network::is_isolated(&custom));
     }
 }

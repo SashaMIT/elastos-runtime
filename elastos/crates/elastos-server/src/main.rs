@@ -1654,7 +1654,7 @@ async fn run() -> anyhow::Result<()> {
             max_storage_bytes,
         } => {
             if browser {
-                setup::enable_browser().await?;
+                setup::enable_browser_for_data_dir(&data_dir).await?;
                 return Ok(());
             }
             if let Some(host_trust) = host_trust {
@@ -1668,7 +1668,7 @@ async fn run() -> anyhow::Result<()> {
                 )?;
             }
             if isolated {
-                setup::choose_isolated_collaboration()?;
+                setup::choose_isolated_collaboration_for_data_dir(&data_dir)?;
             }
             setup::run_with_data_dir(
                 data_dir,

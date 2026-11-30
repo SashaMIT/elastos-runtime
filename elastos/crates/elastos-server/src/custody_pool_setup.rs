@@ -359,22 +359,6 @@ pub(crate) fn peer_preflight(peer: &OperatorPeer) -> CustodyPreflight {
             CONTENT_STORAGE_FIX,
         )
     });
-    checks.push(
-        if peer
-            .allow
-            .iter()
-            .any(|action| action == crate::operator_control::OPERATOR_ACTION_CONTENT_REPLICA)
-        {
-            passed("served_pools")
-        } else {
-            refused(
-                "served_pools",
-                "served_pools_missing",
-                None,
-                SERVED_POOLS_FIX,
-            )
-        },
-    );
     CustodyPreflight {
         ready: checks.iter().all(|check| check.passed),
         checks,
@@ -3887,21 +3871,24 @@ pub(crate) mod tests {
         let custody_only = OperatorPeer {
             did: "did:key:node".to_string(),
             provides: vec!["chain".to_string(), "custody".to_string()],
+            allow: Vec::new(),
             ..OperatorPeer::default()
         };
         let report = peer_preflight(&custody_only);
+        assert_eq!(report.checks.len(), 2);
         assert_eq!(report.checks[0], passed("custody_provider"));
         assert_eq!(report.checks[1].code, Some("content_storage_missing"));
         assert_eq!(report.checks[1].fix, Some(CONTENT_STORAGE_FIX));
-        assert_eq!(report.checks[2].code, Some("served_pools_missing"));
+        assert!(!report.ready);
 
+        // Registered node cards from register_record always have allow: Vec::new().
         let complete = OperatorPeer {
             provides: vec![
                 "chain".to_string(),
                 "custody".to_string(),
                 "ipfs".to_string(),
             ],
-            allow: vec![crate::operator_control::OPERATOR_ACTION_CONTENT_REPLICA.to_string()],
+            allow: Vec::new(),
             ..custody_only
         };
         assert!(peer_preflight(&complete).ready);

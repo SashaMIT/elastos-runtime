@@ -334,6 +334,18 @@ async fn install_host_components(data_dir: &Path, quiet: bool) -> anyhow::Result
     Ok(())
 }
 
+fn host_init_payload(data_dir: &Path, max_storage_bytes: u64) -> serde_json::Value {
+    serde_json::json!({
+        "schema": "elastos.custody.host-init/v1",
+        "configured": true,
+        "restart_required": true,
+        "data_dir": data_dir,
+        "max_storage_bytes": max_storage_bytes,
+        "components": HOST_COMPONENTS,
+        "preflight": custody_pool_setup::local_preflight(data_dir),
+    })
+}
+
 async fn host_init(
     data_dir: &Path,
     wci_operated: bool,
@@ -352,15 +364,7 @@ async fn host_init(
         crate::host_trust::HostTrustModeV1::WciOperated,
         Some(max_storage_bytes),
     )?;
-    Ok(serde_json::json!({
-        "schema": "elastos.custody.host-init/v1",
-        "configured": true,
-        "restart_required": true,
-        "data_dir": data_dir,
-        "max_storage_bytes": max_storage_bytes,
-        "components": HOST_COMPONENTS,
-        "preflight": custody_pool_setup::local_preflight(data_dir),
-    }))
+    Ok(host_init_payload(data_dir, max_storage_bytes))
 }
 
 pub async fn run(command: CustodyCommand, data_dir: &Path) -> anyhow::Result<()> {
@@ -498,20 +502,11 @@ mod tests {
 
     #[test]
     fn host_init_human_output_surfaces_restart_required() {
-        let value = serde_json::json!({
-            "schema": "elastos.custody.host-init/v1",
-            "configured": true,
-            "restart_required": true,
-            "max_storage_bytes": 4096,
-            "components": HOST_COMPONENTS,
-            "preflight": {
-                "ready": false,
-                "checks": [
-                    { "id": "host_trust", "passed": true }
-                ]
-            }
-        });
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("custom-node");
+        let value = host_init_payload(&data_dir, 4096);
         assert_eq!(value["schema"], "elastos.custody.host-init/v1");
+        assert_eq!(value["restart_required"], true);
         assert_eq!(value["components"].as_array().unwrap().len(), 4);
         assert_eq!(value["max_storage_bytes"], 4096);
         let lines = format_human_lines(&value).unwrap();
