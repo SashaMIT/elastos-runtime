@@ -1,3 +1,5 @@
+import { creatorHandoffQueryWithinHomeBounds } from "./actions.js";
+
 export function createLibraryRuntime({ getHomeToken }) {
   const CHUNKED_UPLOAD_THRESHOLD_BYTES = 512 * 1024;
   const CHUNKED_UPLOAD_BYTES = 512 * 1024;
@@ -241,7 +243,15 @@ export function createLibraryRuntime({ getHomeToken }) {
   }
 
   function openTarget(target, query) {
-    return shellMessage({ type: "home:open-target", target, query: query || {} });
+    let payloadQuery = query && typeof query === "object" && !Array.isArray(query) ? query : {};
+    if (target === "creator") {
+      const bounded = creatorHandoffQueryWithinHomeBounds(payloadQuery);
+      if (!bounded) {
+        return false;
+      }
+      payloadQuery = bounded;
+    }
+    return shellMessage({ type: "home:open-target", target, query: payloadQuery });
   }
 
   function deliverToTarget(target, payload) {

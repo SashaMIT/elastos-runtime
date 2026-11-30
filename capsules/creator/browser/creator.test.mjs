@@ -20,6 +20,10 @@ import {
   humanSize,
   effectPendingFrom,
   libraryHandoffFromSearchParams,
+  libraryHandoffRevisionRefusal,
+  statRevisionForLibraryHandoff,
+  creatorSystemSecurityOpenMessage,
+  creatorSystemSecurityOpenPayload,
   listingShareLink,
   protectSubmitDisabled,
   recoveryBundleNudgeVisible,
@@ -1425,9 +1429,51 @@ test("the Home shell lets the Creator open Inbox and asks no passkey for it", ()
   const creatorTargets = host.split("\n").find((text) => text.trim().startsWith("creator: new Set("));
   assert.ok(creatorTargets, "the Creator's open targets are declared");
   assert.match(creatorTargets, /"inbox"/);
+  assert.match(creatorTargets, /"system"/);
+  assert.match(
+    host,
+    /context\.targetId === "creator" && target === "system"[\s\S]*data\.query\.settings !== "security"/,
+    "Creator may open System security settings with a tight query",
+  );
   const stepUps = host.split("\n").find((text) => text.startsWith("const PASSKEY_STEP_UP_TARGETS"));
   assert.ok(stepUps, "PASSKEY_STEP_UP_TARGETS is declared");
   assert.doesNotMatch(stepUps, /"creator"/);
+});
+
+test("creatorSystemSecurityOpenPayload targets System security settings", () => {
+  assert.deepEqual(creatorSystemSecurityOpenPayload("frame-token"), {
+    type: "home:open-target",
+    target: "system",
+    query: { settings: "security" },
+    homeToken: "frame-token",
+  });
+  assert.match(
+    creatorSystemSecurityOpenMessage("", true),
+    /Open Creator from Home to change Recovery settings/,
+  );
+  assert.equal(creatorSystemSecurityOpenMessage("https://home.test", false), "");
+});
+
+test("libraryHandoffRevisionRefusal fails closed when the Library object changed", () => {
+  assert.equal(libraryHandoffRevisionRefusal("rev:1", "rev:1"), "");
+  assert.equal(libraryHandoffRevisionRefusal("", "rev:2"), "");
+  assert.match(
+    libraryHandoffRevisionRefusal("rev:1", "rev:2"),
+    /changed after you opened it from Library/i,
+  );
+  assert.throws(
+    () => statRevisionForLibraryHandoff("rev:1", "rev:2"),
+    /changed after you opened it from Library/i,
+  );
+  assert.equal(statRevisionForLibraryHandoff("rev:1", "rev:1"), "rev:1");
+});
+
+test("the success panel exposes a copyable listing URI", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /id="listing-uri-text"/);
+  const source = readCreatorSource();
+  assert.match(source, /listingUriText/);
+  assert.match(source, /els\.listingUriText\.textContent = lastListingShareLink/);
 });
 
 test("waitForPublicIpfsGate opens when the store becomes ready", async (t) => {

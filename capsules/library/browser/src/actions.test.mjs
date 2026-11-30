@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildCreatorHandoffQuery, createLibraryActions } from "./actions.js";
+import {
+  buildCreatorHandoffQuery,
+  createLibraryActions,
+  creatorHandoffQueryWithinHomeBounds,
+} from "./actions.js";
 import { decimalIntegerToHexQuantity, isSharingBroken } from "./model.js";
 
 function makeActions(overrides = {}) {
@@ -248,6 +252,37 @@ test("Library converts positive decimal integers to canonical hex quantities", (
   );
 });
 
+test("creatorHandoffQueryWithinHomeBounds matches Home handoff limits", () => {
+  assert.deepEqual(
+    creatorHandoffQueryWithinHomeBounds({
+      library_uri: "localhost://Users/test/Videos/movie.mp4",
+      library_revision: "rev:movie",
+      library_name: "movie.mp4",
+    }),
+    {
+      library_uri: "localhost://Users/test/Videos/movie.mp4",
+      library_revision: "rev:movie",
+      library_name: "movie.mp4",
+    },
+  );
+  const longName = "n".repeat(257);
+  assert.equal(
+    creatorHandoffQueryWithinHomeBounds({
+      library_uri: "localhost://Users/test/Videos/movie.mp4",
+      library_name: longName,
+    }),
+    null,
+  );
+  const longRevision = "r".repeat(129);
+  assert.equal(
+    creatorHandoffQueryWithinHomeBounds({
+      library_uri: "localhost://Users/test/Videos/movie.mp4",
+      library_revision: longRevision,
+    }),
+    null,
+  );
+});
+
 test("Library buildCreatorHandoffQuery carries Library object context for Creator", () => {
   assert.deepEqual(
     buildCreatorHandoffQuery({
@@ -313,6 +348,38 @@ test("Library protect and list opens Creator with the handoff query", async () =
     "Creator is open for movie.mp4. Finish protect and list in Creator.",
   ]);
   assert.deepEqual(reloads, []);
+});
+
+test("Library protect and list does not claim Creator is open when the handoff exceeds Home bounds", async () => {
+  const statuses = [];
+  const actions = makeActions({
+    openTarget() {
+      return true;
+    },
+    setStatus(status) {
+      statuses.push(status);
+    },
+    async showProtectAndListDialog() {
+      return { confirmed: true };
+    },
+  });
+
+  await actions.protectAndListObject({
+    uri: "localhost://Users/test/Videos/movie.mp4",
+    revision: "rev:movie",
+    name: "n".repeat(257),
+    mime: "video/mp4",
+    capabilities: ["publish", "protect"],
+  });
+
+  assert.ok(
+    statuses.some((status) => /failed/i.test(status)),
+    JSON.stringify(statuses),
+  );
+  assert.ok(
+    !statuses.some((status) => /Creator is open/i.test(status)),
+    JSON.stringify(statuses),
+  );
 });
 
 test("Library protect and list handoffs non-media files the same way", async () => {

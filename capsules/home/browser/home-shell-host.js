@@ -112,7 +112,7 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
   "wallet-walletconnect": new Set(["inbox"]),
   "chat-room": new Set(["library", "people", "inbox"]),
   // META-PUBLIC A4: consent and Stop sharing live in Inbox.
-  creator: new Set(["library", "inbox"]),
+  creator: new Set(["library", "inbox", "system"]),
   "gba-emulator": new Set(["library"]),
   "home-cli": "visible-target",
   "home-gui": "visible-target",
@@ -2311,6 +2311,10 @@ window.addEventListener("message", (event) => {
   if (context.kind === "app-frame" && context.targetId === "wallet" && target === "system") {
     if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
       || !data.query || !hasExactMessageKeys(data.query, ["settings"]) || data.query.settings !== "account") return;
+  }
+  if (context.kind === "app-frame" && context.targetId === "creator" && target === "system") {
+    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+      || !data.query || !hasExactMessageKeys(data.query, ["settings"]) || data.query.settings !== "security") return;
   }
   // Marketplace selects a connection window; Wallet remains its launch owner.
   // Home constructs the payload, so app queries cannot become Wallet commands.

@@ -143,7 +143,7 @@ const MANUAL_CHANNEL_VALUE = "__manual__";
 export const RECOVERY_BUNDLE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-bundle-nudge.dismissed/v1";
 
 const MINT_ID_HEX_RE = /^[0-9a-f]{64}$/;
-const LOCALHOST_LIBRARY_URI_RE = /^localhost:\/\/[^\s/][^\s]*$/;
+const LOCALHOST_LIBRARY_URI_RE = /^localhost:\/\/[^\s/][^\s]{0,511}$/;
 const LISTING_URI_RE = /^(?:elastos|ipfs):\/\//i;
 
 // ---------------------------------------------------------------------------
@@ -212,9 +212,50 @@ export function libraryHandoffFromSearchParams(params) {
   if (!uri || !LOCALHOST_LIBRARY_URI_RE.test(uri)) {
     return null;
   }
-  const name = String(source.get("library_name") || "").trim() || uri.split("/").pop() || "File";
+  const nameRaw = String(source.get("library_name") || "").trim() || uri.split("/").pop() || "File";
+  if (nameRaw.length > 256) {
+    return null;
+  }
   const revision = String(source.get("library_revision") || "").trim();
-  return { uri, name, revision };
+  if (revision && revision.length > 128) {
+    return null;
+  }
+  return { uri, name: nameRaw, revision };
+}
+
+/** Plain message when a Library handoff revision no longer matches the object. */
+export function libraryHandoffRevisionRefusal(handoffRevision, currentRevision) {
+  const expected = String(handoffRevision || "").trim();
+  const actual = String(currentRevision || "").trim();
+  if (!expected || expected === actual) {
+    return "";
+  }
+  return "This Library file changed after you opened it from Library. Open it from Library again, then protect and list.";
+}
+
+/** Stat revision to publish, or throws when the handoff revision drifted. */
+export function statRevisionForLibraryHandoff(handoffRevision, statRevision) {
+  const refusal = libraryHandoffRevisionRefusal(handoffRevision, statRevision);
+  if (refusal) {
+    throw new Error(refusal);
+  }
+  return statRevision;
+}
+
+export function creatorSystemSecurityOpenMessage(homeParentOrigin, topIsSelf) {
+  if (!homeParentOrigin || topIsSelf) {
+    return "Open Creator from Home to change Recovery settings.";
+  }
+  return "";
+}
+
+export function creatorSystemSecurityOpenPayload(homeToken) {
+  return {
+    type: "home:open-target",
+    target: "system",
+    query: { settings: "security" },
+    homeToken,
+  };
 }
 
 /** Shareable listing link once a mint is sealed (prefers published listing_uri). */
@@ -1457,6 +1498,7 @@ function bootCreatorApp() {
     successTitle: document.querySelector("#success-title"),
     successDetail: document.querySelector("#success-detail"),
     mintIdText: document.querySelector("#mint-id-text"),
+    listingUriText: document.querySelector("#listing-uri-text"),
     copyListingLinkButton: document.querySelector("#copy-listing-link-button"),
     openLibraryButton: document.querySelector("#open-library-button"),
     resetButton: document.querySelector("#reset-button"),
@@ -1496,6 +1538,7 @@ function bootCreatorApp() {
   // The object this run is protecting, so a recovery action targets the same
   // one the failure was about.
   let lastTargetUri = "";
+  let libraryHandoffRevision = "";
   // A file already in the Library whose unfinished mint the creator chose to
   // continue: protecting it skips the upload, since its bytes are the ones
   // the mint was started from.
@@ -1548,22 +1591,21 @@ function bootCreatorApp() {
   }
 
   function openRecoverySettingsFromHome() {
-    if (!homeParentOrigin || window.top === window) {
+    const refusal = creatorSystemSecurityOpenMessage(homeParentOrigin, window.top === window);
+    if (refusal) {
+      setStatus(refusal, "err");
       return;
     }
-    window.top.postMessage({
-      type: "home:open-target",
-      target: "system",
-      query: { settings: "security" },
-      homeToken,
-    }, homeParentOrigin);
+    window.top.postMessage(creatorSystemSecurityOpenPayload(homeToken), homeParentOrigin);
+    setStatus("Opening Recovery settings...", "ok");
   }
 
   function applyLibraryHandoff(entry) {
     if (!entry || finalityPending || listed) {
       return;
     }
-    prepareEnterTerms({ uri: entry.uri, name: entry.name });
+    libraryHandoffRevision = String(entry.revision || "").trim();
+    prepareEnterTerms({ uri: entry.uri, name: entry.name, revision: entry.revision });
     setStatus("Opened from Library. Enter listing terms, then choose Protect and list.");
   }
 
@@ -1720,7 +1762,11 @@ function bootCreatorApp() {
   // file shows.
   function showResumeTarget(entry, meta) {
     selectedFile = null;
-    resumeTarget = { uri: entry.uri, name: entry.name };
+    resumeTarget = {
+      uri: entry.uri,
+      name: entry.name,
+      revision: String(entry.revision || "").trim(),
+    };
     lastTargetUri = entry.uri;
     listed = false;
     clearFailureDetails();
@@ -1920,6 +1966,7 @@ function bootCreatorApp() {
     if (!file || submitting) return;
     selectedFile = file;
     resumeTarget = null;
+    libraryHandoffRevision = "";
     lastTargetUri = "";
     clearFailureDetails();
     listed = false;
@@ -2682,14 +2729,16 @@ function bootCreatorApp() {
 
   async function publishWithRevisionRetry(targetUri, terms) {
     const stat = await providerApi("stat", { uri: targetUri });
+    const boundRevision = statRevisionForLibraryHandoff(libraryHandoffRevision, stat.object?.revision);
     try {
-      return await publishOnce(targetUri, stat.object?.revision, terms);
+      return await publishOnce(targetUri, boundRevision, terms);
     } catch (error) {
-      if (!/revision/i.test(String(error?.message || ""))) {
+      if (libraryHandoffRevision || !/revision/i.test(String(error?.message || ""))) {
         throw error;
       }
       const freshStat = await providerApi("stat", { uri: targetUri });
-      return await publishOnce(targetUri, freshStat.object?.revision, terms);
+      const freshRevision = statRevisionForLibraryHandoff(libraryHandoffRevision, freshStat.object?.revision);
+      return await publishOnce(targetUri, freshRevision, terms);
     }
   }
 
@@ -2798,6 +2847,11 @@ function bootCreatorApp() {
       els.successDetail.hidden = true;
     }
     els.mintIdText.textContent = mintId ? `Listing ${mintId}` : "";
+    if (els.listingUriText) {
+      els.listingUriText.textContent = lastListingShareLink;
+      els.listingUriText.hidden = !lastListingShareLink;
+      els.listingUriText.classList.toggle("hidden", !lastListingShareLink);
+    }
     els.successPanel.classList.remove("hidden");
     refreshSubmitEnabled();
   }
@@ -3020,6 +3074,7 @@ function bootCreatorApp() {
     selectedFile = null;
     resumeTarget = null;
     retryLast = null;
+    libraryHandoffRevision = "";
     listed = false;
     lastListingShareLink = "";
     finalityPending = false;
@@ -3061,6 +3116,11 @@ function bootCreatorApp() {
     if (els.copyListingLinkButton) {
       els.copyListingLinkButton.classList.add("hidden");
       els.copyListingLinkButton.disabled = true;
+    }
+    if (els.listingUriText) {
+      els.listingUriText.textContent = "";
+      els.listingUriText.hidden = true;
+      els.listingUriText.classList.add("hidden");
     }
     lastTargetUri = "";
     clearFailureDetails();

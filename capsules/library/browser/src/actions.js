@@ -22,24 +22,66 @@ import {
   viewerOptions,
 } from "./model.js?v=download-progress-20261112";
 
-const LOCALHOST_LIBRARY_URI_RE = /^localhost:\/\/[^\s/][^\s]*$/;
+/** Matches Home `libraryCreatorHandoffQuery` URI bounds (<= 512 characters). */
+export const CREATOR_HANDOFF_URI_RE = /^localhost:\/\/[^\s/][^\s]{0,511}$/;
+
+/** Return a bounded Creator handoff query, or null when Home would refuse it. */
+export function creatorHandoffQueryWithinHomeBounds(query) {
+  if (!query || typeof query !== "object" || Array.isArray(query)) {
+    return null;
+  }
+  const keys = Object.keys(query);
+  if (keys.length === 0) {
+    return {};
+  }
+  const allowedKeys = new Set(["library_uri", "library_revision", "library_name"]);
+  if (keys.some((key) => !allowedKeys.has(key))) {
+    return null;
+  }
+  const uri = query.library_uri;
+  if (typeof uri !== "string" || !CREATOR_HANDOFF_URI_RE.test(uri)) {
+    return null;
+  }
+  const bounded = { library_uri: uri };
+  if (query.library_revision !== undefined) {
+    const revision = String(query.library_revision).trim();
+    if (!revision || revision.length > 128) {
+      return null;
+    }
+    bounded.library_revision = revision;
+  }
+  if (query.library_name !== undefined) {
+    const name = String(query.library_name).trim();
+    if (!name || name.length > 256) {
+      return null;
+    }
+    bounded.library_name = name;
+  }
+  return bounded;
+}
 
 /** Query Creator reads on launch after a Library protect-and-list handoff. */
 export function buildCreatorHandoffQuery(object) {
   const uri = String(object?.uri || "").trim();
-  if (!uri || !LOCALHOST_LIBRARY_URI_RE.test(uri)) {
+  if (!uri || !CREATOR_HANDOFF_URI_RE.test(uri)) {
     return null;
   }
   const query = { library_uri: uri };
   const revision = String(object?.revision || "").trim();
   const name = String(object?.name || "").trim();
   if (revision) {
+    if (revision.length > 128) {
+      return null;
+    }
     query.library_revision = revision;
   }
   if (name) {
+    if (name.length > 256) {
+      return null;
+    }
     query.library_name = name;
   }
-  return query;
+  return creatorHandoffQueryWithinHomeBounds(query);
 }
 
 export function createLibraryActions({
