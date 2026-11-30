@@ -998,6 +998,9 @@ jobs:
         timeout-minutes: 45
         env:
           ELASTOS_COLLABORATION_STARTUP_MODE: isolated
+          # The released tree shares no compile units with the candidate; through
+          # the 2 GiB compile cache it would evict the candidate's objects.
+          RUSTC_WRAPPER: ''
         run: bash scripts/ci-mixed-version-source-home.sh "$RUNNER_TEMP/released-tree" "$RUNNER_TEMP/elastos-released-home"
       - name: mixed-version Community and direct messages
         if: steps.released-tag.outcome == 'success'
