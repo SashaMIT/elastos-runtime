@@ -10,6 +10,8 @@ const scripts = dirname(fileURLToPath(import.meta.url));
 const fixtures = join(scripts, "fixtures/node-test-runner");
 const env = { ...process.env };
 delete env.NODE_TEST_CONTEXT;
+// A pull request's behaviour job sets this; each suite chooses its own.
+delete env.ELASTOS_TEST_BAIL;
 
 // Exercise the actual shell entry point with its real discovery arguments.
 // Only its test files and Browser package receipts are replaced by tiny fixtures.
