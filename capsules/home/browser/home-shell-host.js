@@ -117,7 +117,7 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
   "home-cli": "visible-target",
   "home-gui": "visible-target",
   inbox: "visible-target",
-  library: new Set(["archive-manager", "documents", "elacity-player", "elacity-reader", "gba-emulator", "library"]),
+  library: new Set(["archive-manager", "creator", "documents", "elacity-player", "elacity-reader", "gba-emulator", "library"]),
   marketplace: "runtime-target",
   people: new Set(["chat-room", "inbox", "system"]),
   system: "visible-target",
@@ -2389,6 +2389,12 @@ window.addEventListener("message", (event) => {
       && marketplaceAssistantHandoffQuery(data.query);
     if (!plainOpen && !modelOpen) return;
   }
+  if (context.targetId === "library" && target === "creator") {
+    const plainOpen = hasExactMessageKeys(data, ["type", "target", "homeToken"]);
+    const handoffOpen = hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+      && libraryCreatorHandoffQuery(data.query);
+    if (!plainOpen && !handoffOpen) return;
+  }
   if (
     context.kind === "app-frame" &&
     (context.targetId === "wallet" || context.targetId === "inbox" && target === "wallet-walletconnect") &&
@@ -2584,6 +2590,33 @@ function marketplaceAssistantHandoffQuery(query) {
   return keys.length === 2
     && Object.prototype.hasOwnProperty.call(query, "offer_id")
     && MODEL_OFFER_ID.test(query.offer_id);
+}
+
+function libraryCreatorHandoffQuery(query) {
+  if (!query || typeof query !== "object" || Array.isArray(query)) {
+    return false;
+  }
+  const keys = Object.keys(query);
+  if (keys.length === 0) {
+    return true;
+  }
+  const allowedKeys = new Set(["library_uri", "library_revision", "library_name"]);
+  if (keys.some((key) => !allowedKeys.has(key))) {
+    return false;
+  }
+  if (typeof query.library_uri !== "string"
+      || !/^localhost:\/\/[^\s/][^\s]{0,511}$/.test(query.library_uri)) {
+    return false;
+  }
+  if (query.library_revision !== undefined
+      && (typeof query.library_revision !== "string" || query.library_revision.length > 128)) {
+    return false;
+  }
+  if (query.library_name !== undefined
+      && (typeof query.library_name !== "string" || query.library_name.length > 256)) {
+    return false;
+  }
+  return true;
 }
 
 function hasExactMessageKeys(message, expectedKeys) {
