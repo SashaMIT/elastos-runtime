@@ -89,8 +89,17 @@ fn should_isolate_process_group(argv: &[String]) -> bool {
     All resource access is capability-gated by the local control plane.")]
 #[command(version = ELASTOS_VERSION)]
 struct Cli {
+    /// Override the ElastOS data directory for commands that support it.
+    #[arg(long, global = true, value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+fn command_data_dir(cli: Option<PathBuf>, environment: Option<std::ffi::OsString>) -> PathBuf {
+    cli.or_else(|| environment.map(PathBuf::from))
+        .unwrap_or_else(sources::default_data_dir)
 }
 
 /// `elastos setup --host-trust` (#388 A1).
@@ -355,6 +364,10 @@ enum Commands {
     /// Offline operator provisioning for protected-content custody and chain prerequisites
     #[command(subcommand, hide = true)]
     ProtectedContentConfig(elastos_server::protected_content_config::ProtectedContentConfigCommand),
+
+    /// Inspect and configure custody hosts, nodes, and pools.
+    #[command(subcommand)]
+    Custody(elastos_server::custody_cmd::CustodyCommand),
 
     /// Show and manage the local DID-backed profile
     #[command(subcommand)]
@@ -1396,6 +1409,7 @@ async fn run() -> anyhow::Result<()> {
     }
 
     let cli = Cli::parse();
+    let data_dir = command_data_dir(cli.data_dir, std::env::var_os("ELASTOS_DATA_DIR"));
     let command = cli.command.unwrap_or(Commands::Home {
         browser: false,
         no_open: false,
@@ -1505,6 +1519,10 @@ async fn run() -> anyhow::Result<()> {
         Commands::ProtectedContentConfig(cmd) => {
             elastos_server::protected_content_config::run_protected_content_config_command(cmd)
                 .await?;
+        }
+
+        Commands::Custody(cmd) => {
+            return elastos_server::custody_cmd::run(cmd, &data_dir).await;
         }
 
         Commands::Identity(cmd) => {
@@ -1636,11 +1654,12 @@ async fn run() -> anyhow::Result<()> {
             max_storage_bytes,
         } => {
             if browser {
-                setup::enable_browser().await?;
+                setup::enable_browser_for_data_dir(&data_dir).await?;
                 return Ok(());
             }
             if let Some(host_trust) = host_trust {
-                setup::choose_host_trust(
+                setup::choose_host_trust_for_data_dir(
+                    &data_dir,
                     match host_trust {
                         HostTrustArg::Everyday => setup::HostTrustChoice::Everyday,
                         HostTrustArg::WciOperated => setup::HostTrustChoice::WciOperated,
@@ -1649,9 +1668,10 @@ async fn run() -> anyhow::Result<()> {
                 )?;
             }
             if isolated {
-                setup::choose_isolated_collaboration()?;
+                setup::choose_isolated_collaboration_for_data_dir(&data_dir)?;
             }
-            setup::run(
+            setup::run_with_data_dir(
+                data_dir,
                 profile,
                 with,
                 without,
@@ -2410,6 +2430,51 @@ mod tests {
     use clap::Parser;
     use sha2::Digest;
     use std::fs;
+
+    #[test]
+    fn custody_cmd_inherits_global_data_dir_and_cli_wins_over_environment() {
+        for args in [
+            vec![
+                "elastos",
+                "--data-dir",
+                "/tmp/cli/elastos",
+                "custody",
+                "status",
+                "--json",
+            ],
+            vec![
+                "elastos",
+                "custody",
+                "status",
+                "--json",
+                "--data-dir",
+                "/tmp/cli/elastos",
+            ],
+        ] {
+            let cli = super::Cli::try_parse_from(args).unwrap();
+            assert_eq!(
+                super::command_data_dir(
+                    cli.data_dir,
+                    Some(std::ffi::OsString::from("/tmp/environment/elastos"))
+                ),
+                std::path::PathBuf::from("/tmp/cli/elastos")
+            );
+            assert!(matches!(
+                cli.command,
+                Some(super::Commands::Custody(
+                    elastos_server::custody_cmd::CustodyCommand::Status { json: true }
+                ))
+            ));
+        }
+
+        assert_eq!(
+            super::command_data_dir(
+                None,
+                Some(std::ffi::OsString::from("/tmp/environment/elastos"))
+            ),
+            std::path::PathBuf::from("/tmp/environment/elastos")
+        );
+    }
 
     #[test]
     fn update_cli_accepts_force_only_when_requested() {
