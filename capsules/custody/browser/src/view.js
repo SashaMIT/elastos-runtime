@@ -176,10 +176,10 @@ export function createView(state) {
   }
 
   function summaryBadge() {
-    const summary = objectValue(state.summary);
-    if (!summary) {
+    if (!state.summary || typeof state.summary !== "object" || Array.isArray(state.summary)) {
       return { text: "Loading", tone: "pending", servingCount: 0 };
     }
+    const summary = state.summary;
     const servings = arrayValue(summary.serving);
     const servingCount = servings.length;
     if (summary.pool_installed === true) {

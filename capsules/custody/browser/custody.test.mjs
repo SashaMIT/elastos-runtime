@@ -2563,3 +2563,11 @@ test("host_trust_required maps to its custody copy", () => {
     reason: "",
   });
 });
+
+test("summaryBadge returns Loading while summary is null", () => {
+  assert.deepEqual(createView({ summary: null, slots: [], step: "prepare" }).summaryBadge(), {
+    text: "Loading",
+    tone: "pending",
+    servingCount: 0,
+  });
+});
