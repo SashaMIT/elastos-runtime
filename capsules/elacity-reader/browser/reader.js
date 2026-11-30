@@ -87,6 +87,13 @@ export const OPEN_PROGRESS_SCHEMA = "elastos.protected-content.open-progress/v1"
  * other read refusal is answered as before.
  */
 export const POOL_SESSION_RENEWAL_REQUIRED = "pool_session_renewal_required";
+/** Runtime's typed answer for a pool read that got no part (J3-F10, D6). */
+export const POOL_READ_UNAVAILABLE = "pool_read_unavailable";
+// J3-F10 (D6): a read the pool dropped before the rights expire is asked
+// again on its own, this many times at this interval, before the stall holds
+// until the rights expiry. Try again stays offered the whole time.
+export const EARLY_READ_RETRIES = 3;
+export const EARLY_READ_RETRY_MS = 5_000;
 
 /**
  * Runs `run` once for every caller that asks while it is in flight: they all
@@ -790,8 +797,10 @@ export function createReaderController({
         }
         resumeStage = progress.stage;
         attempts = tries;
-        setStatus(waitingMessage(progress, nowSeconds()));
-        showEmpty(waitingMessage(progress, nowSeconds()));
+        const waiting = waitingMessage(progress, nowSeconds());
+        setStatus(waiting);
+        // Mid-read renewal: keep an active rendered document on the stage.
+        if (!view) showEmpty(waiting);
         await waitBeforeReopen(policy.intervalMs);
       }
     }
@@ -820,14 +829,20 @@ export function createReaderController({
         }, wakeInMs);
       }
       const message = messageOf(error, PART_UNAVAILABLE);
-      showEmpty(message, { label: RETRY_LABEL, run: wakeReopen });
-      setStatus(message, "error");
+      if (view) {
+        setStatus(message, "error");
+      } else {
+        showEmpty(message, { label: RETRY_LABEL, run: wakeReopen });
+        setStatus(message, "error");
+      }
     });
   }
 
   /** Reads part `chunkIndex`, through one reopen if the session ended. */
   async function readChunk(chunkIndex) {
     let renewed = false;
+    let stalled = false;
+    let earlyWakes = 0;
     let lateWakes = 0;
     for (;;) {
       const current = session;
@@ -837,12 +852,18 @@ export function createReaderController({
           viewer_session_handle: current.viewerSessionHandle,
           chunk_index: chunkIndex,
         });
-        return parseViewerPartData(data, {
+        const part = parseViewerPartData(data, {
           mintId: current.mintId,
           viewerSessionHandle: current.viewerSessionHandle,
           chunkIndex,
           chunkBytes: chunkByteLength(current, chunkIndex),
         });
+        if (stalled) {
+          const progress = `Reading part ${chunkIndex + 1} of ${session.chunkCount}...`;
+          setStatus(progress);
+          if (!view) showEmpty(progress);
+        }
+        return part;
       } catch (error) {
         if (error?.final === true) throw error;
         if (disposed || closed || failed) throw stopped();
@@ -856,15 +877,26 @@ export function createReaderController({
         const untilExpiry = current.expiresAt - nowSeconds();
         let wakeInMs = null;
         if (untilExpiry > 0) {
+          // J3-F10 (D6): a read the pool dropped (Runtime's typed transient
+          // code) is asked again within seconds, a few times; then, and for
+          // every other early failure, the stall holds until the rights
+          // expire (C3).
           wakeInMs = untilExpiry * 1000;
+          if (error?.code === POOL_READ_UNAVAILABLE && earlyWakes < EARLY_READ_RETRIES) {
+            earlyWakes += 1;
+            wakeInMs = Math.min(wakeInMs, EARLY_READ_RETRY_MS);
+          }
         } else if (lateWakes < LATE_READ_RETRIES) {
           lateWakes += 1;
           wakeInMs = LATE_READ_RETRY_MS;
         }
+        stalled = true;
         await stallRead(error, wakeInMs);
         cancelResume();
         if (disposed || closed || failed) throw stopped();
-        showEmpty(`Reading part ${chunkIndex + 1} of ${session.chunkCount}...`);
+        const progress = `Reading part ${chunkIndex + 1} of ${session.chunkCount}...`;
+        setStatus(progress);
+        if (!view) showEmpty(progress);
       }
     }
   }
