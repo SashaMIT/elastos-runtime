@@ -19,6 +19,7 @@ import {
   saveShellSessionState,
   ignoreRepeatedAction,
   targetById,
+  catalogListsTarget,
   WINDOW_TOP_INSET,
   WINDOW_BOTTOM_INSET,
   pushUiPreferencesToFrameWindow,
@@ -372,6 +373,7 @@ const DOCUMENTS_PREFERENCES_TYPE =
 const OPAQUE_CAPSULE_ORIGIN = "null";
 const HOME_AGENT_TARGET_ID = "assistant";
 const MAX_SESSION_WINDOWS = 24;
+const CATALOG_GATED_TARGETS = ["custody"];
 function isSingleWindowTarget(targetId, summary = shellState.currentSummary) {
   const target = targetById(summary, targetId)
     || (targetId === "wallet-walletconnect" ? summary?.capsule_catalog?.capsules?.find(capsule => capsule.launchable && capsule.launch_target === targetId) : undefined);
@@ -1780,8 +1782,22 @@ function launchActionKey(targetId, query) {
   return `open-target:${targetId}:${JSON.stringify(pairs)}`;
 }
 
+export function closeCatalogGatedWindows(summary = shellState.currentSummary) {
+  for (const entry of [...shellState.windows.values()]) {
+    if (CATALOG_GATED_TARGETS.includes(entry.targetId) && !catalogListsTarget(summary, entry.targetId)) {
+      closeWindow(entry.id);
+    }
+  }
+}
+
 export function openTarget(targetId, options = {}) {
   if (windowHooks?.holdHomeSetupAct?.(targetId) === true) {
+    return;
+  }
+  if (
+    CATALOG_GATED_TARGETS.includes(targetId)
+    && !catalogListsTarget(shellState.currentSummary, targetId)
+  ) {
     return;
   }
   if (targetId === HOME_AGENT_TARGET_ID || targetId === "home-agent") {

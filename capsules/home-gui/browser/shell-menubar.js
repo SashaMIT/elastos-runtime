@@ -17,6 +17,7 @@ import {
   canonicalTargetTitle,
   targetTitle,
   targetById,
+  catalogListsTarget,
 } from "./shell-core.js?v=home-20261101d";
 import {
   dismissWithMotion,
@@ -43,6 +44,7 @@ const CMD_PATTERN = /^[a-z0-9:._-]{1,64}$/i;
 /* Shell-handled commands (never posted to the app). */
 const CMD_NEW_WINDOW = "__new-window";
 const CMD_CLOSE_WINDOW = "__close-window";
+const CATALOG_GATED_TARGETS = ["custody"];
 
 const manifests = new Map(); // windowId -> sanitized menus
 let deps = null;
@@ -365,6 +367,12 @@ function runMenuCommand(windowId, cmd) {
     return;
   }
   if (cmd === CMD_NEW_WINDOW) {
+    if (
+      CATALOG_GATED_TARGETS.includes(entry.targetId)
+      && !catalogListsTarget(shellState.currentSummary, entry.targetId)
+    ) {
+      return;
+    }
     if (deps?.supportsNewWindow?.(entry.targetId)) {
       deps?.openTarget(entry.targetId, { newWindow: true });
     }

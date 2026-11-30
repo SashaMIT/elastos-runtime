@@ -296,6 +296,70 @@ export function listingUriFromInput(value) {
   return LISTING_URI.test(text) ? text : "";
 }
 
+/** Runtime listing-read codes the page explains in its own words (issues #654, #655). */
+export const RUNTIME_LISTING_STATE_CODES = new Set([
+  "pending_finality",
+  "finalized_unsealed",
+  "no_eligible_server",
+  "pool_read_unavailable",
+]);
+
+/**
+ * User-facing copy for a typed runtime refusal code, or "" when this page has
+ * nothing specific to say.
+ */
+export function runtimeListingStateCopy(code) {
+  const value = String(code || "").trim();
+  if (value === "pending_finality") {
+    return "Waiting for Base to confirm this listing on chain.";
+  }
+  if (value === "finalized_unsealed") {
+    return "Finalized on chain. Sealing listing metadata.";
+  }
+  if (value === "no_eligible_server") {
+    return "No eligible storage or decrypt server is available right now.";
+  }
+  if (value === "pool_read_unavailable") {
+    return "The custody pool cannot be read right now. Try again shortly.";
+  }
+  return "";
+}
+
+const MARKET_LINK_FOLDER_URI =
+  /^(?:elastos|ipfs):\/\/(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
+
+/**
+ * A listing link pasted into Marketplace Open link: `elastos://`, `ipfs://`,
+ * or `https://base.ela.city/…` with a folder CID. Returns the token URI shape
+ * the listing read expects, or "".
+ */
+export function marketListingLinkFromInput(value) {
+  const text = String(value ?? "").trim();
+  if (!text) {
+    return "";
+  }
+  if (text.startsWith("https://")) {
+    try {
+      const url = new URL(text);
+      if (url.hostname === "base.ela.city") {
+        for (const part of url.pathname.split("/").filter(Boolean)) {
+          if (CONTENT_CID.test(part)) {
+            return `elastos://${part}`;
+          }
+        }
+      }
+    } catch {
+      return "";
+    }
+    return "";
+  }
+  const folder = text.replace(/^(ipfs:\/\/[^/]+)\/[^/]+$/, "$1");
+  if (MARKET_LINK_FOLDER_URI.test(folder)) {
+    return folder.startsWith("ipfs://") ? `elastos://${folder.slice("ipfs://".length)}` : folder;
+  }
+  return listingUriFromInput(text);
+}
+
 // The stages Runtime reports while a purchase settles, and what each one means
 // for the person in front of the screen. Spelled as Runtime spells them, from
 // `elastos.protected-content.buy-progress/v1`.
