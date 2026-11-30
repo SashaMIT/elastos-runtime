@@ -171,6 +171,9 @@ pub(in crate::api::gateway) async fn marketplace_channel_access(
     headers: HeaderMap,
     Json(request): Json<MarketChannelAccessRequest>,
 ) -> Response {
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
+        return super::gateway_custody::custody_refusal_response("protected_content_off", None);
+    }
     if let Err(err) = require_home_launch_token_for_any_context(
         &state.data_dir,
         &headers,
@@ -247,6 +250,9 @@ pub(in crate::api::gateway) async fn marketplace_pay_tokens(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
+        return super::gateway_custody::custody_refusal_response("protected_content_off", None);
+    }
     if let Err(err) = require_home_launch_token_for_any_context(
         &state.data_dir,
         &headers,
@@ -279,6 +285,9 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
+        return super::gateway_custody::custody_refusal_response("protected_content_off", None);
+    }
     let context = match require_home_launch_token_for_any_context(
         &state.data_dir,
         &headers,

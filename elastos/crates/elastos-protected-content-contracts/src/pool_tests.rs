@@ -837,6 +837,41 @@ fn guard_descriptor_not_yet_valid_expired_or_too_long_is_refused() {
 }
 
 #[test]
+fn release_continuity_keeps_expired_descriptor_but_rechecks_authority_and_epoch() {
+    let mut spec = DescriptorSpec::standard();
+    spec.window = (NOW - 200, NOW - 1);
+    let descriptor = SignedPoolDescriptorAnyV1::from(spec.signed());
+    assert_eq!(descriptor.verify(NOW), Err(PoolContractError::Expired));
+    descriptor.verify_for_release_continuity(NOW).unwrap();
+
+    spec.signer = OTHER_AUTHORITY;
+    assert_eq!(
+        SignedPoolDescriptorAnyV1::from(spec.signed()).verify_for_release_continuity(NOW),
+        Err(PoolContractError::Signature)
+    );
+
+    let mut revoked = DescriptorSpec::with_bundle(&BundleSpec {
+        revoked: Some(2),
+        ..BundleSpec::default()
+    });
+    revoked.window = (NOW - 200, NOW - 1);
+    assert_eq!(
+        SignedPoolDescriptorAnyV1::from(revoked.signed()).verify_for_release_continuity(NOW),
+        Err(PoolContractError::CustodyPool(CustodyPoolError::Revoked))
+    );
+}
+
+#[test]
+fn release_continuity_refuses_a_descriptor_that_has_not_started() {
+    let mut spec = DescriptorSpec::standard();
+    spec.window = (NOW + 100, NOW + 200);
+    assert_eq!(
+        SignedPoolDescriptorAnyV1::from(spec.signed()).verify_for_release_continuity(NOW),
+        Err(PoolContractError::NotYetValid)
+    );
+}
+
+#[test]
 fn guard_descriptor_max_servers_above_threshold_total_is_refused() {
     let mut spec = DescriptorSpec::standard();
     // 2-of-3: three servers at most.

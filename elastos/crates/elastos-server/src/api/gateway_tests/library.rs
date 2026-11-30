@@ -1604,6 +1604,37 @@ async fn test_library_provider_rejects_unknown_operation() {
 }
 
 #[tokio::test]
+async fn protected_publish_route_refuses_while_protected_content_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "protected_content = false\n",
+    )
+    .unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let token = issue_home_launch_token(dir.path(), CREATOR_CAPSULE_ID).unwrap();
+
+    let (status, payload) = post_library(
+        app,
+        &token,
+        "publish",
+        json!({
+            "uri": "localhost://Documents/protected.pdf",
+            "protection": {
+                "mode": "runtime_custody",
+                "channel": "0x0000000000000000000000000000000000000022",
+                "copies": "0x1",
+                "price": "1"
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{payload}");
+    assert_eq!(payload["code"], "protected_content_off", "{payload}");
+}
+
+#[tokio::test]
 async fn test_gateway_provider_proxy_rejects_predeclared_runtime_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);

@@ -1072,11 +1072,16 @@ impl<M: DescriptorMember> DescriptorBody<M> {
         statement_bytes: &[u8],
         authority_signature: &[u8],
         now: Option<u64>,
+        enforce_expiry: bool,
     ) -> Result<VerifiedPoolDescriptorV1, PoolContractError> {
         let authority = self.pool.issuer();
         verify_ed25519(*authority.as_bytes(), statement_bytes, authority_signature)?;
         if let Some(now) = now {
-            map_window(self.issued_at, self.expires_at, now)?;
+            if enforce_expiry {
+                map_window(self.issued_at, self.expires_at, now)?;
+            } else if now < self.issued_at {
+                return Err(PoolContractError::NotYetValid);
+            }
         }
         let mut committee_nodes = HashSet::new();
         let mut server_bound = MAX_SESSION_RECIPIENTS_V2;
@@ -1268,6 +1273,23 @@ impl SignedPoolDescriptorV1 {
             &self.statement.canonical_bytes()?,
             &self.authority_signature,
             Some(now),
+            true,
+        )
+    }
+
+    /// Verifies an already-retained descriptor for a key release. Authority,
+    /// epoch release rules and retained structure remain mandatory, while the
+    /// descriptor's discovery/provisioning expiry does not stop playback.
+    pub fn verify_for_release_continuity(
+        &self,
+        now: u64,
+    ) -> Result<VerifiedPoolDescriptorV1, PoolContractError> {
+        CanonicalBody::validate(self)?;
+        self.statement.body.verify(
+            &self.statement.canonical_bytes()?,
+            &self.authority_signature,
+            Some(now),
+            false,
         )
     }
 
@@ -1435,6 +1457,22 @@ impl SignedPoolDescriptorV2 {
             &self.statement.canonical_bytes()?,
             &self.authority_signature,
             Some(now),
+            true,
+        )
+    }
+
+    /// Release-only verification for retained descriptors. It keeps all
+    /// authority, epoch and structure checks and ignores only `expires_at`.
+    pub fn verify_for_release_continuity(
+        &self,
+        now: u64,
+    ) -> Result<VerifiedPoolDescriptorV1, PoolContractError> {
+        CanonicalBody::validate(self)?;
+        self.statement.body.verify(
+            &self.statement.canonical_bytes()?,
+            &self.authority_signature,
+            Some(now),
+            false,
         )
     }
 
@@ -1632,22 +1670,33 @@ impl SignedPoolDescriptorV3 {
     /// As [`SignedPoolDescriptorV2::verify`], and the verified form carries
     /// the descriptor's trust.
     pub fn verify(&self, now: u64) -> Result<VerifiedPoolDescriptorV1, PoolContractError> {
-        self.verify_with_clock(Some(now))
+        self.verify_with_clock(Some(now), true)
+    }
+
+    /// Release-only verification for retained descriptors. It keeps all
+    /// authority, epoch, trust and structure checks and ignores only expiry.
+    pub fn verify_for_release_continuity(
+        &self,
+        now: u64,
+    ) -> Result<VerifiedPoolDescriptorV1, PoolContractError> {
+        self.verify_with_clock(Some(now), false)
     }
 
     pub(crate) fn verify_historical(&self) -> Result<VerifiedPoolDescriptorV1, PoolContractError> {
-        self.verify_with_clock(None)
+        self.verify_with_clock(None, true)
     }
 
     fn verify_with_clock(
         &self,
         now: Option<u64>,
+        enforce_expiry: bool,
     ) -> Result<VerifiedPoolDescriptorV1, PoolContractError> {
         CanonicalBody::validate(self)?;
         let mut verified = self.statement.body.verify(
             &self.statement.canonical_bytes()?,
             &self.authority_signature,
             now,
+            enforce_expiry,
         )?;
         verified.trust = Some(PoolTrustV1 {
             mode: self.statement.trust_mode,
@@ -1715,6 +1764,19 @@ impl SignedPoolDescriptorAnyV1 {
             Self::V1(descriptor) => descriptor.verify(now),
             Self::V2(descriptor) => descriptor.verify(now),
             Self::V3(descriptor) => descriptor.verify(now),
+        }
+    }
+
+    /// Verifies a retained descriptor for release without applying its
+    /// provisioning/discovery expiry.
+    pub fn verify_for_release_continuity(
+        &self,
+        now: u64,
+    ) -> Result<VerifiedPoolDescriptorV1, PoolContractError> {
+        match self {
+            Self::V1(descriptor) => descriptor.verify_for_release_continuity(now),
+            Self::V2(descriptor) => descriptor.verify_for_release_continuity(now),
+            Self::V3(descriptor) => descriptor.verify_for_release_continuity(now),
         }
     }
 

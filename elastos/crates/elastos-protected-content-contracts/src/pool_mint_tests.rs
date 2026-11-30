@@ -12,8 +12,9 @@ use crate::test_support::{digest, xwing_public_key_bytes, NOW};
 use crate::{
     CanonicalContract, ClearLayoutV1, ClearRenditionV1, ContentAccessIdV1, ContractError,
     EncryptedContentIdentityV1, KeyEnvelopeIdentityV1, MintRequestV1, PoolContractError,
-    PoolMintShareStatementV1, PoolProvisioningAuthorizationV1, SealCompletedV1,
-    SignedMintRequestV1, SignedPoolDescriptorAnyV1, SignedPoolDescriptorV3, SignedPoolMintShareV1,
+    PoolMintShareStatementV1, PoolMintShareStatementV2, PoolProvisioningAuthorizationV1,
+    SealCompletedV1, SignedMintRequestV1, SignedPoolDescriptorAnyV1, SignedPoolDescriptorV3,
+    SignedPoolMintShareAnyV1, SignedPoolMintShareV1, SignedPoolMintShareV2,
     SignedPoolProvisioningAuthorizationV1, SignedSealCompletedV1, SEAL_SESSION_GRACE_SECS,
 };
 
@@ -91,6 +92,23 @@ fn envelope(seed: u8) -> KeyEnvelopeIdentityV1 {
 
 fn share() -> SignedPoolMintShareV1 {
     pool_mint_share(pool_did(), &envelope(0x11), kid(0x41), MINTER)
+}
+
+fn share_v2() -> SignedPoolMintShareV2 {
+    let statement = PoolMintShareStatementV2::new(
+        pool_did(),
+        runtime_issuer(MINTER),
+        envelope(0x11),
+        kid(0x41),
+        20,
+        [0x22; 20],
+    )
+    .unwrap();
+    let signature = signing_key(MINTER)
+        .sign(&statement.canonical_bytes().unwrap())
+        .to_bytes()
+        .to_vec();
+    SignedPoolMintShareV2::new(statement, signature).unwrap()
 }
 
 #[test]
@@ -424,6 +442,69 @@ fn pool_mint_share_round_trips_under_its_own_domains() {
         signed.verify_signature().unwrap().minter_runtime_issuer(),
         runtime_issuer(MINTER)
     );
+}
+
+#[test]
+fn pool_mint_share_v2_round_trips_and_pins_origin() {
+    let signed = share_v2();
+    let statement = signed.statement();
+    assert_eq!(statement.origin_chain_id(), 20);
+    assert_eq!(statement.rights_contract(), &[0x22; 20]);
+    assert_eq!(
+        PoolMintShareStatementV2::from_canonical_bytes(&statement.canonical_bytes().unwrap())
+            .unwrap(),
+        *statement
+    );
+    let bytes = signed.canonical_bytes().unwrap();
+    assert!(bytes.starts_with(b"elastos.protected-content.pool-mint-share/v2\0"));
+    assert_eq!(
+        SignedPoolMintShareAnyV1::from_canonical_bytes(&bytes).unwrap(),
+        SignedPoolMintShareAnyV1::V2(signed.clone())
+    );
+    assert!(signed
+        .verify_for_item_on_origin(&envelope(0x11), kid(0x41), 20, [0x22; 20])
+        .is_ok());
+}
+
+#[test]
+fn pool_mint_share_v2_rejects_zero_and_mismatched_origin() {
+    let base = || {
+        (
+            pool_did(),
+            runtime_issuer(MINTER),
+            envelope(0x11),
+            kid(0x41),
+        )
+    };
+    let (pool, issuer, zero_chain_envelope, zero_chain_kid) = base();
+    assert_eq!(
+        PoolMintShareStatementV2::new(
+            pool,
+            issuer,
+            zero_chain_envelope,
+            zero_chain_kid,
+            0,
+            [0x22; 20],
+        ),
+        Err(ContractError::InvalidField(
+            "pool_mint_share.origin_chain_id"
+        ))
+    );
+    let (pool, issuer, item_envelope, item_kid) = base();
+    assert_eq!(
+        PoolMintShareStatementV2::new(pool, issuer, item_envelope, item_kid, 20, [0; 20]),
+        Err(ContractError::InvalidField(
+            "pool_mint_share.rights_contract"
+        ))
+    );
+
+    let signed = share_v2();
+    assert!(signed
+        .verify_for_item_on_origin(&envelope(0x11), kid(0x41), 21, [0x22; 20])
+        .is_err());
+    assert!(signed
+        .verify_for_item_on_origin(&envelope(0x11), kid(0x41), 20, [0x23; 20])
+        .is_err());
 }
 
 /// KATs (append-only): the fixture statement, its signed form and the
