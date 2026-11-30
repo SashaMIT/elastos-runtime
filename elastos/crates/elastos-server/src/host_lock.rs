@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,22 @@ pub struct HostProcessInfo {
     pub addr: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostAddrHealth {
+    NotApplicable,
+    Reachable,
+    Unreachable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostLockHolderStatus {
+    pub pid: u32,
+    pub role: String,
+    pub addr: String,
+    pub pid_alive: bool,
+    pub addr_health: HostAddrHealth,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct HostProcessMeta {
     pid: u32,
@@ -116,13 +133,15 @@ fn acquire_host_process_lock_inner(
         Ok(lock) => lock,
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
             let holder = read_lock_metadata(&lock_path);
-            let detail = holder
-                .map(|meta| format!("pid {}, role '{}', addr {}", meta.pid, meta.role, meta.addr))
-                .unwrap_or_else(|| "another ElastOS host process".to_string());
-            return Err(anyhow!(
-                "another ElastOS host already owns {} ({detail}). Stop it before starting a second live host with the same runtime identity. Use exactly one live host for this home, typically `elastos serve` or `elastos gateway`.",
-                lock_path.display()
-            ));
+            let message = holder
+                .map(|meta| host_lock_conflict_message(&lock_path, &meta))
+                .unwrap_or_else(|| {
+                    format!(
+                        "another ElastOS host already owns {} (another ElastOS host process). Stop it before starting a second live host with the same runtime identity.",
+                        lock_path.display()
+                    )
+                });
+            return Err(anyhow!("{message}"));
         }
         Err(err) => {
             return Err(err)
@@ -180,6 +199,94 @@ fn host_lock_path(data_dir: &Path) -> PathBuf {
 
 fn read_lock_metadata(lock_path: &Path) -> Option<HostProcessMeta> {
     serde_json::from_slice(&fs::read(lock_path).ok()?).ok()
+}
+
+fn host_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    host_pid_alive_platform(pid)
+}
+
+#[cfg(unix)]
+fn host_pid_alive_platform(pid: u32) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+fn host_pid_alive_platform(_pid: u32) -> bool {
+    true
+}
+
+fn probe_host_addr(addr: &str) -> HostAddrHealth {
+    if matches!(addr, "offline" | "fixture" | "online") || addr.trim().is_empty() {
+        return HostAddrHealth::NotApplicable;
+    }
+    let Some(target) = parse_loopback_probe_addr(addr) else {
+        return HostAddrHealth::NotApplicable;
+    };
+    if TcpStream::connect_timeout(&target, Duration::from_millis(250)).is_ok() {
+        HostAddrHealth::Reachable
+    } else {
+        HostAddrHealth::Unreachable
+    }
+}
+
+fn parse_loopback_probe_addr(addr: &str) -> Option<SocketAddr> {
+    let normalized = if let Some(port) = addr.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{port}")
+    } else {
+        addr.to_string()
+    };
+    normalized
+        .to_socket_addrs()
+        .ok()?
+        .find(SocketAddr::is_ipv4)
+}
+
+fn probe_lock_holder(meta: &HostProcessMeta) -> HostLockHolderStatus {
+    HostLockHolderStatus {
+        pid: meta.pid,
+        role: meta.role.clone(),
+        addr: meta.addr.clone(),
+        pid_alive: host_pid_alive(meta.pid),
+        addr_health: probe_host_addr(&meta.addr),
+    }
+}
+
+fn host_lock_conflict_message(lock_path: &Path, meta: &HostProcessMeta) -> String {
+    let status = probe_lock_holder(meta);
+    let liveness = if status.pid_alive {
+        "running"
+    } else {
+        "not running"
+    };
+    let addr_note = match status.addr_health {
+        HostAddrHealth::NotApplicable => String::new(),
+        HostAddrHealth::Reachable => "; addr accepts TCP on loopback".to_string(),
+        HostAddrHealth::Unreachable => "; addr does not accept TCP on loopback".to_string(),
+    };
+    let detail = format!(
+        "pid {} ({liveness}), role '{}', addr {}{addr_note}",
+        status.pid, status.role, status.addr
+    );
+    let recovery = if !status.pid_alive {
+        "The recorded pid is not running, but another process still holds host-process.lock for this data root. Stop any stray elastos host for this home before starting another.".to_string()
+    } else if status.addr_health == HostAddrHealth::Unreachable {
+        format!(
+            "This host looks orphaned: pid {} is running but addr {} does not respond on loopback. Run `elastos stop` for this home, or stop pid {} only when you have confirmed it is safe.",
+            status.pid, status.addr, status.pid
+        )
+    } else {
+        "Stop it before starting a second live host with the same runtime identity. Use exactly one live host for this home, typically `elastos serve` or `elastos gateway`.".to_string()
+    };
+    format!(
+        "another ElastOS host already owns {} ({detail}). {recovery}",
+        lock_path.display()
+    )
 }
 
 impl From<HostProcessMeta> for HostProcessInfo {
@@ -730,5 +837,63 @@ mod tests {
 
         let reason = watch.superseded_reason_with(&reader).expect("superseded");
         assert!(reason.contains("replaced on disk"), "{reason}");
+    }
+
+    #[test]
+    fn host_pid_alive_reports_dead_pid() {
+        assert!(!host_pid_alive(9_999_999));
+        assert!(host_pid_alive(std::process::id()));
+    }
+
+    #[test]
+    fn probe_host_addr_reports_unreachable_when_nothing_listens() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        assert_eq!(probe_host_addr("127.0.0.1:1"), HostAddrHealth::Unreachable);
+        let reachable = listener.local_addr().expect("addr").to_string();
+        assert_eq!(probe_host_addr(&reachable), HostAddrHealth::Reachable);
+    }
+
+    #[test]
+    fn host_lock_conflict_reports_unreachable_orphan_holder() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _first = acquire_host_process_lock(temp.path(), "serve", "127.0.0.1:9")
+            .expect("first lock");
+        let err = acquire_host_process_lock(temp.path(), "gateway", "127.0.0.1:10")
+            .expect_err("second lock should fail");
+        let text = err.to_string();
+        assert!(
+            text.contains("orphaned") || text.contains("does not accept TCP"),
+            "unexpected error: {text}"
+        );
+        assert!(text.contains("pid"), "{text}");
+    }
+
+    #[test]
+    fn probe_lock_holder_surfaces_structured_owner_metadata() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let meta = HostProcessMeta {
+            pid: std::process::id(),
+            role: "gateway".to_string(),
+            addr,
+            generation: String::new(),
+        };
+        let status = probe_lock_holder(&meta);
+        assert!(status.pid_alive);
+        assert_eq!(status.role, "gateway");
+        assert_eq!(status.addr_health, HostAddrHealth::Reachable);
+    }
+
+    #[test]
+    fn host_lock_conflict_reports_dead_recorded_pid() {
+        let meta = HostProcessMeta {
+            pid: 9_999_999,
+            role: "serve".to_string(),
+            addr: "127.0.0.1:8090".to_string(),
+            generation: String::new(),
+        };
+        let message = host_lock_conflict_message(Path::new("/tmp/host-process.lock"), &meta);
+        assert!(message.contains("not running"), "{message}");
+        assert!(message.contains("pid 9999999"), "{message}");
     }
 }
