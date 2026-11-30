@@ -3666,6 +3666,9 @@ function shellFailures(run) {
     }
     const capsuleLimit = CAPSULE_TARGET_BASELINE[run.profile]?.[surface.target];
     const capsuleSmall = surface.capsule?.smallTargets.length ?? 0;
+    if (capsuleLimit !== undefined && surface.capsule?.overflow) {
+      failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule horizontal overflow`);
+    }
     if (capsuleLimit !== undefined && capsuleSmall > capsuleLimit) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: ${capsuleSmall} capsule targets < ${MIN_TARGET_PX}px (baseline ${capsuleLimit})`);
     }

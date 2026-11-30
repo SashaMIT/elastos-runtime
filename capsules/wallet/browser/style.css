@@ -2165,7 +2165,7 @@ textarea {
   white-space: nowrap;
   max-width: 100%;
   color: var(--ink-mute);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 400;
   line-height: 1.35;
 }
