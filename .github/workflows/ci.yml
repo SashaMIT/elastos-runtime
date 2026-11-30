@@ -163,9 +163,19 @@ jobs:
     steps:
       - name: install engine build tools
         run: |
-          apt-get update -qq
           read -r -a tools <<< "$ENGINE_BUILD_TOOLS"
-          apt-get install -y -qq --no-install-recommends "${tools[@]}"
+          # This runs before checkout, so it cannot use ci-apt-prerequisites.sh.
+          # Same rule: bounded attempts, and an index that failed to download is
+          # an error instead of an empty package list.
+          for attempt in 1 2 3; do
+            if timeout --kill-after=5s 90s apt-get -qq -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=20 update &&
+              timeout --kill-after=5s 300s apt-get install -y -qq --no-install-recommends "${tools[@]}"; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            echo "apt attempt ${attempt}/3 failed" >&2
+            sleep $((attempt * 15))
+          done
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
@@ -230,9 +240,19 @@ jobs:
     steps:
       - name: install engine build tools
         run: |
-          apt-get update -qq
           read -r -a tools <<< "$ENGINE_BUILD_TOOLS"
-          apt-get install -y -qq --no-install-recommends "${tools[@]}"
+          # This runs before checkout, so it cannot use ci-apt-prerequisites.sh.
+          # Same rule: bounded attempts, and an index that failed to download is
+          # an error instead of an empty package list.
+          for attempt in 1 2 3; do
+            if timeout --kill-after=5s 90s apt-get -qq -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=20 update &&
+              timeout --kill-after=5s 300s apt-get install -y -qq --no-install-recommends "${tools[@]}"; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            echo "apt attempt ${attempt}/3 failed" >&2
+            sleep $((attempt * 15))
+          done
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
@@ -471,8 +491,7 @@ jobs:
       - name: install browser layout smoke tools
         timeout-minutes: 20
         run: |
-          sudo apt-get update
-          sudo apt-get install -y just
+          CI_APT_PACKAGES=just bash scripts/ci-apt-prerequisites.sh
           npm ci --prefix elastos/tools/browser-playwright-engine
           npx --prefix elastos/tools/browser-playwright-engine playwright install --with-deps chromium webkit
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -763,7 +782,7 @@ jobs:
     needs: [source-gate, engine-llama-amd64]
     env:
       CI_TWO_HOME_NETWORK_MATRIX: 'true'
-      CI_APT_PACKAGES: coturn e2fsprogs ffmpeg musl-tools nasm pkg-config
+      CI_APT_PACKAGES: coturn e2fsprogs ffmpeg iproute2 iptables iputils-ping musl-tools nasm pkg-config
     strategy:
       fail-fast: false
       matrix:
@@ -980,10 +999,6 @@ jobs:
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
         run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y iproute2 iptables iputils-ping
-          fi
           scripts/ci-installed-journeys.sh two-home-messages
       # Homes and the Community node update at different times, so a release
       # must hold for every pairing of this candidate and the last released
@@ -1002,6 +1017,9 @@ jobs:
         timeout-minutes: 45
         env:
           ELASTOS_COLLABORATION_STARTUP_MODE: isolated
+          # The released tree shares no compile units with the candidate; through
+          # the 2 GiB compile cache it would evict the candidate's objects.
+          RUSTC_WRAPPER: ''
         run: bash scripts/ci-mixed-version-source-home.sh "$RUNNER_TEMP/released-tree" "$RUNNER_TEMP/elastos-released-home"
       - name: mixed-version Community and direct messages
         if: steps.released-tag.outcome == 'success'
@@ -1102,7 +1120,7 @@ jobs:
     needs: [source-gate, engine-llama-arm64]
     env:
       CI_TWO_HOME_NETWORK_MATRIX: 'false'
-      CI_APT_PACKAGES: coturn e2fsprogs ffmpeg musl-tools nasm pkg-config
+      CI_APT_PACKAGES: coturn e2fsprogs ffmpeg iproute2 iptables iputils-ping musl-tools nasm pkg-config
     strategy:
       fail-fast: false
       matrix:
@@ -1687,7 +1705,7 @@ jobs:
           while (( done_polls < 2 )); do
             sleep 20
             counts="$(gh api "$run/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq \
-              '[.jobs[] | select(.name != "cancel-on-failure")] | "\(map(select(.conclusion == "failure" or .conclusion == "timed_out")) | length) \(map(select(.status != "completed")) | length)"')" || continue
+              '[.jobs[] | select(.name != "cancel-on-failure" and .name != "cargo-audit")] | "\(map(select(.conclusion == "failure" or .conclusion == "timed_out")) | length) \(map(select(.status != "completed")) | length)"')" || continue
             read -r failed pending <<< "$counts"
             if (( failed > 0 )); then
               echo "A job failed; cancelling the rest of this pull request run."
