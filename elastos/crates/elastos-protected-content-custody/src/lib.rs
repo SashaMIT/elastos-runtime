@@ -65,7 +65,7 @@ pub use protect::{
 };
 pub use provision::{
     provision_custody_envelope, provision_custody_envelope_for_exact_nodes,
-    ExactCustodyEnvelopeNodeV1,
+    reshare_custody_envelope_for_exact_nodes, ExactCustodyEnvelopeNodeV1,
 };
 pub(crate) use reconstruct::reconstruct_content_key_from_authenticated_operation;
 pub use reconstruct::{

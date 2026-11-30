@@ -1872,7 +1872,7 @@ pub(crate) async fn open_runtime_custody_viewer(
             Vec::new()
         });
         let resolved = crate::custody_pool_resolver::home_pool_resolver(data_dir, registry.clone())
-            .resolve(draft.key_envelope(), &own_node_keys, crate::auth::now_ts())
+            .resolve_for_release(draft.key_envelope(), &own_node_keys, crate::auth::now_ts())
             .await;
         let local_holder = match &resolved {
             Ok(_) => false,

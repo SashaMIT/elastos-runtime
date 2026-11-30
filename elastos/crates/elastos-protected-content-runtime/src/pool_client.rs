@@ -144,6 +144,37 @@ impl PoolResolver {
         }
         resolve_pool_from_candidates(candidates, self.trust.as_ref(), key_envelope, exclude, now)
     }
+
+    /// Resolve a retained pool only for playback/key release. Descriptor
+    /// authority, trust, epoch membership and server eligibility remain
+    /// mandatory; only the descriptor discovery expiry is ignored.
+    pub async fn resolve_for_release(
+        &self,
+        key_envelope: &KeyEnvelopeIdentityV1,
+        exclude: &[NodePublicKey],
+        now: u64,
+    ) -> Result<ResolvedPoolV1, PoolResolveError> {
+        let mut candidates = Vec::new();
+        for source in &self.sources {
+            for signed in source.candidates(key_envelope).await {
+                candidates.push((source.name(), signed));
+            }
+        }
+        resolve_pool_from_candidates_with_verification(
+            candidates,
+            self.trust.as_ref(),
+            key_envelope,
+            exclude,
+            now,
+            DescriptorVerification::ReleaseContinuity,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DescriptorVerification {
+    Strict,
+    ReleaseContinuity,
 }
 
 /// The resolve rules over candidates already gathered, in source order:
@@ -160,12 +191,34 @@ pub fn resolve_pool_from_candidates(
     exclude: &[NodePublicKey],
     now: u64,
 ) -> Result<ResolvedPoolV1, PoolResolveError> {
+    resolve_pool_from_candidates_with_verification(
+        candidates,
+        trust,
+        key_envelope,
+        exclude,
+        now,
+        DescriptorVerification::Strict,
+    )
+}
+
+fn resolve_pool_from_candidates_with_verification(
+    candidates: Vec<(&'static str, SignedPoolDescriptorAnyV1)>,
+    trust: &dyn PoolTrustCheck,
+    key_envelope: &KeyEnvelopeIdentityV1,
+    exclude: &[NodePublicKey],
+    now: u64,
+    verification: DescriptorVerification,
+) -> Result<ResolvedPoolV1, PoolResolveError> {
     let mut seen = 0usize;
     let mut verified = 0usize;
     let mut best: Option<ResolvedPoolV1> = None;
     for (source, signed) in candidates {
         seen += 1;
-        let Ok(descriptor) = signed.verify(now) else {
+        let descriptor = match verification {
+            DescriptorVerification::Strict => signed.verify(now),
+            DescriptorVerification::ReleaseContinuity => signed.verify_for_release_continuity(now),
+        };
+        let Ok(descriptor) = descriptor else {
             tracing::debug!(source, "pool resolve: a descriptor did not verify");
             continue;
         };

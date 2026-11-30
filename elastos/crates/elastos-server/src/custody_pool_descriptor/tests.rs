@@ -332,6 +332,31 @@ fn fixture_node_descriptors(owner: &Owner) -> Vec<Vec<u8>> {
         .collect()
 }
 
+fn card_for_party_with_node_key(
+    party: &Party,
+    name: &str,
+    location: &str,
+    key: &ed25519_dalek::VerifyingKey,
+) -> CardInput {
+    let mut descriptor: serde_json::Value = serde_json::from_slice(&carrier_descriptor_bytes(
+        &party.device.verifying_key(),
+        name,
+        location,
+    ))
+    .unwrap();
+    descriptor["node_public_key_hex"] =
+        serde_json::Value::String(format!("0x{}", hex::encode(key.to_bytes())));
+    CardInput::Remote {
+        text: crate::custody_node_card::encode_node_card(
+            &serde_json::to_vec(&descriptor).unwrap(),
+            &crate::custody_node_card::tests::ticket_for(&party.device.verifying_key()),
+            &["custody".to_owned(), "chain".to_owned()],
+            None,
+        )
+        .unwrap(),
+    }
+}
+
 #[tokio::test]
 async fn staged_owner_rollover_replays_exact_candidate_without_changing_active_files() {
     use ed25519_dalek::Signer as _;
@@ -484,6 +509,170 @@ async fn staged_owner_rollover_replays_exact_candidate_without_changing_active_f
         load_owner_descriptor(&owner.data_dir).unwrap(),
         Some(any(&active))
     );
+}
+
+#[tokio::test]
+async fn successor_activation_requires_all_member_evidence_and_preserves_predecessor_epoch() {
+    use ed25519_dalek::Signer as _;
+    use elastos_protected_content_contracts::{
+        PoolRolloverConsentV1, PoolRolloverReadinessV1, SignedPoolRolloverReadinessV1,
+    };
+
+    let (dir, data_dir) = new_owner_dir();
+    let nodes: Vec<Party> = NODE_LABELS
+        .iter()
+        .map(|(name, _)| Party::new(name, true))
+        .collect();
+    let cards = nodes
+        .iter()
+        .zip(NODE_LABELS)
+        .map(|(node, (name, location))| {
+            card_for_party_with_node_key(node, name, location, &node.device.verifying_key())
+        })
+        .collect::<Vec<_>>();
+    crate::custody_pool_setup::install(&data_dir, &cards, 365)
+        .await
+        .unwrap();
+    let owner = Owner {
+        _dir: dir,
+        data_dir,
+        nodes,
+    };
+    let now = now();
+    let previous = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
+    let before = std::fs::read(runtime_custody_composition_config_path(&owner.data_dir)).unwrap();
+    let replacement = Party::new("Eve", true);
+    let replacement_signing = ed25519_dalek::SigningKey::from_bytes(&[92; 32]);
+    let mut cards = cards;
+    let (name, location) = NODE_LABELS[2];
+    cards[2] = card_for_party_with_node_key(
+        &replacement,
+        name,
+        location,
+        &replacement_signing.verifying_key(),
+    );
+
+    let operation = [7; 16];
+    let write = lock_custody_writes().await;
+    let prepared = crate::custody_pool_setup::prepare_rollover(
+        &write,
+        &owner.data_dir,
+        &cards,
+        365,
+        operation,
+        now,
+    )
+    .unwrap();
+    let proposal: SignedPoolRolloverProposalV1 =
+        decode_canonical_contract_base64(&prepared.proposal_base64, 4096, "test proposal").unwrap();
+    let candidate: SignedPoolDescriptorV3 = decode_canonical_contract_base64(
+        &prepared.descriptor_base64,
+        MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1,
+        "test candidate",
+    )
+    .unwrap();
+    let proposal_digest = proposal.canonical_hash().unwrap();
+    let successor = candidate.statement().epochs().last().unwrap();
+    let mut inputs = Vec::new();
+    for (index, node) in successor
+        .signed_epoch()
+        .statement()
+        .nodes()
+        .iter()
+        .enumerate()
+    {
+        let signer = if node.node_public_key()
+            == NodePublicKey::new(owner.nodes[0].device.verifying_key().to_bytes()).unwrap()
+        {
+            &owner.nodes[0].device
+        } else if node.node_public_key()
+            == NodePublicKey::new(owner.nodes[1].device.verifying_key().to_bytes()).unwrap()
+        {
+            &owner.nodes[1].device
+        } else {
+            &replacement_signing
+        };
+        let peer_did = candidate
+            .statement()
+            .members()
+            .iter()
+            .find(|member| member.node_public_key() == node.node_public_key())
+            .unwrap()
+            .route()
+            .peer_did()
+            .to_owned();
+        let consent_statement = PoolRolloverConsentV1 {
+            proposal_digest,
+            node: node.node_public_key(),
+            approved: true,
+            issued_at: now,
+            expires_at: now + 120,
+        };
+        let consent = SignedPoolRolloverConsentV1::new(
+            consent_statement.clone(),
+            signer
+                .sign(&consent_statement.canonical_bytes().unwrap())
+                .to_bytes(),
+        )
+        .unwrap();
+        let consent_base64 =
+            base64::engine::general_purpose::STANDARD.encode(consent.canonical_bytes().unwrap());
+        record_rollover_consent(&write, &owner.data_dir, operation, &consent_base64, now).unwrap();
+        let marker = u8::try_from(index + 1).unwrap();
+        let readiness_statement = PoolRolloverReadinessV1 {
+            proposal_digest,
+            node: node.node_public_key(),
+            custody_key: node.custody_public_key(),
+            peer_did: peer_did.clone(),
+            staged_state_digest: Digest32::new([marker; 32]),
+            provider_binary_digest: Digest32::new([0x74; 32]),
+            generation: [marker; 16],
+            challenge: [marker + 5; 16],
+            issued_at: now,
+            expires_at: now + 60,
+        };
+        let readiness = SignedPoolRolloverReadinessV1::new(
+            readiness_statement.clone(),
+            signer
+                .sign(&readiness_statement.canonical_bytes().unwrap())
+                .to_bytes(),
+        )
+        .unwrap();
+        inputs.push(RolloverMemberEvidenceInputV1 {
+            authenticated_peer_did: peer_did,
+            staged_state_digest_hex: hex::encode([marker; 32]),
+            provider_binary_digest_hex: hex::encode([0x74; 32]),
+            generation_hex: hex::encode([marker; 16]),
+            challenge_hex: hex::encode([marker + 5; 16]),
+            challenge_issued_at: now,
+            challenge_expires_at: now + 60,
+            consent_base64,
+            readiness_base64: base64::engine::general_purpose::STANDARD
+                .encode(readiness.canonical_bytes().unwrap()),
+        });
+    }
+
+    assert!(
+        activate_owner_rollover(&write, &owner.data_dir, operation, &inputs[..2], now).is_err()
+    );
+    let activated =
+        activate_owner_rollover(&write, &owner.data_dir, operation, &inputs, now).unwrap();
+    assert_eq!(
+        activated.descriptor_sequence,
+        previous.statement().sequence() + 1
+    );
+    assert_ne!(
+        std::fs::read(runtime_custody_composition_config_path(&owner.data_dir)).unwrap(),
+        before
+    );
+    assert_eq!(
+        load_owner_descriptor(&owner.data_dir).unwrap(),
+        Some(any(&candidate))
+    );
+    assert!(candidate.preserves_serving_history(&previous));
+    assert!(!protected_content_root(&owner.data_dir)
+        .join(STAGED_ROLLOVER_FILE)
+        .exists());
 }
 
 #[test]

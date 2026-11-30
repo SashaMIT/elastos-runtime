@@ -13,7 +13,9 @@ use rand10::{
 use vsss_rs::Gf256;
 
 use crate::{
-    secrets::ContentEncryptionKeyV1, share_wrap::seal_share, CustodyError, CONTENT_KEY_BYTES,
+    secrets::{ContentEncryptionKeyV1, NodeCustodySecretKeyV1},
+    share_wrap::{open_share, seal_share},
+    CustodyError, NodeLocalStoredShareV1, CONTENT_KEY_BYTES,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +84,114 @@ pub fn provision_custody_envelope_for_exact_nodes(
         &mut hpke_rng,
         &mut shamir_rng,
     )
+}
+
+/// Reconstruct an existing 2-of-3 content key from two healthy nodes and
+/// immediately split and seal it for an exact successor committee. The
+/// ciphertext identity is unchanged; the returned key envelope is bound to
+/// the successor pool, epoch, authorization and node set.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "rollover binds the predecessor shares and every successor identity explicitly"
+)]
+pub fn reshare_custody_envelope_for_exact_nodes(
+    predecessor_shares: [(&NodeLocalStoredShareV1, &NodeCustodySecretKeyV1); 2],
+    successor_pool: CustodyPoolIdentityV1,
+    successor_epoch: CustodyEpochIdentityV1,
+    successor_committee_authorization: CustodyCommitteeAuthorizationIdentityV1,
+    successor_nodes: &[ExactCustodyEnvelopeNodeV1],
+) -> Result<CustodyEnvelopeV1, CustodyError> {
+    let mut hpke_rng =
+        HpkeStdRng::try_from_os_rng().map_err(|_| CustodyError::RandomnessUnavailable)?;
+    let mut shamir_rng = ShamirStdRng::try_from_rng(&mut ShamirSysRng)
+        .map_err(|_| CustodyError::RandomnessUnavailable)?;
+    reshare_custody_envelope_for_exact_nodes_with_rng(
+        predecessor_shares,
+        successor_pool,
+        successor_epoch,
+        successor_committee_authorization,
+        successor_nodes,
+        &mut hpke_rng,
+        &mut shamir_rng,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "rollover binds the predecessor shares and every successor identity explicitly"
+)]
+fn reshare_custody_envelope_for_exact_nodes_with_rng<RHpke, RShamir>(
+    predecessor_shares: [(&NodeLocalStoredShareV1, &NodeCustodySecretKeyV1); 2],
+    successor_pool: CustodyPoolIdentityV1,
+    successor_epoch: CustodyEpochIdentityV1,
+    successor_committee_authorization: CustodyCommitteeAuthorizationIdentityV1,
+    successor_nodes: &[ExactCustodyEnvelopeNodeV1],
+    hpke_rng: &mut RHpke,
+    shamir_rng: &mut RShamir,
+) -> Result<CustodyEnvelopeV1, CustodyError>
+where
+    RHpke: HpkeCryptoRng + HpkeRngCore,
+    RShamir: CryptoRng10,
+{
+    let content_key = recover_content_key_from_node_shares(predecessor_shares)?;
+    provision_custody_envelope_for_exact_nodes_with_rng(
+        predecessor_shares[0]
+            .0
+            .manifest()
+            .encrypted_content()
+            .clone(),
+        &content_key,
+        successor_pool,
+        successor_epoch,
+        successor_committee_authorization,
+        successor_nodes,
+        hpke_rng,
+        shamir_rng,
+    )
+}
+
+fn recover_content_key_from_node_shares(
+    predecessor_shares: [(&NodeLocalStoredShareV1, &NodeCustodySecretKeyV1); 2],
+) -> Result<ContentEncryptionKeyV1, CustodyError> {
+    let first = predecessor_shares[0].0;
+    if first.manifest().threshold() != ThresholdV1::new(2, 3)? {
+        return Err(CustodyError::BindingMismatch("rollover_threshold"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut raw_shares = zeroize::Zeroizing::new(Vec::with_capacity(2));
+    for (share, secret) in predecessor_shares {
+        if share.key_envelope_identity() != first.key_envelope_identity()
+            || share.manifest() != first.manifest()
+            || !seen.insert(share.node_public_key())
+        {
+            return Err(CustodyError::BindingMismatch("rollover_predecessor_shares"));
+        }
+        let node = share.node()?;
+        if secret.public_key()? != node.custody_public_key() {
+            return Err(CustodyError::BindingMismatch("node_custody_public_key"));
+        }
+        let opened = open_share(
+            share.stored_share(),
+            secret.secret_bytes(),
+            elastos_protected_content_contracts::STORED_SHARE_HPKE_INFO_V1,
+            &share.stored_share_aad_bytes()?,
+        )?;
+        let mut raw = vec![0u8; CONTENT_KEY_BYTES + 1];
+        raw[0] = node.share_coordinate().get();
+        raw[1..].copy_from_slice(&opened[..]);
+        raw_shares.push(raw);
+    }
+    let reconstructed = zeroize::Zeroizing::new(Gf256::combine_bytes(&*raw_shares)?);
+    if reconstructed.len() != CONTENT_KEY_BYTES {
+        return Err(CustodyError::MalformedShare("reshared_content_key"));
+    }
+    let mut bytes = zeroize::Zeroizing::new([0u8; CONTENT_KEY_BYTES]);
+    bytes.copy_from_slice(&reconstructed);
+    let content_key = ContentEncryptionKeyV1::from_guarded_bytes(bytes);
+    if !content_key.matches_commitment(first.manifest().content_key_commitment()) {
+        return Err(CustodyError::ContentKeyCommitmentMismatch);
+    }
+    Ok(content_key)
 }
 
 pub(crate) fn provision_custody_envelope_with_rng<RHpke, RShamir>(
@@ -259,7 +369,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        content_key, digest, node_custody_secret, validated_custody_committee,
+        content_key, digest, node_custody_secret, provisioned_envelope, validated_custody_committee,
     };
 
     #[test]
@@ -332,5 +442,83 @@ mod tests {
                 )
             )
         );
+    }
+
+    #[test]
+    fn two_healthy_nodes_reshare_for_a_successor_that_replaces_dead_node_c() {
+        let predecessor = provisioned_envelope();
+        let share_a = NodeLocalStoredShareV1::extract_from_envelope(
+            &predecessor,
+            crate::test_support::node_public_key(1),
+        )
+        .unwrap();
+        let share_b = NodeLocalStoredShareV1::extract_from_envelope(
+            &predecessor,
+            crate::test_support::node_public_key(2),
+        )
+        .unwrap();
+        let secret_a = node_custody_secret(1);
+        let secret_b = node_custody_secret(2);
+        let successor_nodes = [
+            ExactCustodyEnvelopeNodeV1::new(
+                crate::test_support::node_public_key(1),
+                secret_a.public_key().unwrap(),
+            ),
+            ExactCustodyEnvelopeNodeV1::new(
+                crate::test_support::node_public_key(2),
+                secret_b.public_key().unwrap(),
+            ),
+            ExactCustodyEnvelopeNodeV1::new(
+                crate::test_support::node_public_key(4),
+                node_custody_secret(4).public_key().unwrap(),
+            ),
+        ];
+        let successor_epoch = CustodyEpochIdentityV1::new(digest(0x84), 512).unwrap();
+        let successor_authorization =
+            CustodyCommitteeAuthorizationIdentityV1::new(digest(0x85), 512).unwrap();
+        let mut hpke_rng = HpkeStdRng::from_seed([0x91; 32]);
+        let mut shamir_rng = ShamirStdRng::from_seed([0x92; 32]);
+
+        let successor = reshare_custody_envelope_for_exact_nodes_with_rng(
+            [(&share_a, &secret_a), (&share_b, &secret_b)],
+            predecessor.manifest().custody_pool(),
+            successor_epoch,
+            successor_authorization,
+            &successor_nodes,
+            &mut hpke_rng,
+            &mut shamir_rng,
+        )
+        .unwrap();
+
+        assert_eq!(
+            successor.manifest().encrypted_content(),
+            predecessor.manifest().encrypted_content()
+        );
+        assert_eq!(successor.manifest().custody_epoch(), successor_epoch);
+        assert!(successor
+            .manifest()
+            .node(crate::test_support::node_public_key(3))
+            .is_none());
+        assert!(successor
+            .manifest()
+            .node(crate::test_support::node_public_key(4))
+            .is_some());
+
+        let successor_a = NodeLocalStoredShareV1::extract_from_envelope(
+            &successor,
+            crate::test_support::node_public_key(1),
+        )
+        .unwrap();
+        let successor_b = NodeLocalStoredShareV1::extract_from_envelope(
+            &successor,
+            crate::test_support::node_public_key(2),
+        )
+        .unwrap();
+        let recovered = recover_content_key_from_node_shares([
+            (&successor_a, &secret_a),
+            (&successor_b, &secret_b),
+        ])
+        .unwrap();
+        assert!(recovered.matches_commitment(content_key().commitment()));
     }
 }

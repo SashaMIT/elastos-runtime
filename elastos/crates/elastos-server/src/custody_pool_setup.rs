@@ -53,6 +53,11 @@ const REQUIRED_ROLES: [&str; 2] = [CUSTODY_ROLE, CHAIN_ROLE];
 const SECONDS_PER_DAY: u64 = 86_400;
 /// The terms a pool owner can sign for: six months, one year and two years.
 pub(crate) const POOL_TERM_DAYS: [u16; 3] = [182, 365, 730];
+/// Contract-compatible evergreen horizon for WCI-operated default pools.
+/// Rollover renews the epoch inside this term; custom pools keep the explicit
+/// finite presets above. `u16::MAX` is about 179 years and remains encodable by
+/// the existing Stage 0 composition contract.
+pub(crate) const EVERGREEN_POOL_TERM_DAYS: u16 = u16::MAX;
 /// A stopped member must not hold the health check: its dial gives up soon,
 /// and the whole probe within a few seconds.
 const HEALTH_PROBE_CONNECT_TIMEOUT_SECS: u64 = 3;
@@ -374,8 +379,11 @@ pub(crate) struct ThresholdView {
 #[derive(Debug, Serialize)]
 pub(crate) struct CustodySummary {
     pub(crate) threshold: ThresholdView,
-    /// The terms Install accepts, so the app offers exactly these.
+    /// The explicit custom terms Install accepts.
     pub(crate) term_presets_days: &'static [u16],
+    /// The WCI default-pool term. Everyday/custom pool owners receive none and
+    /// continue to select one of `term_presets_days`.
+    pub(crate) evergreen_term_days: Option<u16>,
     pub(crate) runtime_issuer: Option<String>,
     pub(crate) signing_key: SigningKeyView,
     pub(crate) chain: ChainView,
@@ -539,9 +547,7 @@ pub(crate) fn prepare_rollover(
     operation_id: [u8; 16],
     now: u64,
 ) -> anyhow::Result<crate::custody_pool_descriptor::RolloverPreparedV1> {
-    if !POOL_TERM_DAYS.contains(&term_days) {
-        return Err(CustodyRefusal::new("bad_term").into());
-    }
+    validate_pool_term(data_dir, term_days)?;
     let input = serde_json::to_vec(&(cards, term_days))?;
     crate::custody_pool_descriptor::stage_owner_rollover(
         write,
@@ -873,6 +879,9 @@ pub(crate) async fn summary(
     CustodySummary {
         threshold: runtime_threshold(),
         term_presets_days: &POOL_TERM_DAYS,
+        evergreen_term_days: (crate::host_trust::read_host_trust(data_dir)
+            == crate::host_trust::HostTrustReadV1::WciOperated)
+            .then_some(EVERGREEN_POOL_TERM_DAYS),
         runtime_issuer: runtime_issuer_hex(data_dir)
             .inspect_err(|error| tracing::debug!(%error, "custody summary has no Runtime issuer"))
             .ok(),
@@ -1538,6 +1547,7 @@ pub(crate) async fn install(
     cards: &[CardInput],
     term_days: u16,
 ) -> anyhow::Result<InstallResult> {
+    validate_pool_term(data_dir, term_days)?;
     // A pool that includes this Home activates local WCI custody duties. A
     // remote-only owner does not take custody of another party's key share.
     if cards.iter().any(|card| matches!(card, CardInput::ThisHome)) {
@@ -1624,6 +1634,18 @@ pub(crate) async fn install(
         verified: true,
         registered,
     })
+}
+
+fn validate_pool_term(data_dir: &Path, term_days: u16) -> anyhow::Result<()> {
+    let finite_custom_term = POOL_TERM_DAYS.contains(&term_days);
+    let wci_evergreen = term_days == EVERGREEN_POOL_TERM_DAYS
+        && crate::host_trust::read_host_trust(data_dir)
+            == crate::host_trust::HostTrustReadV1::WciOperated;
+    if finite_custom_term || wci_evergreen {
+        Ok(())
+    } else {
+        Err(CustodyRefusal::new("bad_term").into())
+    }
 }
 
 /// Install's read-only refusals: a pool is already installed, or there is no
@@ -3149,6 +3171,30 @@ pub(crate) mod tests {
         results.iter().map(|result| result.id).collect()
     }
 
+    #[test]
+    fn evergreen_term_is_reserved_for_wci_operated_default_pools() {
+        let dir = safe_ancestor_tempdir();
+        let data_dir = data_dir(&dir);
+        assert!(validate_pool_term(&data_dir, EVERGREEN_POOL_TERM_DAYS).is_ok());
+        assert!(POOL_TERM_DAYS
+            .iter()
+            .all(|days| validate_pool_term(&data_dir, *days).is_ok()));
+
+        crate::host_trust::write_host_trust(
+            &data_dir,
+            crate::host_trust::HostTrustModeV1::Everyday,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            refusal(&validate_pool_term(&data_dir, EVERGREEN_POOL_TERM_DAYS).unwrap_err()).code(),
+            "bad_term"
+        );
+        assert!(POOL_TERM_DAYS
+            .iter()
+            .all(|days| validate_pool_term(&data_dir, *days).is_ok()));
+    }
+
     fn result<'a>(results: &'a [CheckResult], id: &str) -> &'a CheckResult {
         results
             .iter()
@@ -3567,19 +3613,13 @@ pub(crate) mod tests {
         assert_eq!(refusal(&error).code(), "install_failed");
         nothing_written(&data_dir);
 
-        // Signing and the committee rules accept a term that ends now. The
-        // Runtime loader refuses it as expired before the file is published.
+        // The setup policy rejects a term that ends now before signing or
+        // publishing any pool state.
         std::fs::remove_file(policy_authority_key_path(&data_dir)).unwrap();
         create_signing_key(&data_dir).unwrap();
         let error = install(&data_dir, &cards, 0).await.unwrap_err();
         let refused = refusal(&error);
-        assert_eq!(refused.code(), "install_failed");
-        assert!(
-            refused
-                .detail()
-                .is_some_and(|detail| detail.contains("loader validation")),
-            "{error:#}"
-        );
+        assert_eq!(refused.code(), "bad_term");
         nothing_written(&data_dir);
     }
 
@@ -4649,6 +4689,7 @@ pub(crate) mod tests {
         let shown = summary(&data_dir, None, None, None).await;
         assert!(!shown.signing_key.present);
         assert_eq!(shown.term_presets_days, POOL_TERM_DAYS);
+        assert_eq!(shown.evergreen_term_days, Some(EVERGREEN_POOL_TERM_DAYS));
 
         let fingerprint = create_signing_key(&data_dir).unwrap();
         let key = std::fs::read(policy_authority_key_path(&data_dir)).unwrap();

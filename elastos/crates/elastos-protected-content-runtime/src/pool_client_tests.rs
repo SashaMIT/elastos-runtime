@@ -418,6 +418,29 @@ async fn resolver_unresolved_without_candidates() {
     );
 }
 
+#[tokio::test]
+async fn release_resolution_keeps_a_retained_epoch_after_descriptor_expiry() {
+    let resolver = PoolResolver::new(vec![source(
+        "known",
+        vec![descriptor(1, ServePolicyV1::DEFAULT, None)],
+    )]);
+    let after_expiry = NOW + 200_000;
+
+    assert_eq!(
+        resolver
+            .resolve(&item_key_envelope(), &[], after_expiry)
+            .await,
+        Err(PoolResolveError::Invalid),
+        "strict discovery and provisioning resolution stays term-gated"
+    );
+    let resolved = resolver
+        .resolve_for_release(&item_key_envelope(), &[], after_expiry)
+        .await
+        .unwrap();
+    assert_eq!(resolved.descriptor.sequence(), 1);
+    assert_eq!(resolved.epoch, pool_bundle(xwing, NOW));
+}
+
 // ---------------------------------------------------------------------------
 // Selection and stripes
 // ---------------------------------------------------------------------------

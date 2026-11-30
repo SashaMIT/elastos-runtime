@@ -1,7 +1,7 @@
 //! First-class operator CLI for custody host, node, and pool readiness.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use clap::Subcommand;
@@ -83,6 +83,24 @@ pub enum CustodyPoolCommand {
     },
     /// Verify the installed signed pool again.
     Verify {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stage or activate an epoch rollover with exactly three successor nodes.
+    Rollover {
+        /// Stable 16-byte operation identifier as 32 hex digits.
+        #[arg(long, value_name = "HEX")]
+        operation_id: String,
+        /// A successor node card; use `this-home` for the local custody node.
+        #[arg(long = "node-card", value_name = "CARD", num_args = 3)]
+        node_cards: Vec<String>,
+        /// Pool term in days. WCI default pools use the evergreen default.
+        #[arg(long, default_value_t = custody_pool_setup::EVERGREEN_POOL_TERM_DAYS)]
+        term_days: u16,
+        /// JSON array with fresh coordinator facts, signed consents and readiness.
+        #[arg(long, value_name = "FILE")]
+        evidence: Option<PathBuf>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -182,8 +200,102 @@ fn pool_verify_output(data_dir: &Path) -> anyhow::Result<serde_json::Value> {
     }))
 }
 
+const MAX_ROLLOVER_EVIDENCE_FILE_BYTES: u64 = 64 * 1024;
+
+fn operation_id(value: &str) -> anyhow::Result<[u8; 16]> {
+    let bytes = hex::decode(value).context("operation id must be 32 hex digits")?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("operation id must be 32 hex digits"))
+}
+
+fn rollover_evidence(
+    path: &Path,
+) -> anyhow::Result<Vec<crate::custody_pool_descriptor::RolloverMemberEvidenceInputV1>> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspect rollover evidence at {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.file_type().is_file() && metadata.len() <= MAX_ROLLOVER_EVIDENCE_FILE_BYTES,
+        "rollover evidence must be a regular file no larger than 64 KiB"
+    );
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read rollover evidence at {}", path.display()))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+async fn pool_rollover_output(
+    data_dir: &Path,
+    operation_id_hex: &str,
+    node_cards: Vec<String>,
+    term_days: u16,
+    evidence_path: Option<&Path>,
+) -> anyhow::Result<serde_json::Value> {
+    let operation_id = operation_id(operation_id_hex)?;
+    let cards = node_cards
+        .into_iter()
+        .map(|text| {
+            if text == "this-home" {
+                custody_pool_setup::CardInput::ThisHome
+            } else {
+                custody_pool_setup::CardInput::Remote { text }
+            }
+        })
+        .collect::<Vec<_>>();
+    let now = crate::auth::now_ts();
+    let write = crate::custody_consent::lock_custody_writes().await;
+    let prepared = custody_pool_setup::prepare_rollover(
+        &write,
+        data_dir,
+        &cards,
+        term_days,
+        operation_id,
+        now,
+    )?;
+    let Some(evidence_path) = evidence_path else {
+        return Ok(serde_json::json!({
+            "schema": "elastos.custody.pool-rollover-staged/v1",
+            "operation_id_hex": operation_id_hex,
+            "prepared": prepared,
+        }));
+    };
+    let evidence = rollover_evidence(evidence_path)?;
+    for member in &evidence {
+        crate::custody_pool_descriptor::record_rollover_consent(
+            &write,
+            data_dir,
+            operation_id,
+            &member.consent_base64,
+            now,
+        )?;
+    }
+    Ok(serde_json::to_value(
+        crate::custody_pool_descriptor::activate_owner_rollover(
+            &write,
+            data_dir,
+            operation_id,
+            &evidence,
+            now,
+        )?,
+    )?)
+}
+
 fn format_human_lines(value: &serde_json::Value) -> anyhow::Result<Vec<String>> {
     let mut lines = Vec::new();
+    if value["schema"] == "elastos.custody.pool-rollover-staged/v1" {
+        lines.push(format!(
+            "Rollover staged for operation {}.",
+            value["operation_id_hex"].as_str().unwrap_or("unknown")
+        ));
+        lines.push("Collect approval and fresh readiness from all three successor nodes, then run the command again with --evidence.".to_string());
+        return Ok(lines);
+    }
+    if value["schema"] == "elastos.custody.pool-rollover-activated/v1" {
+        lines.push(format!(
+            "Rollover activated at descriptor sequence {}.",
+            value["descriptor_sequence"].as_u64().unwrap_or(0)
+        ));
+        return Ok(lines);
+    }
     if value["schema"] == "elastos.custody.status/v1" {
         lines.push(format!(
             "Host trust: {}",
@@ -393,6 +505,23 @@ pub async fn run(command: CustodyCommand, data_dir: &Path) -> anyhow::Result<()>
         CustodyCommand::Pool(CustodyPoolCommand::Verify { json }) => {
             print_output(&pool_verify_output(data_dir)?, json)
         }
+        CustodyCommand::Pool(CustodyPoolCommand::Rollover {
+            operation_id,
+            node_cards,
+            term_days,
+            evidence,
+            json,
+        }) => print_output(
+            &pool_rollover_output(
+                data_dir,
+                &operation_id,
+                node_cards,
+                term_days,
+                evidence.as_deref(),
+            )
+            .await?,
+            json,
+        ),
     }
 }
 
@@ -425,6 +554,18 @@ mod tests {
             vec!["custody", "pool", "check", "--json"],
             vec!["custody", "pool", "health", "--json"],
             vec!["custody", "pool", "verify", "--json"],
+            vec![
+                "custody",
+                "pool",
+                "rollover",
+                "--operation-id",
+                "01010101010101010101010101010101",
+                "--node-card",
+                "card-a",
+                "card-b",
+                "card-d",
+                "--json",
+            ],
         ] {
             TestCli::try_parse_from(args).unwrap();
         }

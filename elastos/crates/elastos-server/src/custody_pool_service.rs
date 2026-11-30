@@ -87,15 +87,19 @@ pub(crate) struct ServerPoolPolicy {
 impl PoolSessionPolicyPort for ServerPoolPolicy {
     fn descriptor(&self, pool: &PoolDidV1) -> Option<VerifiedPoolDescriptorV1> {
         let now = crate::auth::now_ts();
-        crate::custody_pool_descriptor::served_descriptor(&self.data_dir, pool, now)
-            .ok()
-            .flatten()
-            .or_else(|| {
-                crate::custody_pool_descriptor::describe(&self.data_dir, pool, now)
-                    .ok()
-                    .flatten()
-                    .and_then(|descriptor| descriptor.verify(now).ok())
-            })
+        crate::custody_pool_descriptor::served_descriptor_for_release_continuity(
+            &self.data_dir,
+            pool,
+            now,
+        )
+        .ok()
+        .flatten()
+        .or_else(|| {
+            crate::custody_pool_descriptor::describe(&self.data_dir, pool, now)
+                .ok()
+                .flatten()
+                .and_then(|descriptor| descriptor.verify_for_release_continuity(now).ok())
+        })
     }
 
     /// Plan B T2.2: that pool's root key (T3.2's `own_node_key(pool)`).

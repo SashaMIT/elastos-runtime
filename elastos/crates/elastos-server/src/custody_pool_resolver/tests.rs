@@ -736,11 +736,15 @@ async fn a_buyer_with_one_known_pool_lists_its_members_as_holder_candidates() {
 }
 
 #[tokio::test]
-async fn an_expired_or_unverified_descriptor_contributes_nobody() {
+async fn an_expired_retained_descriptor_keeps_release_holders_reachable() {
     let (_dir, data_dir) = data_dir();
-    keep_fixture_known_pool_for_test(&data_dir).await;
-    // Past the descriptor's term: not current, so nobody.
-    assert!(known_pool_member_peer_dids(&data_dir, NOW + 30 * 86_400).is_empty());
+    let members = keep_fixture_known_pool_for_test(&data_dir).await;
+    // Past the descriptor's term: retained members remain release/content
+    // hints, while signature verification remains mandatory.
+    assert_eq!(
+        known_pool_member_peer_dids(&data_dir, NOW + 30 * 86_400),
+        members
+    );
 
     // A descriptor whose signature does not verify.
     let (_other_dir, other) = self::data_dir();
