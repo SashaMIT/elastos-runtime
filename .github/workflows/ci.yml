@@ -763,7 +763,7 @@ jobs:
     needs: [source-gate, engine-llama-amd64]
     env:
       CI_TWO_HOME_NETWORK_MATRIX: 'true'
-      CI_APT_PACKAGES: coturn e2fsprogs ffmpeg musl-tools nasm pkg-config
+      CI_APT_PACKAGES: coturn e2fsprogs ffmpeg iproute2 iptables iputils-ping musl-tools nasm pkg-config
     strategy:
       fail-fast: false
       matrix:
@@ -980,10 +980,6 @@ jobs:
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
         run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y iproute2 iptables iputils-ping
-          fi
           scripts/ci-installed-journeys.sh two-home-messages
       # Homes and the Community node update at different times, so a release
       # must hold for every pairing of this candidate and the last released
@@ -1102,7 +1098,7 @@ jobs:
     needs: [source-gate, engine-llama-arm64]
     env:
       CI_TWO_HOME_NETWORK_MATRIX: 'false'
-      CI_APT_PACKAGES: coturn e2fsprogs ffmpeg musl-tools nasm pkg-config
+      CI_APT_PACKAGES: coturn e2fsprogs ffmpeg iproute2 iptables iputils-ping musl-tools nasm pkg-config
     strategy:
       fail-fast: false
       matrix:

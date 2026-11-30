@@ -4,10 +4,13 @@ set -euo pipefail
 
 # A mirror hiccup should not fail a long job: three bounded attempts with
 # growing pauses (15s, then 30s) give a flaky mirror time to recover.
+# Each attempt is bounded as a whole. A slow mirror that keeps delivering
+# needs longer than the index update (observed: 23 s for one 9 MB archive).
 retry() {
-    local attempt
+    local attempt limit="$1"
+    shift
     for attempt in 1 2 3; do
-        if sudo timeout --kill-after=5s 90s "$@"; then
+        if sudo timeout --kill-after=5s "$limit" "$@"; then
             return 0
         fi
         echo "apt attempt ${attempt}/3 failed: $*" >&2
@@ -32,7 +35,7 @@ options=(-o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=$sources"
          -o APT::Keep-Downloaded-Packages=true -o Binary::apt::APT::Keep-Downloaded-Packages=true
          -o APT::Update::Error-Mode=any)
 sudo install -d -o _apt -g root -m 700 /var/cache/apt/archives/partial
-retry apt-get "${options[@]}" update
+retry 90s apt-get "${options[@]}" update
 verify_archives() {
     # apt can reuse an existing .deb by size. Check the full SHA-256 against
     # the authenticated package index before apt sees restored archive bytes.
@@ -68,7 +71,7 @@ PY
 }
 verify_archives restore
 archives_before="$(find /var/cache/apt/archives -maxdepth 1 -type f -name '*.deb' | sort)"
-retry apt-get "${options[@]}" install --download-only -y --no-install-recommends "${packages[@]}"
+retry 300s apt-get "${options[@]}" install --download-only -y --no-install-recommends "${packages[@]}"
 verify_archives strict
 archives_after="$(find /var/cache/apt/archives -maxdepth 1 -type f -name '*.deb' | sort)"
 changed=false
