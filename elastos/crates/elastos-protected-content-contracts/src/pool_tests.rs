@@ -11,6 +11,7 @@ use hex::encode;
 use k256::ecdsa::SigningKey as WalletSigningKey;
 use sha2::{Digest as _, Sha256};
 
+use crate::pool::DEFAULT_FAILOVER_SERVERS_PER_SESSION;
 use crate::test_support::{
     archived_pre_alignment_v2_wrapper_bytes, digest, node_custody_public_key, node_key,
     node_public_key, recipient_public_key_bytes, wallet, xwing_public_key_bytes, NOW,
@@ -786,6 +787,21 @@ fn descriptor_policy_defaults_are_the_decided_values() {
     assert_eq!(mint.admitted_minters, vec![runtime_issuer()]);
     assert!(!mint.allow_self_seal);
     assert_eq!(mint.max_seals_per_sealer, 8);
+}
+
+#[test]
+fn serve_policy_recommends_failover_when_the_committee_supports_it() {
+    assert_eq!(DEFAULT_FAILOVER_SERVERS_PER_SESSION, 2);
+    for (total, expected) in [(0, 1), (1, 1), (2, 2), (3, 2), (u8::MAX, 2)] {
+        let policy = ServePolicyV1::recommended_for_total(total);
+        assert_eq!(policy.max_servers_per_session, expected, "total {total}");
+        assert_eq!(
+            policy.allow_self_serve,
+            ServePolicyV1::DEFAULT.allow_self_serve
+        );
+        assert_eq!(policy.bounds, ServePolicyV1::DEFAULT.bounds);
+    }
+    assert_eq!(ServePolicyV1::DEFAULT.max_servers_per_session, 1);
 }
 
 #[test]
