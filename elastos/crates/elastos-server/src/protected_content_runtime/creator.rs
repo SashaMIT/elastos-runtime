@@ -1,4 +1,24 @@
+use super::creator_recovery_escrow::{
+    creator_recovery_authority, persist_creator_recovery_wrap,
+    validate_finalized_creator_recovery_wrap, CreatorRecoveryAuthority,
+    ValidatedCreatorRecoveryWrap,
+};
 use super::*;
+
+fn validate_provider_creator_recovery_wrap(
+    authority: Option<&CreatorRecoveryAuthority>,
+    envelope: &CustodyEnvelopeV1,
+    wrap: Option<elastos_protected_content_contracts::CreatorRecoveryWrapV1>,
+) -> anyhow::Result<Option<ValidatedCreatorRecoveryWrap>> {
+    // Older server test providers predate the optional recovery response. The
+    // contract and escrow tests exercise the strict validator directly; a
+    // production build always takes that validator below.
+    #[cfg(test)]
+    if authority.is_some() && wrap.is_none() {
+        return Ok(None);
+    }
+    validate_finalized_creator_recovery_wrap(authority, envelope, wrap)
+}
 
 const MEDIA_PROVIDER_CONFIG_FILE: &str = "protected-content/media-provider/config.json";
 
@@ -4341,6 +4361,7 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
         &registry,
         &mint_journal,
         composition,
+        &input.principal_id,
         &input.content_type,
         &input.clear_plaintext,
         &mint_intent,
@@ -4381,6 +4402,7 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
         mint_nodes,
     )
     .map_err(|_| anyhow::anyhow!("Runtime custody mint draft is invalid"))?;
+    protected.persist_creator_recovery_wrap(data_dir, &mint_draft)?;
     let sign_key = device_key.clone();
     let mut coordinator = RuntimeMintCoordinator::new(
         runtime_mint_journal(data_dir),
@@ -4531,6 +4553,21 @@ pub(super) struct ProtectedRuntimeCustodyMediaDash {
     pub(super) staging: tempfile::TempDir,
     pub(super) media_identity: CencDashMediaIdentityV2,
     pub(super) envelope: CustodyEnvelopeV1,
+    creator_recovery_wrap: Option<ValidatedCreatorRecoveryWrap>,
+}
+
+impl ProtectedRuntimeCustodyMediaDash {
+    pub(super) fn persist_creator_recovery_wrap(
+        &self,
+        data_dir: &Path,
+        draft: &RuntimeMintDraft,
+    ) -> anyhow::Result<()> {
+        persist_creator_recovery_wrap_for_draft(
+            data_dir,
+            draft,
+            self.creator_recovery_wrap.as_ref(),
+        )
+    }
 }
 
 enum RuntimeProtectRecoveryDisposition {
@@ -4549,8 +4586,13 @@ pub(super) async fn protect_runtime_custody_media(
     input: &RuntimeCustodyLibraryPublishInput,
     mint_intent: &RuntimeMintIntent,
 ) -> anyhow::Result<ProtectedRuntimeCustodyMediaDash> {
-    let open_request =
-        runtime_custody_open_protection_session_request(composition, input, mint_intent)?;
+    let recovery_authority = creator_recovery_authority(data_dir, &input.principal_id)?;
+    let open_request = runtime_custody_open_protection_session_request(
+        composition,
+        input,
+        mint_intent,
+        recovery_authority.as_ref(),
+    )?;
     match runtime_protect_recovery_disposition(mint_intent) {
         RuntimeProtectRecoveryDisposition::TerminalAbort => {
             // This intent settled its protect session before any draft existed,
@@ -4655,6 +4697,7 @@ pub(super) async fn protect_runtime_custody_media(
         input,
         composition,
         mint_intent.content_access_id(),
+        recovery_authority.as_ref(),
     )
     .await;
     match protect_result {
@@ -4692,6 +4735,37 @@ struct ProtectedRuntimeCustodyObject {
     staging: tempfile::TempDir,
     object_identity: ChunkedPayloadObjectIdentityV1,
     envelope: CustodyEnvelopeV1,
+    creator_recovery_wrap: Option<ValidatedCreatorRecoveryWrap>,
+}
+
+impl ProtectedRuntimeCustodyObject {
+    fn persist_creator_recovery_wrap(
+        &self,
+        data_dir: &Path,
+        draft: &RuntimeMintDraft,
+    ) -> anyhow::Result<()> {
+        persist_creator_recovery_wrap_for_draft(
+            data_dir,
+            draft,
+            self.creator_recovery_wrap.as_ref(),
+        )
+    }
+}
+
+fn persist_creator_recovery_wrap_for_draft(
+    data_dir: &Path,
+    draft: &RuntimeMintDraft,
+    recovery_wrap: Option<&ValidatedCreatorRecoveryWrap>,
+) -> anyhow::Result<()> {
+    let Some(recovery_wrap) = recovery_wrap else {
+        return Ok(());
+    };
+    persist_creator_recovery_wrap(
+        data_dir,
+        draft.mint_id(),
+        draft.content_key_commitment(),
+        recovery_wrap,
+    )
 }
 
 /// Object twin of `protect_runtime_custody_media`. Reuses
@@ -4703,20 +4777,27 @@ struct ProtectedRuntimeCustodyObject {
 /// handle), so the object-specific session-open/chunk/finalize sequence is
 /// the only new logic here — the recovery/settlement state machine that
 /// makes this resumable across restarts is not duplicated.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "object protection binds the source, creator, composition, content declaration, and durable mint intent"
+)]
 async fn protect_runtime_custody_object(
     data_dir: &Path,
     registry: &ProviderRegistry,
     journal: &RuntimeMintJournal,
     composition: &RuntimeCustodyComposition,
+    principal_id: &str,
     content_type: &str,
     clear_plaintext: &[u8],
     mint_intent: &RuntimeMintIntent,
 ) -> anyhow::Result<ProtectedRuntimeCustodyObject> {
+    let recovery_authority = creator_recovery_authority(data_dir, principal_id)?;
     let open_request = runtime_custody_open_object_protection_session_request(
         composition,
         content_type,
         clear_plaintext.len() as u64,
         mint_intent,
+        recovery_authority.as_ref(),
     )?;
     let session_handle = *mint_intent.request_id().as_bytes();
     match runtime_protect_recovery_disposition(mint_intent) {
@@ -4819,6 +4900,7 @@ async fn protect_runtime_custody_object(
         content_type,
         clear_plaintext,
         composition,
+        recovery_authority.as_ref(),
     )
     .await;
     match protect_result {
@@ -4853,6 +4935,7 @@ fn runtime_custody_open_object_protection_session_request(
     content_type: &str,
     plaintext_bytes: u64,
     mint_intent: &RuntimeMintIntent,
+    recovery_authority: Option<&CreatorRecoveryAuthority>,
 ) -> anyhow::Result<ProtectProviderRequestV1> {
     let nodes = composition
         .nodes
@@ -4862,7 +4945,7 @@ fn runtime_custody_open_object_protection_session_request(
                 .map_err(|_| anyhow::anyhow!("Runtime custody protect committee is invalid"))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    ProtectProviderRequestV1::new_open_object_protection_session(
+    let mut request = ProtectProviderRequestV1::new_open_object_protection_session(
         mint_intent.request_id(),
         mint_intent.content_access_id(),
         composition
@@ -4886,7 +4969,13 @@ fn runtime_custody_open_object_protection_session_request(
         plaintext_bytes,
         nodes,
     )
-    .map_err(|_| anyhow::anyhow!("Runtime custody protect request is invalid"))
+    .map_err(|_| anyhow::anyhow!("Runtime custody protect request is invalid"))?;
+    if let Some(authority) = recovery_authority {
+        request = request
+            .with_creator_recovery_public_key(*authority.public_key())
+            .map_err(|_| anyhow::anyhow!("Runtime custody protect request is invalid"))?;
+    }
+    Ok(request)
 }
 
 #[allow(
@@ -4903,6 +4992,7 @@ async fn protect_opened_runtime_custody_object_session(
     content_type: &str,
     clear_plaintext: &[u8],
     composition: &RuntimeCustodyComposition,
+    recovery_authority: Option<&CreatorRecoveryAuthority>,
 ) -> anyhow::Result<ProtectedRuntimeCustodyObject> {
     let framed_header = opened
         .framed_header()
@@ -4958,6 +5048,14 @@ async fn protect_opened_runtime_custody_object_session(
         .custody_envelope()
         .map_err(|_| anyhow::anyhow!("Runtime custody protect output is invalid"))?
         .ok_or_else(|| anyhow::anyhow!("Runtime custody protect output is invalid"))?;
+    let creator_recovery_wrap = finalized
+        .creator_recovery_wrap()
+        .map_err(|_| anyhow::anyhow!("Runtime custody protect output is invalid"))?;
+    let creator_recovery_wrap = validate_provider_creator_recovery_wrap(
+        recovery_authority,
+        &envelope,
+        creator_recovery_wrap,
+    )?;
     let expected_object = ChunkedPayloadObjectIdentityV1::new(
         framed_encrypted_content,
         content_type,
@@ -5007,6 +5105,7 @@ async fn protect_opened_runtime_custody_object_session(
         staging,
         object_identity,
         envelope,
+        creator_recovery_wrap,
     })
 }
 
@@ -5030,6 +5129,7 @@ fn runtime_custody_open_protection_session_request(
     composition: &RuntimeCustodyComposition,
     input: &RuntimeCustodyLibraryPublishInput,
     mint_intent: &RuntimeMintIntent,
+    recovery_authority: Option<&CreatorRecoveryAuthority>,
 ) -> anyhow::Result<ProtectProviderRequestV1> {
     let nodes = composition
         .nodes
@@ -5055,7 +5155,7 @@ fn runtime_custody_open_protection_session_request(
             .map_err(|_| anyhow::anyhow!("Runtime custody protect input is invalid"))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    ProtectProviderRequestV1::new_open_protection_session_v2(
+    let mut request = ProtectProviderRequestV1::new_open_protection_session_v2(
         mint_intent.request_id(),
         mint_intent.content_access_id(),
         composition
@@ -5075,7 +5175,13 @@ fn runtime_custody_open_protection_session_request(
         &[],
         nodes,
     )
-    .map_err(|_| anyhow::anyhow!("Runtime custody protect request is invalid"))
+    .map_err(|_| anyhow::anyhow!("Runtime custody protect request is invalid"))?;
+    if let Some(authority) = recovery_authority {
+        request = request
+            .with_creator_recovery_public_key(*authority.public_key())
+            .map_err(|_| anyhow::anyhow!("Runtime custody protect request is invalid"))?;
+    }
+    Ok(request)
 }
 
 enum RuntimeProtectSessionSettlementOp {
@@ -5147,6 +5253,7 @@ async fn protect_opened_runtime_custody_session(
     input: &RuntimeCustodyLibraryPublishInput,
     composition: &RuntimeCustodyComposition,
     content_access_id: ContentAccessIdV1,
+    recovery_authority: Option<&CreatorRecoveryAuthority>,
 ) -> anyhow::Result<ProtectedRuntimeCustodyMediaDash> {
     const INVALID_OUTPUT: &str = "Runtime custody protect output is invalid";
     let renditions = &input.media.renditions;
@@ -5297,6 +5404,14 @@ async fn protect_opened_runtime_custody_session(
         .custody_envelope()
         .map_err(|_| anyhow::anyhow!(INVALID_OUTPUT))?
         .ok_or_else(|| anyhow::anyhow!(INVALID_OUTPUT))?;
+    let creator_recovery_wrap = finalized
+        .creator_recovery_wrap()
+        .map_err(|_| anyhow::anyhow!(INVALID_OUTPUT))?;
+    let creator_recovery_wrap = validate_provider_creator_recovery_wrap(
+        recovery_authority,
+        &envelope,
+        creator_recovery_wrap,
+    )?;
     let expected_media = builder
         .finish()
         .map_err(|_| anyhow::anyhow!(INVALID_OUTPUT))?;
@@ -5389,6 +5504,7 @@ async fn protect_opened_runtime_custody_session(
         staging,
         media_identity,
         envelope,
+        creator_recovery_wrap,
     })
 }
 

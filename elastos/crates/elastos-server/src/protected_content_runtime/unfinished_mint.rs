@@ -514,6 +514,9 @@ pub(crate) fn archive_runtime_custody_attempt(
         Err(RuntimeMintJournalError::NotFound) => return Ok(None),
         Err(_) => anyhow::bail!("Runtime custody mint intent is unavailable"),
     };
+    if let Some(mint) = mint {
+        super::clear_creator_finality_watch(data_dir, mint.draft().mint_id())?;
+    }
     tracing::debug!(
         mint_id = ?mint.map(|mint| hex::encode(mint.draft().mint_id().as_bytes())),
         attempt = archived.attempt(),

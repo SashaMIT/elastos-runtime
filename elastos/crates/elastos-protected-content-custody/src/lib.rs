@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod cenc;
+mod creator_recovery;
 mod delivery;
 mod mint_piece;
 mod node_share;
@@ -28,6 +29,10 @@ mod test_support;
 
 use thiserror::Error;
 
+pub use creator_recovery::{
+    derive_creator_recovery_public_key, unwrap_creator_backup_cek, verify_creator_backup_cek,
+    wrap_creator_backup_cek, wrap_creator_backup_cek_with_os_rng, CREATOR_RECOVERY_WRAP_INFO_V1,
+};
 pub use delivery::{open_viewer_part_v1, seal_viewer_part_v1, DeliverySecretKeyV1};
 pub use mint_piece::{
     open_mint_piece_v1, seal_mint_piece_v1, SealSessionSecretKeyV1, MAX_SEALED_MINT_PIECE_BYTES,

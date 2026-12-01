@@ -1088,6 +1088,7 @@ pub(crate) async fn publish_runtime_custody_library_object(
         mint_nodes,
     )
     .map_err(|_| anyhow::anyhow!("Runtime custody mint draft is invalid"))?;
+    protected.persist_creator_recovery_wrap(data_dir, &mint_draft)?;
     let sign_key = device_key.clone();
     let mut coordinator = RuntimeMintCoordinator::new(
         runtime_mint_journal(data_dir),

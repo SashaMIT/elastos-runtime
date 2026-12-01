@@ -3,13 +3,15 @@ use std::io::{self, BufRead, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use elastos_protected_content_contracts::{
-    CustodyCommitteeAuthorizationIdentityV1, CustodyEpochIdentityV1, CustodyPoolIdentityV1,
+    CustodyCommitteeAuthorizationIdentityV1, CustodyEnvelopeV1, CustodyEpochIdentityV1,
+    CustodyPoolIdentityV1, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
 };
 use elastos_protected_content_custody::{
     protect_validated_clear_fmp4_init_to_cenc_v1, protect_validated_clear_fmp4_init_to_cenc_v2,
     protect_validated_clear_fmp4_segment_to_cenc_v1,
     protect_validated_clear_fmp4_segment_to_cenc_v2, provision_custody_envelope_for_exact_nodes,
-    ContentEncryptionKeyV1, CustodyError, ExactCustodyEnvelopeNodeV1, PayloadSealerV1,
+    wrap_creator_backup_cek_with_os_rng, ContentEncryptionKeyV1, CustodyError,
+    ExactCustodyEnvelopeNodeV1, PayloadSealerV1,
 };
 use elastos_protected_content_provider_contracts::{
     CencDashIdentityBuilderV2, CencDashRenditionDeclV2, CencFmp4MediaIdentityV1, CencLayoutProfile,
@@ -197,6 +199,7 @@ struct ProtectionSessionEntry {
     custody_epoch: CustodyEpochIdentityV1,
     custody_committee_authorization: CustodyCommitteeAuthorizationIdentityV1,
     nodes: Vec<ExactCustodyEnvelopeNodeV1>,
+    creator_recovery_public_key: Option<[u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES]>,
     kind: ProtectionSessionKind,
     finalized: Option<ProtectProviderResponseV1>,
 }
@@ -470,6 +473,7 @@ impl ProtectProvider {
                     Some(mime_type),
                     Some(codecs),
                     Some(segment_count),
+                    Ok(creator_recovery_public_key),
                 ) = (
                     request.protection_session_request_id(),
                     request.custody_pool(),
@@ -478,6 +482,7 @@ impl ProtectProvider {
                     request.mime_type(),
                     request.codecs(),
                     request.segment_count(),
+                    request.creator_recovery_public_key(),
                 )
                 else {
                     return typed_response(ProtectProviderResponseV1::new_failure(
@@ -625,6 +630,7 @@ impl ProtectProvider {
                         custody_epoch,
                         custody_committee_authorization,
                         nodes,
+                        creator_recovery_public_key,
                         kind: ProtectionSessionKind::Media(MediaSessionState {
                             mime_type,
                             codecs,
@@ -797,6 +803,7 @@ impl ProtectProvider {
                         ProtectProviderResponseV1::new_failure(ProviderFailureCodeV1::HandleAbsent)
                     });
                 };
+                let creator_recovery_public_key = session.creator_recovery_public_key;
                 if matches!(session.kind, ProtectionSessionKind::MediaDash(_)) {
                     return finalize_media_dash(session, handle);
                 }
@@ -858,6 +865,19 @@ impl ProtectProvider {
                         ));
                     }
                 };
+                let response = match add_creator_recovery_wrap(
+                    response,
+                    creator_recovery_public_key.as_ref(),
+                    &custody_envelope,
+                    content_key,
+                ) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        return typed_response(ProtectProviderResponseV1::new_failure(
+                            ProviderFailureCodeV1::InternalFailure,
+                        ));
+                    }
+                };
                 media.content_key = None;
                 session.finalized = Some(response.clone());
                 typed_ok(response)
@@ -900,6 +920,7 @@ impl ProtectProvider {
                     Some(plaintext_bytes),
                     Some(threshold_required),
                     Some(threshold_total),
+                    Ok(creator_recovery_public_key),
                 ) = (
                     request.session_id(),
                     request.custody_pool(),
@@ -909,6 +930,7 @@ impl ProtectProvider {
                     request.plaintext_bytes(),
                     request.threshold_required(),
                     request.threshold_total(),
+                    request.creator_recovery_public_key(),
                 )
                 else {
                     return typed_response(ProtectProviderResponseV1::new_failure(
@@ -1030,6 +1052,7 @@ impl ProtectProvider {
                         custody_epoch,
                         custody_committee_authorization,
                         nodes,
+                        creator_recovery_public_key,
                         kind: ProtectionSessionKind::Object(ObjectSessionState {
                             sealer: Some(sealer),
                             framed_header_bytes,
@@ -1124,6 +1147,7 @@ impl ProtectProvider {
                 let custody_epoch = session.custody_epoch;
                 let custody_committee_authorization = session.custody_committee_authorization;
                 let nodes = session.nodes.clone();
+                let creator_recovery_public_key = session.creator_recovery_public_key;
                 let framed_header_bytes = object.framed_header_bytes;
                 let Some(sealer) = object.sealer.take() else {
                     return typed_response(ProtectProviderResponseV1::new_failure(
@@ -1192,9 +1216,23 @@ impl ProtectProvider {
                         ));
                     }
                 };
-
                 let plaintext_bytes = unprovisioned.header().plaintext_bytes();
                 let chunks = plaintext_bytes.div_ceil(MAX_OBJECT_PLAINTEXT_CHUNK_BYTES_V1 as u64);
+                let response = match add_creator_recovery_wrap(
+                    response,
+                    creator_recovery_public_key.as_ref(),
+                    &custody_envelope,
+                    unprovisioned.content_key(),
+                ) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        cancel_session(state, session_key);
+                        return typed_response(ProtectProviderResponseV1::new_failure(
+                            ProviderFailureCodeV1::InternalFailure,
+                        ));
+                    }
+                };
+                drop(unprovisioned);
                 let session_id_hex = hex_encode(&session_key);
                 info!(
                     session_id = %session_id_hex,
@@ -1240,6 +1278,7 @@ fn open_media_dash_within(
         Ok(Some(content_access_id)),
         Some(representations),
         Some(request_nodes),
+        Ok(creator_recovery_public_key),
     ) = (
         request.protection_session_request_id(),
         request.custody_pool(),
@@ -1248,6 +1287,7 @@ fn open_media_dash_within(
         request.content_access_id(),
         request.representations(),
         request.nodes(),
+        request.creator_recovery_public_key(),
     )
     else {
         return failure(ProviderFailureCodeV1::InvalidRequest);
@@ -1365,6 +1405,7 @@ fn open_media_dash_within(
             custody_epoch,
             custody_committee_authorization,
             nodes,
+            creator_recovery_public_key,
             kind: ProtectionSessionKind::MediaDash(Box::new(MediaDashSessionStateV2 {
                 request_id,
                 renditions,
@@ -1488,6 +1529,7 @@ fn finalize_media_dash(
     if let Some(response) = &session.finalized {
         return typed_ok(response.clone());
     }
+    let creator_recovery_public_key = session.creator_recovery_public_key;
     let ProtectionSessionKind::MediaDash(dash) = &mut session.kind else {
         return failure(ProviderFailureCodeV1::InvalidRequest);
     };
@@ -1528,10 +1570,35 @@ fn finalize_media_dash(
         ?segment_counts,
         "media protection session finalized"
     );
+    let Ok(response) = add_creator_recovery_wrap(
+        response,
+        creator_recovery_public_key.as_ref(),
+        &custody_envelope,
+        content_key,
+    ) else {
+        return failure(ProviderFailureCodeV1::InternalFailure);
+    };
     dash.content_key = None;
     dash.last = None;
     session.finalized = Some(response.clone());
     typed_ok(response)
+}
+
+fn add_creator_recovery_wrap(
+    response: ProtectProviderResponseV1,
+    creator_recovery_public_key: Option<&[u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES]>,
+    custody_envelope: &CustodyEnvelopeV1,
+    content_key: &ContentEncryptionKeyV1,
+) -> Result<ProtectProviderResponseV1, CustodyError> {
+    let Some(creator_recovery_public_key) = creator_recovery_public_key else {
+        return Ok(response);
+    };
+    let wrap = wrap_creator_backup_cek_with_os_rng(
+        content_key,
+        custody_envelope.manifest().content_key_commitment(),
+        creator_recovery_public_key,
+    )?;
+    Ok(response.with_creator_recovery_wrap(&wrap)?)
 }
 
 #[cfg(test)]
@@ -1930,6 +1997,46 @@ mod tests {
         ]
     }
 
+    const CREATOR_RECOVERY_DATA_KEY: [u8; 32] = [0x91; 32];
+    const CREATOR_PRINCIPAL: &str = "did:key:z6MkCreator";
+    const CREATOR_ROOT: &str = "localhost://Users/creator-root";
+
+    fn creator_recovery_public_key() -> [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
+        elastos_protected_content_custody::derive_creator_recovery_public_key(
+            &CREATOR_RECOVERY_DATA_KEY,
+            CREATOR_PRINCIPAL,
+            CREATOR_ROOT,
+        )
+        .unwrap()
+    }
+
+    fn with_creator_recovery(request: ProtectProviderRequestV1) -> ProtectProviderRequestV1 {
+        request
+            .with_creator_recovery_public_key(creator_recovery_public_key())
+            .unwrap()
+    }
+
+    fn assert_creator_recovery_sidecar(response: &ProtectProviderResponseV1) {
+        let envelope = response.custody_envelope().unwrap().unwrap();
+        let wrap = response.creator_recovery_wrap().unwrap().unwrap();
+        assert_eq!(
+            wrap.creator_recovery_public_key(),
+            &creator_recovery_public_key()
+        );
+        assert_eq!(
+            wrap.envelope_commitment(),
+            envelope.manifest().content_key_commitment()
+        );
+        let _recovered = elastos_protected_content_custody::unwrap_creator_backup_cek(
+            &wrap,
+            envelope.manifest().content_key_commitment(),
+            &CREATOR_RECOVERY_DATA_KEY,
+            CREATOR_PRINCIPAL,
+            CREATOR_ROOT,
+        )
+        .unwrap();
+    }
+
     fn make_box(kind: &[u8; 4], content: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + content.len());
         out.extend_from_slice(&(u32::try_from(8 + content.len()).unwrap()).to_be_bytes());
@@ -2171,12 +2278,12 @@ mod tests {
     fn open_segment_finalize_success_produces_valid_identity_and_bound_envelope() {
         let clear_init = clear_init_segment();
         let clear_segments = [clear_segment(1, b"hello"), clear_segment(1, b"world!")];
-        let request = open_request(
+        let request = with_creator_recovery(open_request(
             0x31,
             u32::try_from(clear_segments.len()).unwrap(),
             &clear_init,
             nodes(),
-        );
+        ));
 
         let mut provider = init_provider();
 
@@ -2254,6 +2361,7 @@ mod tests {
         assert_eq!(envelope.manifest().threshold().required(), 2);
         assert_eq!(envelope.manifest().threshold().total(), 3);
         assert_eq!(envelope.manifest().nodes().len(), 3);
+        assert_creator_recovery_sidecar(&finalized);
         let mut expected_nodes = request
             .nodes()
             .unwrap()
@@ -2296,6 +2404,76 @@ mod tests {
         let mut next_counter = u32::MAX - 1;
         assert!(allocate_sample_ivs([0x11, 0x22, 0x33, 0x44], &mut next_counter, 2).is_err());
         assert_eq!(next_counter, u32::MAX - 1);
+    }
+
+    #[test]
+    fn object_finalize_emits_a_creator_recovery_sidecar() {
+        let plaintext = b"creator recovery object";
+        let session_id = digest(0x92);
+        let request = with_creator_recovery(
+            ProtectProviderRequestV1::new_open_object_protection_session(
+                session_id,
+                elastos_protected_content_contracts::ContentAccessIdV1::new([0x42; 16]).unwrap(),
+                CustodyPoolIdentityV1::new(digest(0x41), 32).unwrap(),
+                CustodyEpochIdentityV1::new(digest(0x42), 32).unwrap(),
+                CustodyCommitteeAuthorizationIdentityV1::new(digest(0x43), 32).unwrap(),
+                2,
+                3,
+                "application/octet-stream",
+                u64::try_from(plaintext.len()).unwrap(),
+                nodes(),
+            )
+            .unwrap(),
+        );
+        let mut provider = init_provider();
+        let opened = typed_ok_response(provider.handle_frame(&wrap_request(&request)).0);
+        let mut framed = opened.framed_header().unwrap().to_vec();
+
+        let protected = typed_ok_response(
+            provider
+                .handle_frame(&wrap_request(
+                    &ProtectProviderRequestV1::new_protect_object_chunk(session_id, 0, plaintext)
+                        .unwrap(),
+                ))
+                .0,
+        );
+        framed.extend_from_slice(protected.framed_chunk().unwrap());
+        let encrypted_content =
+            elastos_protected_content_contracts::EncryptedContentIdentityV1::new(
+                Digest32::new(Sha256::digest(&framed).into()),
+                u64::try_from(framed.len()).unwrap(),
+            )
+            .unwrap();
+        let finalized = typed_ok_response(
+            provider
+                .handle_frame(&wrap_request(
+                    &ProtectProviderRequestV1::new_finalize_object_protection_session(
+                        session_id,
+                        &encrypted_content,
+                    )
+                    .unwrap(),
+                ))
+                .0,
+        );
+        assert_eq!(
+            finalized.status(),
+            ProtectProviderResponseStatusV1::ObjectProtectionSessionFinalized
+        );
+        assert_creator_recovery_sidecar(&finalized);
+        assert_eq!(
+            typed_ok_response(
+                provider
+                    .handle_frame(&wrap_request(
+                        &ProtectProviderRequestV1::new_finalize_object_protection_session(
+                            session_id,
+                            &encrypted_content,
+                        )
+                        .unwrap(),
+                    ))
+                    .0,
+            ),
+            finalized
+        );
     }
 
     #[test]
@@ -3146,6 +3324,7 @@ mod tests {
                 run.finalized.status(),
                 ProtectProviderResponseStatusV1::ProtectionSessionFinalized
             );
+            assert_eq!(run.finalized.creator_recovery_wrap().unwrap(), None);
             let (head, sessions) = head_and_sessions(&run);
             assert_eq!(head.renditions().len(), 2);
             assert_eq!(head.renditions()[0].kind(), V);
@@ -3194,6 +3373,22 @@ mod tests {
             assert_eq!(finalize(&mut provider, run.opened.handle), run.finalized);
             let state = dash_state(&provider, run.opened.handle);
             assert!(state.content_key.is_none() && state.last.is_none());
+        }
+
+        #[test]
+        fn p1_creator_recovery_sidecar_survives_dash_v2_finalize() {
+            let request = with_creator_recovery(open_v2(0x39, vec![representation(V, 1)], &[]));
+            let mut provider = init_provider();
+            let opened = send(&mut provider, &request);
+            let handle = opened.protection_session_handle().unwrap().unwrap();
+            let _protected = protect_segment(&mut provider, handle, 0, 0, &video_segment(0));
+            let finalized = finalize(&mut provider, handle);
+            assert_eq!(
+                finalized.status(),
+                ProtectProviderResponseStatusV1::ProtectionSessionFinalized
+            );
+            assert_creator_recovery_sidecar(&finalized);
+            assert!(dash_state(&provider, handle).content_key.is_none());
         }
 
         #[test]
