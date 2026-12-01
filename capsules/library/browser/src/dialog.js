@@ -554,7 +554,7 @@ export function createLibraryDialog({
     const objectName = form.querySelector("[data-protect-and-list-object]")?.textContent || "this file";
     const summary = form.querySelector("[data-protect-and-list-summary]");
     if (!summary) return;
-    summary.textContent = `Open Creator for ${objectName}. Creator keeps your mint-time CEK recovery escrow safe when your Home Recovery Bundle is backed up.`;
+    summary.textContent = `Open Creator for ${objectName}. Save your Recovery Kit so you can recover protected files if you lose access to Home.`;
   }
 
   function confirmDestructive({ title, message, confirmLabel, targetUris = [] }) {

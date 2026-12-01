@@ -49,6 +49,8 @@ const MAX_PENDING_REGISTRATION_CHARS = 65536;
 const SESSION_REFRESH_TIMEOUT_MS = 10_000;
 let pendingRegistration = null;
 let pendingRegistrationInvalid = false;
+let pendingRegistrationMemory = null;
+let pendingRegistrationStorageBlocked = false;
 let enrollmentPurpose = "create";
 let guestRegistrationAvailable = false;
 
@@ -187,16 +189,15 @@ export function bindHomeUnlock({openTarget}={}) {
   });
   for (const [control, purpose] of [[enrollmentCreate, "create"], [enrollmentRecover, "recover"]]) {
     control?.addEventListener("change", () => {
-      if (busy || pendingRegistration || recoverySession || !control.checked) return;
+      if (busy || pendingRegistration?.response || recoverySession || !control.checked) return;
       enrollmentPurpose = purpose;
       clearRecoverySelection();
       renderEnrollmentChoice();
-      if (purpose === "recover") recoveryFile?.click();
     });
   }
-  enrollmentDismiss?.addEventListener("click", dismissInvalidPendingRegistration);
+  enrollmentDismiss?.addEventListener("click", dismissPendingSetup);
   recoverOwner?.addEventListener("click", () => {
-    if (busy || pendingRegistration || recoverySession) return;
+    if (busy || pendingRegistration?.response || recoverySession) return;
     unlockMode = "recover_owner";
     enrollmentPurpose = "recover";
     clearRecoverySelection();
@@ -623,9 +624,19 @@ function validatePendingRegistration(pending) {
 }
 
 function readPendingRegistration() {
-  let raw;
-  try { raw = window.sessionStorage.getItem(PENDING_REGISTRATION_KEY); }
-  catch (_) { throw new Error("Home cannot read setup retry data. Check browser storage and try again."); }
+  let raw = null;
+  try {
+    raw = window.sessionStorage.getItem(PENDING_REGISTRATION_KEY);
+  } catch (_) {
+    pendingRegistrationStorageBlocked = true;
+    if (pendingRegistrationMemory) {
+      return validatePendingRegistration(JSON.parse(JSON.stringify(pendingRegistrationMemory)));
+    }
+    return null;
+  }
+  if (raw === null && pendingRegistrationMemory) {
+    return validatePendingRegistration(JSON.parse(JSON.stringify(pendingRegistrationMemory)));
+  }
   if (raw === null) return null;
   if (typeof raw !== "string" || raw.length > MAX_PENDING_REGISTRATION_CHARS) {
     pendingRegistrationInvalid = true;
@@ -642,17 +653,25 @@ function readPendingRegistration() {
 
 function savePendingRegistration(pending) {
   validatePendingRegistration(pending);
+  pendingRegistrationMemory = JSON.parse(JSON.stringify(pending));
   const raw = JSON.stringify(pending);
   if (raw.length > MAX_PENDING_REGISTRATION_CHARS) throw new Error("Home setup retry data is too large.");
-  try { window.sessionStorage.setItem(PENDING_REGISTRATION_KEY, raw); }
-  catch (_) { throw new Error("Home cannot save setup retry data. Check browser storage and retry this attempt."); }
+  try {
+    window.sessionStorage.setItem(PENDING_REGISTRATION_KEY, raw);
+  } catch (_) {
+    pendingRegistrationStorageBlocked = true;
+  }
 }
 
 function clearPendingRegistration() {
-  try { window.sessionStorage.removeItem(PENDING_REGISTRATION_KEY); }
-  catch (_) {
-    setUnlockStatus("Home cannot clear setup retry data. Check browser storage and try again.", "error");
-    return false;
+  pendingRegistrationMemory = null;
+  try {
+    window.sessionStorage.removeItem(PENDING_REGISTRATION_KEY);
+  } catch (_) {
+    if (!pendingRegistrationStorageBlocked) {
+      setUnlockStatus("Home cannot clear setup retry data. Check browser storage and try again.", "error");
+      return false;
+    }
   }
   pendingRegistration = null;
   pendingRegistrationInvalid = false;
@@ -664,14 +683,32 @@ function dismissInvalidPendingRegistration() {
   if (clearPendingRegistration()) showHomeUnlock(unlockCallback).catch(reportUnlockError);
 }
 
+function dismissPendingSetup() {
+  if (busy) return;
+  if (unlockMode === "invalid_saved" && pendingRegistrationInvalid) {
+    dismissInvalidPendingRegistration();
+    return;
+  }
+  if (!pendingRegistration || pendingRegistration.response) return;
+  if (!clearPendingRegistration()) return;
+  enrollmentPurpose = "create";
+  unlockMode = guestRegistrationAvailable ? "create_guest" : "create";
+  renderUnlockMode({ registered: true, guestRegistrationEnabled: guestRegistrationAvailable });
+  setUnlockStatus("You can change your display name and start again.", "muted");
+}
+
 function renderEnrollmentChoice() {
   const enrolling = ["create", "create_guest", "resume_owner", "resume_registration", "retry_registration"].includes(unlockMode);
   const purpose = pendingRegistration?.intent.purpose || enrollmentPurpose;
-  if (enrollmentCreate) { enrollmentCreate.checked = purpose === "create"; enrollmentCreate.disabled = busy || !!pendingRegistration || !!recoverySession; }
-  if (enrollmentRecover) { enrollmentRecover.checked = purpose === "recover"; enrollmentRecover.disabled = busy || !!pendingRegistration || !!recoverySession; }
-  if (enrollmentDismiss) enrollmentDismiss.hidden = true;
+  const pendingLocksChoice = !!(pendingRegistration?.response);
+  if (enrollmentCreate) { enrollmentCreate.checked = purpose === "create"; enrollmentCreate.disabled = busy || pendingLocksChoice || !!recoverySession; }
+  if (enrollmentRecover) { enrollmentRecover.checked = purpose === "recover"; enrollmentRecover.disabled = busy || pendingLocksChoice || !!recoverySession; }
+  if (enrollmentDismiss) {
+    enrollmentDismiss.hidden = !(pendingRegistration && !pendingRegistration.response && !busy);
+    enrollmentDismiss.textContent = "Change name / Start over";
+  }
   setUnlockNameVisible(enrolling && purpose === "create");
-  if (unlockName && pendingRegistration) unlockName.disabled = true;
+  if (unlockName) unlockName.disabled = !!(pendingRegistration?.response);
   if (enrolling && unlockCopy) unlockCopy.textContent = purpose === "recover"
     ? "Choose your Recovery Kit first. Home will then use a passkey to restore your signed Profile and its name."
     : "Create a passkey and Profile with the name people will see. The passkey can be saved on this computer, a phone or a security key.";
@@ -929,6 +966,9 @@ async function runPasskeyCreate() {
           if (pending.intent.purpose === "create" && (name === "NotAllowedError" || name === "AbortError")) {
             throw new Error(PASSKEY_NOT_SAVED);
           }
+          if (name === "NotAllowedError" || name === "AbortError") {
+            throw new Error("Passkey check was cancelled. Try again when ready.");
+          }
           throw error;
         }
         pending.response = serializeCreatedCredential(credential);
@@ -1010,8 +1050,17 @@ async function runOwnerRecovery() {
       || !begin.options?.publicKey?.user) {
       throw new Error("Home recovery returned an invalid response.");
     }
-    const credential = await navigator.credentials.create(toCreationOptions(begin.options));
-    if (!credential) throw new Error("Passkey creation was cancelled.");
+    let credential;
+    try {
+      credential = await navigator.credentials.create(toCreationOptions(begin.options));
+      if (!credential) throw new Error("Passkey creation was cancelled.");
+    } catch (error) {
+      const name = String(error && error.name || "");
+      if (name === "NotAllowedError" || name === "AbortError") {
+        throw new Error("Passkey check was cancelled. Try again when ready.");
+      }
+      throw error;
+    }
     const body = { ceremony_id: begin.ceremony_id, response: serializeCreatedCredential(credential) };
     if (recoveryKit.schema === "elastos.full-recovery-bundle.package/v1") {
       body.package = recoveryKit;
@@ -1155,8 +1204,28 @@ function reportUnlockError(error) {
     setUnlockStatus(error.message, error.tone);
     return;
   }
-  setUnlockStatus(String(error.message || error), "error");
+  const plain = plainUnlockErrorMessage(error);
+  setUnlockStatus(plain.message, plain.tone);
 }
+
+function plainUnlockErrorMessage(error) {
+  const name = String(error && error.name || "");
+  const message = String(error && error.message || error || "");
+  if (name === "NotAllowedError" || name === "AbortError" || /not allowed|cancelled|canceled/i.test(message)) {
+    if (message.includes("w3.org") || message.includes("webauthn") || name === "NotAllowedError" || name === "AbortError") {
+      return { message: "Passkey check was cancelled. Try again when ready.", tone: "muted" };
+    }
+  }
+  if (message.includes("w3.org/TR/webauthn")) {
+    return { message: "Passkey check was cancelled. Try again when ready.", tone: "muted" };
+  }
+  if (error?.signInFailure) {
+    return { message: error.message, tone: error.tone || "error" };
+  }
+  return { message, tone: "error" };
+}
+
+export { plainUnlockErrorMessage };
 
 function setButtonsDisabled(disabled) {
   if (unlockPerson) {

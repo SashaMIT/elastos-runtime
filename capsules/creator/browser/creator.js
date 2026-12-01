@@ -143,16 +143,97 @@ const MANUAL_CHANNEL_VALUE = "__manual__";
 export const RECOVERY_BUNDLE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-bundle-nudge.dismissed/v1";
 
 const MINT_ID_HEX_RE = /^[0-9a-f]{64}$/;
-const LOCALHOST_LIBRARY_URI_RE = /^localhost:\/\/[^\s/][^\s]*$/;
+const LOCALHOST_LIBRARY_URI_PREFIX = "localhost://";
 const LOCALHOST_LIBRARY_URI_MAX_LEN = 512;
+const LOCALHOST_HANDOFF_CONTROL_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u009F]/;
 const LISTING_URI_RE = /^(?:elastos|ipfs):\/\//i;
 
 /** Total Library handoff URI length including the `localhost://` prefix (max 512). */
 export function creatorHandoffUriWithinBounds(uri) {
-  return typeof uri === "string"
-    && uri.length > "localhost://".length
-    && uri.length <= LOCALHOST_LIBRARY_URI_MAX_LEN
-    && LOCALHOST_LIBRARY_URI_RE.test(uri);
+  if (typeof uri !== "string" || uri.length > LOCALHOST_LIBRARY_URI_MAX_LEN) {
+    return false;
+  }
+  if (uri.length <= LOCALHOST_LIBRARY_URI_PREFIX.length) {
+    return false;
+  }
+  if (!uri.startsWith(LOCALHOST_LIBRARY_URI_PREFIX)) {
+    return false;
+  }
+  if (LOCALHOST_HANDOFF_CONTROL_CHARS.test(uri)) {
+    return false;
+  }
+  const path = uri.slice(LOCALHOST_LIBRARY_URI_PREFIX.length);
+  if (!path || path.startsWith("/") || /(?:^|\/)\.\.(?:\/|$)/.test(path)) {
+    return false;
+  }
+  return true;
+}
+
+/** Parse a Library handoff query object from Home shell navigation. */
+export function libraryHandoffFromQueryObject(query) {
+  if (!query || typeof query !== "object" || Array.isArray(query)) {
+    return null;
+  }
+  return libraryHandoffFromSearchParams({
+    get(key) {
+      const value = query[key];
+      return value == null ? null : String(value);
+    },
+  });
+}
+
+/** Merge unfinished-protection answers from multiple Library folders. */
+export function mergeUnfinishedProtectionAnswers(answers) {
+  const seen = new Set();
+  const unfinished = [];
+  for (const answer of answers || []) {
+    const entries = answer && Array.isArray(answer.unfinished) ? answer.unfinished : [];
+    for (const entry of entries) {
+      const uri = typeof entry?.uri === "string" ? entry.uri : "";
+      if (!uri || seen.has(uri)) continue;
+      seen.add(uri);
+      unfinished.push(entry);
+    }
+  }
+  return { unfinished };
+}
+
+/** Copy text in the browser, with a hidden-field fallback. */
+export async function copyTextToClipboard(text, doc = document) {
+  const value = String(text ?? "");
+  if (!value) return false;
+  try {
+    if (globalThis.navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand.
+  }
+  try {
+    const area = doc.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.left = "-9999px";
+    doc.body.append(area);
+    area.select();
+    const ok = doc.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Plain error copy for banners; hides chain/runtime jargon. */
+export function creatorPublicErrorMessage(message) {
+  const text = String(message || "").trim();
+  if (!text) return "Protecting this file failed.";
+  if (/\beip155:\d+/i.test(text) || /\bruntime custody\b/i.test(text)) {
+    return "This Home could not finish the wallet step. Open Wallet and check your default account, then try again.";
+  }
+  return text;
 }
 
 // ---------------------------------------------------------------------------
@@ -201,8 +282,8 @@ export function safeLocalStorage(win = globalThis) {
 }
 
 /** Whether the one-time Recovery Bundle nudge should show before the first mint. */
-export function recoveryBundleNudgeVisible(storage, { listed = false } = {}) {
-  if (listed) {
+export function recoveryBundleNudgeVisible(storage, { listed = false, recoveryConfigured = false } = {}) {
+  if (listed || recoveryConfigured) {
     return false;
   }
   try {
@@ -1609,6 +1690,7 @@ function bootCreatorApp() {
   let submitting = false;
   // Covers wallet approval, chain settlement, and in-flight publish work.
   let finalityPending = false;
+  let recoveryConfigured = false;
   // Interval id while a publish is in flight, so the side-channel progress
   // poll is stopped whether the publish succeeds, fails or throws.
   let progressPoll = null;
@@ -1662,7 +1744,31 @@ function bootCreatorApp() {
     });
     void publicIpfs.start();
     applyLibraryHandoff(libraryHandoffFromSearchParams(query));
-    refreshRecoveryBundleNudge();
+    void refreshRecoveryConfigured().finally(() => refreshRecoveryBundleNudge());
+    window.addEventListener("message", handleCreatorShellNavigate);
+  }
+
+  async function refreshRecoveryConfigured() {
+    if (!homeToken) return;
+    try {
+      const response = await fetch("/api/auth/recovery/status", {
+        headers: { "x-elastos-home-token": homeToken, accept: "application/json" },
+      });
+      const body = await response.json().catch(() => ({}));
+      recoveryConfigured = response.ok && body?.recovery_configured === true;
+    } catch {
+      recoveryConfigured = false;
+    }
+  }
+
+  function handleCreatorShellNavigate(event) {
+    if (event.origin !== "null" || event.source !== window.parent) return;
+    const data = event.data;
+    if (data?.type !== "elastos.creator.navigate/v1") return;
+    const keys = data && typeof data === "object" ? Object.keys(data).sort() : [];
+    if (data.homeToken !== homeToken || keys.join(",") !== "homeToken,query,type") return;
+    const entry = libraryHandoffFromQueryObject(data.query);
+    if (entry) applyLibraryHandoff(entry);
   }
 
   function refreshRecoveryBundleNudge() {
@@ -1671,7 +1777,7 @@ function bootCreatorApp() {
     }
     const show =
       !recoveryBundleNudgeDismissed &&
-      recoveryBundleNudgeVisible(safeLocalStorage(window), { listed });
+      recoveryBundleNudgeVisible(safeLocalStorage(window), { listed, recoveryConfigured });
     els.recoveryBundleNudge.classList.toggle("hidden", !show);
   }
 
@@ -1698,9 +1804,10 @@ function bootCreatorApp() {
   }
 
   function applyLibraryHandoff(entry) {
-    if (!entry || finalityPending || listed) {
+    if (!entry || listed) {
       return;
     }
+    finalityPending = false;
     libraryHandoffRevision = String(entry.revision || "").trim();
     prepareEnterTerms({ uri: entry.uri, name: entry.name, revision: entry.revision });
     libraryHandoffActive = true;
@@ -1775,10 +1882,17 @@ function bootCreatorApp() {
   // way, so a new mint of those files simply proceeds.
   async function offerUnfinished() {
     const roots = await providerApi("roots", {});
-    const homeRoot = (roots.roots || []).find((root) => root.id === "home");
-    if (!homeRoot) return;
-    const folder = `${String(homeRoot.uri).replace(/\/+$/, "")}/Creator`;
-    const answer = await providerApi("unfinished_protections", { uri: folder });
+    const folders = new Set();
+    for (const root of roots.roots || []) {
+      if (!root?.uri) continue;
+      const trimmed = String(root.uri).replace(/\/+$/, "");
+      folders.add(trimmed);
+      folders.add(`${trimmed}/Creator`);
+    }
+    const answers = await Promise.all(
+      [...folders].map((uri) => providerApi("unfinished_protections", { uri }).catch(() => null)),
+    );
+    const answer = mergeUnfinishedProtectionAnswers(answers.filter(Boolean));
     await channelsReady;
     const model = unfinishedDialogModel(answer, offeredPayTokens);
     if (!model || !els.unfinishedDialog) return;
@@ -2050,20 +2164,29 @@ function bootCreatorApp() {
     els.resetButton.addEventListener("click", resetForAnotherFile);
   }
 
-  function copyListingLink() {
-    if (!lastListingShareLink || !els.listingUriText) {
+  async function copyListingLink() {
+    if (!lastListingShareLink) {
       return;
     }
-    try {
-      const range = document.createRange();
-      range.selectNodeContents(els.listingUriText);
-      const selection = window.getSelection?.();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-      setStatus("Link selected — press the copy key to copy it.", "ok");
-    } catch {
-      setStatus("Select and copy the listing link from the success panel.", "err");
+    const copied = await copyTextToClipboard(lastListingShareLink);
+    if (copied) {
+      setStatus("Listing link copied.", "ok");
+      return;
     }
+    if (els.listingUriText) {
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(els.listingUriText);
+        const selection = window.getSelection?.();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        setStatus("Press Ctrl+C or Cmd+C to copy the selected link.", "ok");
+        return;
+      } catch {
+        // Fall through.
+      }
+    }
+    setStatus("Select and copy the listing link from the success panel.", "err");
   }
 
   function onFile(file) {
@@ -2073,6 +2196,7 @@ function bootCreatorApp() {
     libraryHandoffRevision = "";
     libraryHandoffActive = false;
     lastTargetUri = "";
+    finalityPending = false;
     clearFailureDetails();
     listed = false;
     const mime = resolveMime(file);
@@ -3175,8 +3299,8 @@ function bootCreatorApp() {
     applyServerProgress(error?.progress);
     const failed = failedStageFrom(error?.progress);
     if (failed) setStage(failed, "err");
-    const actionable = error?.detail || error?.message;
-    setStatus(String(actionable || error || "Protecting this file failed."), "err");
+    const actionable = creatorPublicErrorMessage(error?.detail || error?.message);
+    setStatus(String(actionable || "Protecting this file failed."), "err");
     clearFailureDetails();
     renderFailureDetails(error);
     renderRecoveryActions(error);

@@ -569,6 +569,26 @@ test("Home has one Sign in entry and offers choices in its sign-in sheet", async
   routes["/api/auth/passkey/status"] = () => ({body:{registered:true}});
 });
 
+test("plainUnlockErrorMessage replaces raw WebAuthn spec URLs on cancel", async () => {
+  const { plainUnlockErrorMessage } = await import("./shell-auth.js?v=home-wallpaper-20261030b");
+  const scrubbed = plainUnlockErrorMessage(
+    Object.assign(new Error("The operation either timed out or was not allowed. https://www.w3.org/TR/webauthn-2/#sctn-createCredential"), { name: "NotAllowedError" }),
+  );
+  assert.equal(scrubbed.message, "Passkey check was cancelled. Try again when ready.");
+  assert.equal(scrubbed.tone, "muted");
+});
+
+test("showHomeUnlock does not throw when sessionStorage read is blocked", async () => {
+  const { showHomeUnlock } = await import("./shell-auth.js?v=home-wallpaper-20261030b");
+  window.sessionStorage = {
+    getItem() { throw new Error("blocked"); },
+    setItem() { throw new Error("blocked"); },
+    removeItem() { throw new Error("blocked"); },
+  };
+  routes["/api/auth/passkey/status"] = () => ({ body: { registered: true } });
+  await assert.doesNotReject(() => showHomeUnlock(() => {}));
+});
+
 test("opening Home keeps wallet identities out of browser storage", async () => {
  const values=new Map();
  globalThis.localStorage={getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)};

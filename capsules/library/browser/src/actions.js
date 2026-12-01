@@ -22,16 +22,29 @@ import {
   viewerOptions,
 } from "./model.js?v=download-progress-20261112";
 
-/** Matches Home `libraryCreatorHandoffQuery` localhost object URI shape. */
-export const CREATOR_HANDOFF_URI_RE = /^localhost:\/\/[^\s/][^\s]*$/;
+export const CREATOR_HANDOFF_URI_PREFIX = "localhost://";
 export const CREATOR_HANDOFF_URI_MAX_LEN = 512;
+const CREATOR_HANDOFF_CONTROL_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u009F]/;
 
 /** Total URI length including the `localhost://` prefix (max 512). */
 export function creatorHandoffUriWithinBounds(uri) {
-  return typeof uri === "string"
-    && uri.length > "localhost://".length
-    && uri.length <= CREATOR_HANDOFF_URI_MAX_LEN
-    && CREATOR_HANDOFF_URI_RE.test(uri);
+  if (typeof uri !== "string" || uri.length > CREATOR_HANDOFF_URI_MAX_LEN) {
+    return false;
+  }
+  if (uri.length <= CREATOR_HANDOFF_URI_PREFIX.length) {
+    return false;
+  }
+  if (!uri.startsWith(CREATOR_HANDOFF_URI_PREFIX)) {
+    return false;
+  }
+  if (CREATOR_HANDOFF_CONTROL_CHARS.test(uri)) {
+    return false;
+  }
+  const path = uri.slice(CREATOR_HANDOFF_URI_PREFIX.length);
+  if (!path || path.startsWith("/") || /(?:^|\/)\.\.(?:\/|$)/.test(path)) {
+    return false;
+  }
+  return true;
 }
 
 /** Return a bounded Creator handoff query, or null when Home would refuse it. */

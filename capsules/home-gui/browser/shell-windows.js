@@ -1433,6 +1433,18 @@ function postPeopleNavigate(entry, query) {
   frame.contentWindow.postMessage({ type: "elastos.people.navigate/v1", homeToken, query }, "*");
 }
 
+function postCreatorNavigate(entry, query) {
+  const frame = entry.node.querySelector(".window-frame");
+  const homeToken = browserLaunchAuthority(frame?.dataset.route)?.homeToken;
+  if (!homeToken || !frame?.contentWindow) return false;
+  frame.contentWindow.postMessage({
+    type: "elastos.creator.navigate/v1",
+    homeToken,
+    query,
+  }, "*");
+  return true;
+}
+
 const BROWSER_ONE_WINDOW_MESSAGE =
   "Only one Browser window can be open at a time. Close the other one first.";
 let pendingBrowserWindowCreate = null;
@@ -1969,6 +1981,9 @@ async function launchBrowserTargetWindow(targetId, options = {}) {
   }
   if (targetId === "people" && Object.keys(options.query || {}).length > 0) {
     postPeopleNavigate(entry, options.query);
+  }
+  if (targetId === "creator" && Object.keys(options.query || {}).length > 0) {
+    postCreatorNavigate(entry, options.query);
   }
   if ((targetId === "inbox" || targetId === "wallet") && Object.keys(options.query || {}).length > 0) {
     const ok = await requestSelectionWindow(entry, options.query);

@@ -55,6 +55,7 @@ let recoveryProfileRequired = false;
 let recoveryProfileStatus = "unavailable";
 let recoveryProfileDraftInitialized = false;
 let recoveryExportBusy = false;
+let recoveryStatusSnapshot = null;
 const recoveryImportInput = document.querySelector("#recovery-import");
 const recoveryPasswordInput = document.querySelector("#recovery-password");
 const recoveryStatusNode = document.querySelector('[data-field="recovery-status"]');
@@ -3180,6 +3181,9 @@ function recoveryAttentionNote(status) {
 }
 
 function setRecoveryStatus(status) {
+  if (status && typeof status === "object") {
+    recoveryStatusSnapshot = status;
+  }
   if (recoveryProfileStatus === "unavailable") {
     showRecoveryStatus("Unavailable", "error");
     showRecoveryNote("Profile setup could not be checked. Refresh System and try again.", "error");
@@ -3270,8 +3274,16 @@ async function onRecoveryDownload(options = {}) {
     notifyHomeSummaryChanged();
     return true;
   } catch (error) {
-    showRecoveryStatus("Not set", "error");
-    showRecoveryNote(String(error.message || error), "error");
+    const cancelled = error?.name === "NotAllowedError" || error?.name === "AbortError"
+      || /cancelled|canceled|not allowed/i.test(readText(error?.message));
+    if (cancelled) {
+      showRecoveryNote("Recovery Kit download was cancelled.", "muted");
+      if (recoveryStatusSnapshot) {
+        setRecoveryStatus(recoveryStatusSnapshot);
+      }
+    } else {
+      showRecoveryNote(publicSystemError(error, "Recovery action could not be completed."), "error");
+    }
     setRecoveryButton("Download Recovery Kit", false);
     return false;
   } finally {
@@ -4695,7 +4707,9 @@ function requestHomePasskeyStepUp(homeToken, parentOrigin, operation, request) {
       const stepUpToken = readText(result.stepUpToken);
       const expectedKeys = stepUpToken
         ? ["type", "requestId", "stepUpToken"]
-        : ["type", "requestId", "error"];
+        : result && Object.hasOwn(result, "errorName")
+          ? ["type", "requestId", "error", "errorName"]
+          : ["type", "requestId", "error"];
       if (!hasExactKeys(result, expectedKeys)) {
         reject(new Error("Passkey verification returned an invalid result."));
         return;
@@ -4704,7 +4718,10 @@ function requestHomePasskeyStepUp(homeToken, parentOrigin, operation, request) {
         resolve(stepUpToken);
         return;
       }
-      reject(new Error(readText(result.error) || "Passkey verification failed."));
+      const errorName = readText(result.errorName);
+      const error = new Error(readText(result.error) || "Passkey verification failed.");
+      if (errorName) error.name = errorName;
+      reject(error);
     };
     window.addEventListener("message", onResult);
     window.top.postMessage({
@@ -4744,7 +4761,11 @@ function readText(value) {
 
 function publicSystemError(value, fallback) {
   const message = readText(value && value.message ? value.message : value);
-  if (!message || /\b(schema|projection|provider|adapter|capability|affordance|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(message)) {
+  if (!message) return fallback;
+  if (/recovery kit password|wrong password|password required|incorrect password/i.test(message)) {
+    return message;
+  }
+  if (/\b(schema|projection|provider|adapter|capability|affordance|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(message)) {
     return fallback;
   }
   return message;

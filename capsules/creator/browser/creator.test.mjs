@@ -24,6 +24,10 @@ import {
   statRevisionForLibraryHandoff,
   revisionForPublish,
   creatorHandoffUriWithinBounds,
+  creatorPublicErrorMessage,
+  copyTextToClipboard,
+  libraryHandoffFromQueryObject,
+  mergeUnfinishedProtectionAnswers,
   awaitHomeOpenTargetAck,
   creatorSystemSecurityOpenMessage,
   creatorSystemSecurityOpenPayload,
@@ -1466,6 +1470,53 @@ test("Creator handoff URI accepts 512 characters and rejects 513", () => {
   const bad513 = `localhost://${"x".repeat(501)}`;
   assert.equal(bad513.length, 513);
   assert.equal(creatorHandoffUriWithinBounds(bad513), false);
+});
+
+test("Creator handoff URI accepts Library paths with spaces", () => {
+  assert.equal(
+    creatorHandoffUriWithinBounds("localhost://principal/Videos/My Video.mp4"),
+    true,
+  );
+  assert.equal(
+    creatorHandoffUriWithinBounds("localhost://principal/My Clips/Summer 2026.mp4"),
+    true,
+  );
+});
+
+test("libraryHandoffFromQueryObject parses shell navigate queries", () => {
+  assert.deepEqual(
+    libraryHandoffFromQueryObject({
+      library_uri: "localhost://home/Documents/My Video.mp4",
+      library_revision: "rev:1",
+      library_name: "My Video.mp4",
+    }),
+    {
+      uri: "localhost://home/Documents/My Video.mp4",
+      revision: "rev:1",
+      name: "My Video.mp4",
+    },
+  );
+});
+
+test("mergeUnfinishedProtectionAnswers deduplicates by object URI", () => {
+  const merged = mergeUnfinishedProtectionAnswers([
+    { unfinished: [{ uri: "localhost://a/file.mp4", name: "file.mp4" }] },
+    { unfinished: [{ uri: "localhost://a/file.mp4", name: "file.mp4" }, { uri: "localhost://a/other.mp4", name: "other.mp4" }] },
+  ]);
+  assert.equal(merged.unfinished.length, 2);
+});
+
+test("creatorPublicErrorMessage hides chain namespace jargon", () => {
+  assert.match(
+    creatorPublicErrorMessage("Runtime custody failed for eip155:8453"),
+    /wallet step/i,
+  );
+});
+
+test("protectSubmitDisabled clears when finality is no longer pending", () => {
+  const ready = { submitting: false, listed: false, sourceReady: true };
+  assert.equal(protectSubmitDisabled({ ...ready, finalityPending: true }), true);
+  assert.equal(protectSubmitDisabled({ ...ready, finalityPending: false }), false);
 });
 
 test("libraryHandoffRevisionRefusal fails closed when the Library object changed", () => {

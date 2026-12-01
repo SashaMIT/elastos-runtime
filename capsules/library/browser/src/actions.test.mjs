@@ -264,9 +264,29 @@ test("Creator handoff URI accepts 512 characters and rejects 513", () => {
   assert.equal(creatorHandoffUriWithinBounds(bad513), false);
 });
 
-test("Home libraryCreatorHandoffQuery uses the same 512-character URI bound", () => {
+test("Creator handoff URI accepts spaces in file and folder names", () => {
+  assert.equal(
+    creatorHandoffUriWithinBounds("localhost://home/Documents/My Video.mp4"),
+    true,
+  );
+  assert.equal(
+    creatorHandoffUriWithinBounds("localhost://home/My Clips/Summer 2026.mp4"),
+    true,
+  );
+  assert.equal(creatorHandoffUriWithinBounds("localhost://home/../secret"), false);
+  assert.equal(
+    buildCreatorHandoffQuery({
+      uri: "localhost://home/Documents/My Video.mp4",
+      revision: "rev:1",
+      name: "My Video.mp4",
+    })?.library_uri,
+    "localhost://home/Documents/My Video.mp4",
+  );
+});
+
+test("Home libraryCreatorHandoffQuery uses the same URI bound helper as Library", () => {
   const host = readFileSync(new URL("../../../home/browser/home-shell-host.js", import.meta.url), "utf8");
-  assert.match(host, /uri\.length <= 512/);
+  assert.match(host, /creatorHandoffUriWithinBoundsForHost/);
   assert.match(host, /libraryHandoffUriWithinBounds/);
 });
 

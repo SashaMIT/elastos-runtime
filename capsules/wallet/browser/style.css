@@ -1919,7 +1919,7 @@ textarea {
     padding: 6px 8px;
   }
 
-  .wallet-nav-button span {
+  .wallet-nav-button.wallet-nav-button-text > span:not(.wallet-nav-badge) {
     display: none;
   }
 
@@ -2048,23 +2048,6 @@ textarea {
     left: 14px;
     right: 14px;
     top: 50px;
-  }
-
-  .wallet-hero-actions {
-    gap: 4px;
-  }
-
-  .wallet-nav-button {
-    padding: 6px 8px;
-  }
-
-  .wallet-nav-button span {
-    display: none;
-  }
-
-  .wallet-page {
-    gap: 12px;
-    padding: 16px;
   }
 
   .wallet-section {

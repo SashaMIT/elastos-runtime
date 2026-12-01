@@ -1541,7 +1541,7 @@ async function signOutFromShellHostRecovery() {
     console.error("shell host sign out failed", error);
     showShellHostRecovery(shellState.activeShellRootTarget, error, {
       title: "Could not sign out",
-      copy: `Try reloading Home, then sign out from ${HOME_GUI_SHELL_ID}.`,
+      copy: "Try reloading Home, then sign out from Desktop.",
     });
   } finally {
     if (shellHostRecoverySignOutButton) {
@@ -2175,6 +2175,7 @@ window.addEventListener("message", (event) => {
       .then((stepUpToken) => reply({ stepUpToken }))
       .catch((error) => reply({
         error: error instanceof Error ? error.message : "Passkey verification failed.",
+        errorName: error instanceof Error ? String(error.name || "") : "",
       }));
     return;
   }
@@ -2668,10 +2669,25 @@ function marketplaceAssistantHandoffQuery(query) {
 }
 
 function libraryHandoffUriWithinBounds(uri) {
-  return typeof uri === "string"
-    && uri.length > "localhost://".length
-    && uri.length <= 512
-    && /^localhost:\/\/[^\s/][^\s]*$/.test(uri);
+  return creatorHandoffUriWithinBoundsForHost(uri);
+}
+
+function creatorHandoffUriWithinBoundsForHost(uri) {
+  const prefix = "localhost://";
+  if (typeof uri !== "string" || uri.length > 512 || uri.length <= prefix.length) {
+    return false;
+  }
+  if (!uri.startsWith(prefix)) {
+    return false;
+  }
+  if (/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u009F]/.test(uri)) {
+    return false;
+  }
+  const path = uri.slice(prefix.length);
+  if (!path || path.startsWith("/") || /(?:^|\/)\.\.(?:\/|$)/.test(path)) {
+    return false;
+  }
+  return true;
 }
 
 function libraryCreatorHandoffQuery(query) {
