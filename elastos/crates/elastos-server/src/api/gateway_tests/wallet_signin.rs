@@ -1537,17 +1537,46 @@ async fn walletconnect_recovery_kit_import_retires_confirmation_relay() {
     )
     .await;
     let (id, cancel) = open_passkey_confirmation_relay(&state, &owner).await;
-    let (status, out) = call(
-        &gateway_router(state),
-        "/api/auth/recovery/full-import",
-        Some(&owner.home_token),
-        Some(json!({
-            "schema":"elastos.full-recovery-bundle.import.request/v1",
-            "principal_id":owner.principal_id, "localhost_root":bundle["localhost_root"],
-            "bundle":bundle, "reassign_to_current_principal":false
-        })),
+    let body_bytes = json!({
+        "schema":"elastos.full-recovery-bundle.import.request/v1",
+        "principal_id":owner.principal_id, "localhost_root":bundle["localhost_root"],
+        "bundle":bundle, "reassign_to_current_principal":false
+    })
+    .to_string();
+    let intent =
+        crate::api::auth_gateway::full_recovery_bundle_import_intent(body_bytes.as_bytes());
+    let approval = issue_passkey_step_up_token_for_test(
+        data.path(),
+        &owner.home_token,
+        HOME_CAPSULE_ID,
+        "auth.full-recovery-bundle.import",
+        &intent,
     )
-    .await;
+    .unwrap();
+    let response = gateway_router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/recovery/full-import")
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:49152".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .header(HOST, "localhost:61180")
+                .header("origin", ORIGIN)
+                .header("x-elastos-home-token", owner.home_token.as_str())
+                .header("x-elastos-step-up-token", approval)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let raw = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let out: Value = serde_json::from_slice(&raw)
+        .unwrap_or_else(|_| json!({"text":String::from_utf8_lossy(&raw)}));
     assert_eq!(status, StatusCode::OK, "{out}");
     assert_eq!(out["status"], "imported");
     assert!(auth::inactive_attempts(data.path()).unwrap().contains(&id));

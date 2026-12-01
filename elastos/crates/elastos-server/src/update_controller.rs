@@ -396,6 +396,78 @@ pub struct UpdateStatus {
     pub total_bytes: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdatePhase {
+    Ready,
+    Staging,
+    Downloading,
+    Verifying,
+    Restarting,
+    Updated,
+    Restored,
+    Failed,
+    RecoveryRequired,
+    Idle,
+    Unknown,
+}
+
+impl UpdatePhase {
+    fn from_wire(phase: &str) -> Self {
+        match phase {
+            "ready" => Self::Ready,
+            "staging" => Self::Staging,
+            "downloading" => Self::Downloading,
+            "verifying" => Self::Verifying,
+            "restarting" => Self::Restarting,
+            "updated" => Self::Updated,
+            "restored" => Self::Restored,
+            "failed" => Self::Failed,
+            "recovery_required" => Self::RecoveryRequired,
+            "idle" => Self::Idle,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn retains_owner_result(self) -> bool {
+        matches!(
+            self,
+            Self::Staging
+                | Self::Downloading
+                | Self::Verifying
+                | Self::Restarting
+                | Self::Updated
+                | Self::Restored
+                | Self::Failed
+        )
+    }
+
+    fn is_finished_result(self) -> bool {
+        matches!(self, Self::Updated | Self::Restored | Self::Failed)
+    }
+
+    fn allows_update(self) -> bool {
+        self == Self::Ready || self.is_finished_result()
+    }
+
+    fn is_before_restart(self) -> bool {
+        matches!(self, Self::Staging | Self::Downloading | Self::Verifying)
+    }
+
+    fn clears_download_progress(self) -> bool {
+        self.is_finished_result() || matches!(self, Self::RecoveryRequired | Self::Idle)
+    }
+}
+
+impl UpdateStatus {
+    fn update_phase(&self) -> UpdatePhase {
+        UpdatePhase::from_wire(&self.phase)
+    }
+
+    pub(crate) fn allows_update(&self) -> bool {
+        self.update_phase().allows_update()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct DownloadProgress {
     id: String,
@@ -636,16 +708,7 @@ pub(crate) fn owner_update_is_queued(
                 status.new_version.as_deref() == Some(request.new_version.as_str())
                     && (status.current_version == request.current_version
                         || status.current_version == request.new_version)
-                    && matches!(
-                        status.phase.as_str(),
-                        "staging"
-                            | "downloading"
-                            | "verifying"
-                            | "restarting"
-                            | "updated"
-                            | "restored"
-                            | "failed"
-                    ),
+                    && status.update_phase().retains_owner_result(),
                 "Retained update result differs from the approved intent."
             );
             return Ok(true);
@@ -1025,7 +1088,7 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
         anyhow::ensure!(
             owner.schema == "elastos.home-update-owner/v1"
                 && owner.request == request
-                && matches!(status.phase.as_str(), "updated" | "restored" | "failed")
+                && status.update_phase().is_finished_result()
                 && status.new_version.as_deref() == Some(request.new_version.as_str())
                 && (status.current_version == request.current_version
                     || status.current_version == request.new_version),
@@ -1034,10 +1097,7 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
         return Ok(());
     }
     anyhow::ensure!(
-        matches!(
-            status.phase.as_str(),
-            "ready" | "updated" | "restored" | "failed"
-        ),
+        status.allows_update(),
         "A Home update is already in progress."
     );
     anyhow::ensure!(
@@ -1105,6 +1165,20 @@ struct Controller {
     /// binds an ephemeral port and reports it in `readiness-port`.
     #[cfg(test)]
     test_readiness: Option<Duration>,
+}
+
+/// Endpoint cleanup cannot replace the apply result after it has settled. Keep
+/// that result and report an unexpected cleanup fault.
+fn settled_apply_result(result: Result<()>, cleanup: Result<()>) -> Result<()> {
+    if let Err(error) = cleanup {
+        if !error.is::<crate::update::UpdateSourceUnavailable>() {
+            tracing::warn!(
+                %error,
+                "update endpoint cleanup failed after the update result settled"
+            );
+        }
+    }
+    result
 }
 
 impl Controller {
@@ -1380,10 +1454,7 @@ impl Controller {
             },
         )?;
         // Readers see the terminal phase before its advisory progress is removed.
-        if matches!(
-            phase,
-            "updated" | "failed" | "restored" | "recovery_required" | "idle"
-        ) {
+        if UpdatePhase::from_wire(phase).clears_download_progress() {
             *self
                 .download_meter
                 .lock()
@@ -1401,12 +1472,8 @@ impl Controller {
             self.publish("updated", "Home is up to date.")
         } else if self.host_ready
             && !InstallTransaction::has_pending_recovery(&self.receipt.binary)
-            && status(&self.receipt.data_dir)?.is_some_and(|status| {
-                matches!(
-                    status.phase.as_str(),
-                    "staging" | "downloading" | "verifying"
-                )
-            })
+            && status(&self.receipt.data_dir)?
+                .is_some_and(|status| status.update_phase().is_before_restart())
         {
             let failure = classify_apply_failure(result.as_ref().unwrap_err());
             if failure == ApplyFailure::Refused {
@@ -1417,7 +1484,7 @@ impl Controller {
             self.publish("failed", failure.message())
         } else if self.host_ready && !InstallTransaction::has_pending_recovery(&self.receipt.binary)
         {
-            self.publish("restored", "The update could not start. Your previous release is ready. Check the update again.")
+            self.publish("restored", "The updated Home could not start. Your previous release is ready. Check the update again.")
         } else {
             self.publish(
                 "failed",
@@ -1537,16 +1604,7 @@ impl Controller {
         if self.child.is_none() && !InstallTransaction::has_pending_recovery(&self.receipt.binary) {
             self.start_initial().await?;
         }
-        // A settled update stays successful when only endpoint cleanup times out.
-        // The drain already warns; the new Home has passed readiness.
-        if result.is_ok()
-            && closed
-                .as_ref()
-                .is_err_and(|error| error.is::<crate::update::UpdateSourceUnavailable>())
-        {
-            return Ok(());
-        }
-        result.and(closed)
+        settled_apply_result(result, closed)
     }
 
     async fn reconcile_pending(&mut self) -> Result<()> {

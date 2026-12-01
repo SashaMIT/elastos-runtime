@@ -561,10 +561,7 @@ pub(super) fn update_account_view(
         && check.is_some_and(|check| check.head_cid.is_some() && check.release_cid.is_some())
         && controller.host_pid.is_some()
         && crate::update_controller::has_queued_update(data_dir).is_ok_and(|pending| !pending)
-        && matches!(
-            controller.phase.as_str(),
-            "ready" | "updated" | "restored" | "failed"
-        )
+        && controller.allows_update()
         && !crate::install_transaction::InstallTransaction::has_pending_recovery(
             std::path::Path::new(&source.install_path),
         );

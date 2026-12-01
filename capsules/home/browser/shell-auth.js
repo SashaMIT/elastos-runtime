@@ -37,6 +37,7 @@ const ownerRecoveryCode = document.querySelector("#home-owner-recovery-code");
 const ownerRecoveryCodeLabel = document.querySelector("#home-owner-recovery-code-label");
 const MAX_RECOVERY_KIT_BYTES = 1024 * 1024;
 const RECOVERY_SELECTION_MS = 10 * 60 * 1000;
+const FULL_RECOVERY_IMPORT_STEP_UP_SCHEMA = "elastos.full-recovery-bundle.import.step-up-intent/v1";
 let recoveryKit = null;
 let recoverySelectionVersion = 0;
 let recoverySelectionTimer = 0;
@@ -113,16 +114,23 @@ export async function showHomeUnlock(onUnlocked, options = {}) {
     unlockMode = status.owner_setup_pending === true ? "resume_owner" : registered
       ? (guestRegistrationEnabled ? "signin_guest_enabled" : "signin")
       : "create";
+    pendingRegistration = null;
+    pendingRegistrationInvalid = false;
     try {
       pendingRegistration = readPendingRegistration();
       if (pendingRegistration) {
         enrollmentPurpose = pendingRegistration.intent.purpose;
         if (unlockName) unlockName.value = pendingRegistration.intent.public_name || "";
         if (pendingRegistration.response) unlockMode = "resume_registration";
-        else if (registered && unlockMode !== "resume_owner") unlockMode = "create_guest";
+        else {
+          pendingRegistration = null;
+          if (registered && guestRegistrationEnabled && unlockMode !== "resume_owner") {
+            unlockMode = "retry_registration";
+          }
+        }
       }
     } catch (error) {
-      if (pendingRegistrationInvalid) unlockMode = registered && status.owner_setup_pending !== true ? "create_guest" : "resume_owner";
+      if (pendingRegistrationInvalid) unlockMode = "invalid_saved";
       renderUnlockMode({ registered, guestRegistrationEnabled });
       setUnlockStatus(error.message, "error");
       return;
@@ -186,17 +194,7 @@ export function bindHomeUnlock({openTarget}={}) {
       if (purpose === "recover") recoveryFile?.click();
     });
   }
-  enrollmentDismiss?.addEventListener("click", () => {
-    if (busy || !pendingRegistrationInvalid) return;
-    try {
-      window.sessionStorage.removeItem(PENDING_REGISTRATION_KEY);
-      pendingRegistration = null;
-      pendingRegistrationInvalid = false;
-      showHomeUnlock(unlockCallback).catch(reportUnlockError);
-    } catch (_) {
-      setUnlockStatus("Home cannot clear setup retry data. Check browser storage and try again.", "error");
-    }
-  });
+  enrollmentDismiss?.addEventListener("click", dismissInvalidPendingRegistration);
   recoverOwner?.addEventListener("click", () => {
     if (busy || pendingRegistration || recoverySession) return;
     unlockMode = "recover_owner";
@@ -207,11 +205,15 @@ export function bindHomeUnlock({openTarget}={}) {
     ownerRecoveryCode?.focus();
   });
   const startUnlock = () => {
+    if (unlockMode === "invalid_saved") {
+      dismissInvalidPendingRegistration();
+      return;
+    }
     if (unlockMode === "recover_owner") {
       runOwnerRecovery().catch(reportUnlockError);
       return;
     }
-    if (["create", "create_guest", "resume_owner", "resume_registration"].includes(unlockMode)) {
+    if (["create", "create_guest", "resume_owner", "resume_registration", "retry_registration"].includes(unlockMode)) {
       runPasskeyCreate().catch(reportUnlockError);
       return;
     }
@@ -227,6 +229,8 @@ export function bindHomeUnlock({openTarget}={}) {
     clearRecoverySelection();
     recoverySession = null;
     recoveryTerminalToken = "";
+    enrollmentPurpose = "create";
+    pendingRegistration = null;
     unlockMode = "create_guest";
     renderUnlockMode({ registered: true, guestRegistrationEnabled: true });
   });
@@ -234,13 +238,20 @@ export function bindHomeUnlock({openTarget}={}) {
     clearRecoverySelection();
     recoverySession = null;
     recoveryTerminalToken = "";
-    if (unlockMode === "resume_registration" || unlockMode === "recover_owner") {
+    if (unlockMode === "resume_registration" || unlockMode === "retry_registration") {
+      if (!clearPendingRegistration()) return;
+      unlockMode = guestRegistrationAvailable ? "signin_guest_enabled" : "signin";
+      renderUnlockMode({ registered: true, guestRegistrationEnabled: guestRegistrationAvailable });
+      return;
+    }
+    if (unlockMode === "recover_owner") {
       if (ownerRecoveryCode) ownerRecoveryCode.value = "";
       unlockMode = guestRegistrationAvailable ? "signin_guest_enabled" : "signin";
       renderUnlockMode({ registered: true, guestRegistrationEnabled: guestRegistrationAvailable });
       return;
     }
     if (unlockMode === "signin_guest_enabled") {
+      enrollmentPurpose = "create";
       unlockMode = "create_guest";
       renderUnlockMode({ registered: true, guestRegistrationEnabled: true });
       return;
@@ -468,16 +479,20 @@ function renderUnlockChecking() {
 function renderUnlockMode({ registered, guestRegistrationEnabled }) {
   const resumingOwner = unlockMode === "resume_owner";
   const resumingRegistration = unlockMode === "resume_registration";
+  const retryingRegistration = unlockMode === "retry_registration";
+  const invalidSaved = unlockMode === "invalid_saved";
   const recoveringOwner = unlockMode === "recover_owner";
-  const creatingGuest = unlockMode === "create_guest";
+  const creatingGuest = unlockMode === "create_guest" || retryingRegistration;
   const creatingAdmin = unlockMode === "create" || resumingOwner;
   const canCreate = (creatingAdmin || creatingGuest) && !resumingOwner;
-  const showFace = registered && !creatingGuest && !resumingOwner && !resumingRegistration && !recoveringOwner && unlockMode !== "unsupported";
+  const showFace = registered && !creatingGuest && !resumingOwner && !resumingRegistration && !invalidSaved && !recoveringOwner && unlockMode !== "unsupported";
   if (unlockTitle) {
-    unlockTitle.textContent = recoveringOwner ? "Recover this Home" : resumingOwner || resumingRegistration ? "Resume setup" : creatingGuest ? "Create guest account" : (registered ? "Sign in" : "Set up Home");
+    unlockTitle.textContent = invalidSaved ? "Saved setup needs attention" : recoveringOwner ? "Recover this Home" : resumingOwner || resumingRegistration || retryingRegistration ? "Resume setup" : creatingGuest ? "Create guest account" : (registered ? "Sign in" : "Set up Home");
   }
   if (unlockCopy) {
-    if (recoveringOwner) {
+    if (invalidSaved) {
+      unlockCopy.textContent = "Dismiss the saved setup data, then sign in or start setup again.";
+    } else if (recoveringOwner) {
       unlockCopy.textContent = `Lost your passkey? On the computer running this Home, run: ${ownerRecoveryCommand(location)}. Enter the code it shows, choose your Recovery Kit, then create a new passkey.`;
     } else if (resumingOwner) {
       unlockCopy.textContent = "Finish the passkey setup already verified by this Home.";
@@ -490,14 +505,14 @@ function renderUnlockMode({ registered, guestRegistrationEnabled }) {
     }
   }
   if (unlockPrimary) {
-    unlockPrimary.textContent = resumingOwner ? "Resume Home setup" : creatingGuest
+    unlockPrimary.textContent = invalidSaved ? "Dismiss" : resumingOwner ? "Resume Home setup" : creatingGuest
       ? "Create guest passkey"
       : (registered ? "Sign in" : "Create admin passkey");
     unlockPrimary.disabled = unlockMode === "unsupported" && !(signinAvailability.connectors.length);
   }
   if (unlockSecondary) {
-    unlockSecondary.hidden = !registered || !guestRegistrationEnabled && !resumingRegistration && !recoveringOwner;
-    unlockSecondary.textContent = creatingGuest || resumingRegistration || recoveringOwner ? "Back to sign in" : "Create guest account";
+    unlockSecondary.hidden = invalidSaved || !registered || !guestRegistrationEnabled && !resumingRegistration && !retryingRegistration && !recoveringOwner;
+    unlockSecondary.textContent = creatingGuest || resumingRegistration || retryingRegistration || recoveringOwner ? "Back to sign in" : "Create guest account";
   }
   if (unlockPanel) {
     unlockPanel.dataset.surface = showFace ? "lock-face" : "neutral";
@@ -633,12 +648,28 @@ function savePendingRegistration(pending) {
   catch (_) { throw new Error("Home cannot save setup retry data. Check browser storage and retry this attempt."); }
 }
 
+function clearPendingRegistration() {
+  try { window.sessionStorage.removeItem(PENDING_REGISTRATION_KEY); }
+  catch (_) {
+    setUnlockStatus("Home cannot clear setup retry data. Check browser storage and try again.", "error");
+    return false;
+  }
+  pendingRegistration = null;
+  pendingRegistrationInvalid = false;
+  return true;
+}
+
+function dismissInvalidPendingRegistration() {
+  if (busy || unlockMode !== "invalid_saved" || !pendingRegistrationInvalid) return;
+  if (clearPendingRegistration()) showHomeUnlock(unlockCallback).catch(reportUnlockError);
+}
+
 function renderEnrollmentChoice() {
-  const enrolling = ["create", "create_guest", "resume_owner", "resume_registration"].includes(unlockMode);
+  const enrolling = ["create", "create_guest", "resume_owner", "resume_registration", "retry_registration"].includes(unlockMode);
   const purpose = pendingRegistration?.intent.purpose || enrollmentPurpose;
   if (enrollmentCreate) { enrollmentCreate.checked = purpose === "create"; enrollmentCreate.disabled = busy || !!pendingRegistration || !!recoverySession; }
   if (enrollmentRecover) { enrollmentRecover.checked = purpose === "recover"; enrollmentRecover.disabled = busy || !!pendingRegistration || !!recoverySession; }
-  if (enrollmentDismiss) enrollmentDismiss.hidden = !pendingRegistrationInvalid;
+  if (enrollmentDismiss) enrollmentDismiss.hidden = true;
   setUnlockNameVisible(enrolling && purpose === "create");
   if (unlockName && pendingRegistration) unlockName.disabled = true;
   if (enrolling && unlockCopy) unlockCopy.textContent = purpose === "recover"
@@ -652,7 +683,7 @@ function renderEnrollmentChoice() {
   if (enrolling && purpose === "recover" && unlockPrimary) unlockPrimary.textContent = recoveryKit
     ? (recoverySession ? "Recover account" : "Continue with passkey") : "Choose Recovery Kit";
   if (enrolling && purpose === "create" && !pendingRegistration && unlockPrimary) unlockPrimary.textContent = unlockMode === "resume_owner"
-    ? "Resume Home setup" : unlockMode === "create_guest" ? "Create guest passkey" : "Create admin passkey";
+    ? "Resume Home setup" : ["create_guest", "retry_registration"].includes(unlockMode) ? "Create guest passkey" : "Create admin passkey";
   if (enrolling && purpose === "create" && pendingRegistration && unlockPrimary) unlockPrimary.textContent = "Resume setup";
   if (enrolling && pendingRegistration && unlockCopy) unlockCopy.textContent = purpose === "recover"
     ? "Choose your Recovery Kit again, then resume recovery with your passkey."
@@ -725,6 +756,20 @@ export function recoveryImportIncompleteMessage(response) {
     : "The root was recovered. Profile or Wallet recovery still needs completion. Choose the same kit again to retry safely.";
 }
 
+async function fullRecoveryImportApprovalIntent(body) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw new Error("This browser cannot verify the Recovery Kit import.");
+  const bytes = new TextEncoder().encode(body);
+  const digest = await subtle.digest("SHA-256", bytes);
+  const requestSha256 = [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+  return {
+    schema: FULL_RECOVERY_IMPORT_STEP_UP_SCHEMA,
+    request_sha256: `sha256:${requestSha256}`,
+  };
+}
+
 async function completeEnrollmentRecovery() {
   setUnlockStatus("Restoring your account and signed Profile.", "muted");
   const headers = { "x-elastos-home-token": recoverySession.home_token };
@@ -743,11 +788,29 @@ async function completeEnrollmentRecovery() {
   } else {
     request.bundle = selectedKit;
   }
+  const importApprovalIntent = {
+    schema: request.schema,
+    principal_id: request.principal_id,
+    localhost_root: request.localhost_root,
+    bundle: request.bundle ?? null,
+    package: request.package ?? null,
+    password: request.password ?? null,
+    reassign_to_current_principal: Boolean(request.reassign_to_current_principal),
+    did_recovery_proof: request.did_recovery_proof ?? null,
+  };
+  const importBody = JSON.stringify(importApprovalIntent);
+  const stepUpToken = await requestPasskeyStepUp(
+    recoverySession.home_token,
+    "auth.full-recovery-bundle.import",
+    await fullRecoveryImportApprovalIntent(importBody),
+  );
+  headers["content-type"] = "application/json";
+  headers["x-elastos-step-up-token"] = stepUpToken;
   if (recoveryTerminalToken) headers["x-elastos-recovery-terminal"] = recoveryTerminalToken;
   let response;
   try {
     response = await fetchJson("/api/auth/recovery/full-import", {
-      method: "POST", headers, body: JSON.stringify(request),
+      method: "POST", headers, body: importBody,
     });
   } catch (_) {
     throw new Error("Recovery could not finish. Choose your kit again, check its password, and retry.");
@@ -801,7 +864,12 @@ async function runPasskeyCreate() {
       await completeEnrollmentRecovery();
       return;
     }
-    if (!pendingRegistration) pendingRegistration = readPendingRegistration();
+    if (pendingRegistrationInvalid) readPendingRegistration();
+    if (!pendingRegistration) {
+      const savedRegistration = readPendingRegistration();
+      if (unlockMode === "resume_registration") pendingRegistration = savedRegistration;
+    }
+    if (unlockMode !== "resume_registration") pendingRegistration = null;
     const displayName = readUnlockName();
     if (!pendingRegistration && enrollmentPurpose === "create" && !displayName) {
       unlockName?.focus();
@@ -864,6 +932,7 @@ async function runPasskeyCreate() {
           throw error;
         }
         pending.response = serializeCreatedCredential(credential);
+        if (unlockMode !== "resume_owner") unlockMode = "resume_registration";
         savePendingRegistration(pending);
       } else if (unlockMode !== "resume_owner") {
         throw new Error("Home setup returned an invalid response.");

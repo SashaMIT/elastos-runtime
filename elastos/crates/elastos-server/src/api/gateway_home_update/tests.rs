@@ -564,6 +564,54 @@ fn system_update_completed_offer_is_bound_to_captured_source_fields_and_signers(
     assert!(check_matches_source(&source, &check));
 }
 
+#[test]
+fn system_update_queue_eligibility_uses_the_controller_phase_classification() {
+    let dir = tempfile::tempdir().unwrap();
+    let _state = test_state(dir.path());
+    let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    let context = HomeLaunchTokenContext {
+        principal_id: owner.principal_id,
+        session_id: owner.session_id,
+        proof_binding_id: Some(owner.proof_binding_id),
+        grant_id: owner.grant_id,
+    };
+    configure_update_summary(dir.path());
+    let source = crate::sources::load_trusted_sources(dir.path())
+        .unwrap()
+        .default_source()
+        .unwrap()
+        .clone();
+    let status_path = dir.path().join("update-controller/status.json");
+    let mut controller: crate::update_controller::UpdateStatus =
+        serde_json::from_slice(&std::fs::read(status_path).unwrap()).unwrap();
+    let check = cached_offer();
+    for (phase, expected) in [
+        ("ready", true),
+        ("updated", true),
+        ("restored", true),
+        ("failed", true),
+        ("staging", false),
+        ("downloading", false),
+        ("verifying", false),
+        ("restarting", false),
+        ("recovery_required", false),
+        ("idle", false),
+        ("unknown", false),
+    ] {
+        controller.phase = phase.into();
+        let summary = update_account_view(
+            dir.path(),
+            &context,
+            &controller,
+            &source,
+            Some(&check),
+            false,
+        )
+        .unwrap();
+        assert_eq!(summary["can_apply"], expected, "{phase}");
+    }
+}
+
 #[tokio::test]
 async fn system_offers_a_canary_home_its_signers_stable_release_and_binds_that_choice() {
     let dir = tempfile::tempdir().unwrap();
