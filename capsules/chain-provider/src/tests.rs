@@ -1,5 +1,8 @@
 use super::*;
-use crate::backends::{interpret_evm_rpc_batch, rate_limit_cooldown_log, rate_limit_retry_log};
+use crate::backends::{
+    interpret_evm_rpc_batch, rate_limit_cooldown_log, rate_limit_retry_log, transient_cooldown_log,
+    transient_retry_log,
+};
 
 /// The channel the creator-mint fixtures publish into. A mint now names its
 /// channel, so the tests name one too rather than leaning on a configured
