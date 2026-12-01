@@ -49,6 +49,7 @@ const MAX_MESSAGE_BYTES: usize = 4096;
 const MAX_TOKEN_BYTES: usize = 4096;
 const MAX_MINT_ID_BYTES: usize = 256;
 const MAX_STAGING_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_SINGLE_READ_RESERVATION_BYTES: u64 = 4 * 1024 * 1024;
 const SIWE_STATEMENT: &str = "Authorize read-only protected content access.";
 
 #[derive(Clone, Debug)]
@@ -358,7 +359,7 @@ impl ViewerState {
         (self.now)()
     }
 
-    fn check_rate(&self, ip: IpAddr, wallet: &str) -> Result<(), PublicWebViewerError> {
+    fn check_ip_rate(&self, ip: IpAddr) -> Result<(), PublicWebViewerError> {
         let minute = self.now() / 60;
         let mut rates = self
             .rates
@@ -370,13 +371,29 @@ impl ViewerState {
             rates.wallets.clear();
         }
         let ip_count = rates.ips.get(&ip).copied().unwrap_or(0);
-        let wallet_count = rates.wallets.get(wallet).copied().unwrap_or(0);
-        if ip_count >= self.config.per_ip_requests_per_min
-            || wallet_count >= self.config.per_wallet_requests_per_min
-        {
+        if ip_count >= self.config.per_ip_requests_per_min {
             return Err(PublicWebViewerError::TooManyRequests);
         }
         if !rates.ips.contains_key(&ip) && rates.ips.len() >= self.config.max_pending_nonces {
+            return Err(PublicWebViewerError::TooManyRequests);
+        }
+        rates.ips.insert(ip, ip_count + 1);
+        Ok(())
+    }
+
+    fn check_wallet_rate(&self, wallet: &str) -> Result<(), PublicWebViewerError> {
+        let minute = self.now() / 60;
+        let mut rates = self
+            .rates
+            .lock()
+            .map_err(|_| PublicWebViewerError::Backend)?;
+        if rates.minute != minute {
+            rates.minute = minute;
+            rates.ips.clear();
+            rates.wallets.clear();
+        }
+        let wallet_count = rates.wallets.get(wallet).copied().unwrap_or(0);
+        if wallet_count >= self.config.per_wallet_requests_per_min {
             return Err(PublicWebViewerError::TooManyRequests);
         }
         if !rates.wallets.contains_key(wallet)
@@ -384,7 +401,6 @@ impl ViewerState {
         {
             return Err(PublicWebViewerError::TooManyRequests);
         }
-        rates.ips.insert(ip, ip_count + 1);
         rates.wallets.insert(wallet.to_string(), wallet_count + 1);
         Ok(())
     }
@@ -614,6 +630,20 @@ struct StagingGuard {
     bytes: u64,
 }
 
+impl StagingGuard {
+    fn shrink_to(&mut self, actual_bytes: u64) -> Result<(), PublicWebViewerError> {
+        let released = self
+            .bytes
+            .checked_sub(actual_bytes)
+            .ok_or(PublicWebViewerError::Backend)?;
+        self.state
+            .staged_bytes
+            .fetch_sub(released, Ordering::AcqRel);
+        self.bytes = actual_bytes;
+        Ok(())
+    }
+}
+
 impl Drop for StagingGuard {
     fn drop(&mut self) {
         self.state
@@ -808,7 +838,16 @@ async fn preflight(headers: HeaderMap) -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn health(State(state): State<Arc<ViewerState>>) -> Response {
+async fn health(
+    State(state): State<Arc<ViewerState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Response {
+    let rate_result =
+        client_ip(&state.config, peer, &headers).and_then(|ip| state.check_ip_rate(ip));
+    if let Err(error) = rate_result {
+        return error.response();
+    }
     let (active, active_ips, active_wallets) = state
         .concurrent
         .lock()
@@ -841,7 +880,8 @@ async fn challenge(
         if let Some(mint_id) = input.mint_id.as_deref() {
             validate_mint_id(mint_id)?;
         }
-        state.check_rate(ip, &wallet)?;
+        state.check_ip_rate(ip)?;
+        state.check_wallet_rate(&wallet)?;
         state.issue_nonce(wallet, input.mint_id, origin)
     })();
     match result {
@@ -872,7 +912,8 @@ async fn verify_inner(
     let origin = required_origin(&state.config, headers)?;
     let ip = client_ip(&state.config, peer, headers)?;
     let parsed = parse_siwe(&input.message)?;
-    state.check_rate(ip, &parsed.wallet)?;
+    state.check_ip_rate(ip)?;
+    state.check_wallet_rate(&parsed.wallet)?;
     let pending = state.consume_nonce(parsed.nonce)?;
     if parsed.domain != state.config.siwe_domain
         || parsed.chain_id != state.config.expected_chain_id
@@ -931,7 +972,10 @@ async fn object_chunk(
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Response {
-    let max_bytes = state.config.max_temp_staging_bytes;
+    let max_bytes = state
+        .config
+        .max_temp_staging_bytes
+        .min(MAX_SINGLE_READ_RESERVATION_BYTES);
     stream_part(
         state,
         mint_id,
@@ -971,8 +1015,10 @@ async fn stream_part_inner(
 ) -> Result<Response, PublicWebViewerError> {
     validate_mint_id(mint_id)?;
     let ip = client_ip(&state.config, peer, headers)?;
+    state.check_ip_rate(ip)?;
     let token = bearer_token(headers)?;
     let claims = state.verify_token(token)?;
+    state.check_wallet_rate(&claims.wallet)?;
     if claims
         .mint_id
         .as_deref()
@@ -980,7 +1026,6 @@ async fn stream_part_inner(
     {
         return Err(PublicWebViewerError::Forbidden);
     }
-    state.check_rate(ip, &claims.wallet)?;
     if claims.mint_id.is_none()
         && !state
             .backend
@@ -991,15 +1036,16 @@ async fn stream_part_inner(
     }
     let stream_guard = state.acquire_stream(ip, &claims.wallet)?;
     let reservation = request.max_bytes();
-    let staging_guard = state.reserve_staging(reservation)?;
+    let mut staging_guard = state.reserve_staging(reservation)?;
     let chunk = state
         .backend
         .fetch_media_part(&claims.wallet, mint_id, request)
         .await?;
-    if chunk.bytes.is_empty() || chunk.bytes.len() as u64 > reservation {
+    if chunk.bytes.is_empty() {
         return Err(PublicWebViewerError::Backend);
     }
     let len = chunk.bytes.len() as u64;
+    staging_guard.shrink_to(len)?;
     let mut response = Response::new(Body::from_stream(GuardedChunkStream {
         chunk: Some(chunk.bytes),
         _stream: stream_guard,
@@ -1194,7 +1240,7 @@ fn reservation_for_range(range: Option<&ByteRange>, maximum: u64) -> u64 {
             .saturating_add(1)
             .min(maximum),
         Some(ByteRange::Suffix { length }) => (*length).min(maximum),
-        Some(ByteRange::From { .. }) | None => maximum,
+        Some(ByteRange::From { .. }) | None => maximum.min(MAX_SINGLE_READ_RESERVATION_BYTES),
     }
 }
 
@@ -1392,6 +1438,7 @@ mod tests {
     struct MockBackend {
         owner: AtomicBool,
         fail_fetch: AtomicBool,
+        ownership_checks: AtomicUsize,
         fetches: AtomicUsize,
     }
 
@@ -1400,6 +1447,7 @@ mod tests {
             Arc::new(Self {
                 owner: AtomicBool::new(owner),
                 fail_fetch: AtomicBool::new(false),
+                ownership_checks: AtomicUsize::new(0),
                 fetches: AtomicUsize::new(0),
             })
         }
@@ -1412,6 +1460,7 @@ mod tests {
             _wallet: &str,
             _mint_id: &str,
         ) -> Result<bool, PublicWebViewerError> {
+            self.ownership_checks.fetch_add(1, Ordering::AcqRel);
             Ok(self.owner.load(Ordering::Acquire))
         }
 
@@ -1503,6 +1552,33 @@ mod tests {
         format!("0x{}", hex::encode(bytes))
     }
 
+    fn high_s_signature(key: &SigningKey, message: &str) -> String {
+        let low_s = sign(key, message);
+        let mut bytes = hex::decode(low_s.trim_start_matches("0x")).unwrap();
+        let order = hex::decode("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")
+            .unwrap();
+        let mut borrow = 0i16;
+        for index in (0..32).rev() {
+            let difference = order[index] as i16 - bytes[32 + index] as i16 - borrow;
+            if difference < 0 {
+                bytes[32 + index] = (difference + 256) as u8;
+                borrow = 1;
+            } else {
+                bytes[32 + index] = difference as u8;
+                borrow = 0;
+            }
+        }
+        assert_eq!(borrow, 0);
+        bytes[64] = match bytes[64] {
+            27 => 28,
+            28 => 27,
+            recovery_id => panic!("unexpected recovery id {recovery_id}"),
+        };
+        let parsed = k256::ecdsa::Signature::try_from(&bytes[..64]).unwrap();
+        assert!(parsed.normalize_s().is_some());
+        format!("0x{}", hex::encode(bytes))
+    }
+
     fn json_request(
         uri: &str,
         body: serde_json::Value,
@@ -1535,6 +1611,16 @@ mod tests {
             request = request.header(RANGE, range);
         }
         request.body(Body::empty()).unwrap()
+    }
+
+    fn health_request(address: SocketAddr) -> Request<Body> {
+        Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .header(ORIGIN, ORIGIN_VALUE)
+            .extension(ConnectInfo(address))
+            .body(Body::empty())
+            .unwrap()
     }
 
     async fn response_json<T: for<'de> Deserialize<'de>>(response: Response) -> T {
@@ -1755,6 +1841,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn siwe_verify_rejects_malleable_high_s_signature() {
+        let (key, wallet) = wallet_key(17);
+        let app = router(enabled_config(), MockBackend::new(true)).unwrap();
+        let challenge = challenge_for(&app, &wallet, Some(MINT), peer(1)).await;
+        let denied = app
+            .oneshot(json_request(
+                "/siwe/verify",
+                json!({
+                    "message": challenge.message,
+                    "signature": high_s_signature(&key, &challenge.message),
+                    "mint_id": MINT,
+                }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn bearer_tamper_and_expiry_are_rejected_deterministically() {
         let now = Arc::new(AtomicU64::new(1_800_000_000));
         let backend = MockBackend::new(true);
@@ -1788,6 +1895,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn wallet_wide_and_mint_scoped_tokens_enforce_ownership_scope() {
+        const OTHER_MINT: &str = "base:8453:0xabc:8";
+
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let backend = MockBackend::new(false);
+        let (app, state) = app_and_state(enabled_config(), backend.clone(), now);
+        let (_, wallet) = wallet_key(18);
+
+        let wallet_token = state.issue_token(&wallet, None).unwrap();
+        let non_owner = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/media/{MINT}"),
+                &wallet_token,
+                peer(1),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(non_owner.status(), StatusCode::FORBIDDEN);
+        assert_eq!(backend.ownership_checks.load(Ordering::Acquire), 1);
+
+        let scoped_token = direct_token(&state, &wallet, MINT);
+        let wrong_mint = app
+            .oneshot(stream_request(
+                &format!("/media/{OTHER_MINT}"),
+                &scoped_token,
+                peer(2),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong_mint.status(), StatusCode::FORBIDDEN);
+        assert_eq!(backend.ownership_checks.load(Ordering::Acquire), 1);
+        assert_eq!(backend.fetches.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
@@ -1976,6 +2121,45 @@ mod tests {
         assert_eq!(recovered.status(), StatusCode::OK);
     }
 
+    #[tokio::test]
+    async fn concurrent_streams_share_staging_pool_larger_than_one_chunk() {
+        let mut config = enabled_config();
+        config.max_temp_staging_bytes = 8 * 1024 * 1024;
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let (app, state) = app_and_state(config, MockBackend::new(true), now);
+        let (_, wallet_a) = wallet_key(19);
+        let (_, wallet_b) = wallet_key(20);
+        let token_a = direct_token(&state, &wallet_a, MINT);
+        let token_b = direct_token(&state, &wallet_b, MINT);
+
+        let first = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/media/{MINT}"),
+                &token_a,
+                peer(1),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = app
+            .oneshot(stream_request(
+                &format!("/media/{MINT}"),
+                &token_b,
+                peer(2),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        assert_eq!(state.staged_bytes.load(Ordering::Acquire), 16);
+        drop(first);
+        assert_eq!(state.staged_bytes.load(Ordering::Acquire), 8);
+        drop(second);
+        assert_eq!(state.staged_bytes.load(Ordering::Acquire), 0);
+    }
+
     fn forwarded_challenge(wallet: &str, address: SocketAddr, forwarded: &str) -> Request<Body> {
         let mut request = json_request(
             "/siwe/challenge",
@@ -2078,6 +2262,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn invalid_media_tokens_and_health_requests_consume_ip_rate_budget() {
+        let mut media_config = enabled_config();
+        media_config.per_ip_requests_per_min = 2;
+        media_config.per_wallet_requests_per_min = 10;
+        let media_app = router(media_config, MockBackend::new(true)).unwrap();
+        for _ in 0..2 {
+            let denied = media_app
+                .clone()
+                .oneshot(stream_request(
+                    &format!("/media/{MINT}"),
+                    "invalid-token",
+                    peer(1),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        }
+        let rate_limited = media_app
+            .oneshot(stream_request(
+                &format!("/media/{MINT}"),
+                "invalid-token",
+                peer(1),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let mut health_config = enabled_config();
+        health_config.per_ip_requests_per_min = 2;
+        let health_app = router(health_config, MockBackend::new(true)).unwrap();
+        for _ in 0..2 {
+            let healthy = health_app
+                .clone()
+                .oneshot(health_request(peer(2)))
+                .await
+                .unwrap();
+            assert_eq!(healthy.status(), StatusCode::OK);
+        }
+        let rate_limited = health_app.oneshot(health_request(peer(2))).await.unwrap();
+        assert_eq!(rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]
