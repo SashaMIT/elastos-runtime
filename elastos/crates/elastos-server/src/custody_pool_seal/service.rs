@@ -579,7 +579,230 @@ pub(super) async fn check_expiry_during_part(
 
 #[cfg(test)]
 mod admission_tests {
+    use super::super::{RemoteSealOpenAuthority, StagedUpload};
     use super::*;
+
+    fn live_upload_fixture(
+        source: &PoolSessionSource,
+        storage: Arc<super::super::RemoteSealStorage>,
+        session: [u8; 16],
+        expires_at: u64,
+    ) -> Arc<LiveUpload> {
+        use elastos_protected_content_contracts::test_fixtures::{
+            node_public_key, pool_bundle, pool_descriptor, pool_did, recipient_public_key,
+            runtime_issuer, POOL_AUTHORITY_SEED,
+        };
+        use elastos_protected_content_contracts::{
+            ClearLayoutV1, ContentAccessIdV1, MintRequestV1, SealSessionAttestationV1,
+            SignedSealSessionAttestationV1,
+        };
+        use x_wing::kem::{Decapsulator as _, KeyExport as _};
+
+        let now = expires_at - 100;
+        let x_wing_public_key = |seed| {
+            x_wing::DecapsulationKey::from([seed; x_wing::DECAPSULATION_KEY_SIZE])
+                .encapsulation_key()
+                .to_bytes()
+                .into()
+        };
+        let bundle = pool_bundle(x_wing_public_key, now);
+        let descriptor: SignedPoolDescriptorAnyV1 =
+            pool_descriptor(&bundle, 2, runtime_issuer(POOL_AUTHORITY_SEED), now).into();
+        let request = SignedMintRequestV1::new(
+            MintRequestV1 {
+                pool: pool_did(),
+                epoch: bundle.epoch_identity().unwrap(),
+                minter_issuer: runtime_issuer(POOL_AUTHORITY_SEED),
+                content_access_id: ContentAccessIdV1::new(session).unwrap(),
+                clear_layout: ClearLayoutV1::Object {
+                    content_type: "application/octet-stream".into(),
+                    length: 1,
+                },
+                request_nonce: session,
+                issued_at: now,
+                expires_at,
+            },
+            [0x41; 64],
+        )
+        .unwrap();
+        let descriptor_digest = descriptor.canonical_hash().unwrap();
+        let attestation = SignedSealSessionAttestationV1::new(
+            SealSessionAttestationV1 {
+                pool: pool_did(),
+                epoch: bundle.epoch_identity().unwrap(),
+                sealer_node_public_key: node_public_key(1),
+                seal_session_id: session,
+                descriptor_digest,
+                seal_session_public_key: recipient_public_key(x_wing_public_key, session[0]),
+                mint_request_hash: request.canonical_hash().unwrap(),
+                issued_at: now,
+                expires_at,
+            },
+            [0x42; 64],
+        )
+        .unwrap();
+        let authority = RemoteSealOpenAuthority {
+            descriptor,
+            node: node_public_key(1),
+            minter: runtime_issuer(POOL_AUTHORITY_SEED),
+            publisher_did: source.endpoint_did.clone(),
+            root_path: "test-pool".into(),
+            source: source.clone(),
+        };
+        let storage_root = storage.charge_root().to_path_buf();
+        let staging = authority.staged_upload(
+            attestation,
+            Arc::clone(&storage),
+            StagedUpload::Dash,
+            0,
+            &request,
+        );
+
+        Arc::new(LiveUpload {
+            source: source.clone(),
+            session,
+            descriptor_digest,
+            expires_at,
+            storage_root,
+            opened: json!({"seal_session_id": hex::encode(session)}),
+            state: Mutex::new(UploadState {
+                staging,
+                finalized: None,
+                last_piece: None,
+            }),
+        })
+    }
+
+    #[tokio::test]
+    async fn expired_upload_stays_active_until_its_live_task_releases_it() {
+        let home = tempfile::tempdir().unwrap();
+        let data_dir = home.path();
+        crate::host_trust::write_host_trust(
+            data_dir,
+            crate::host_trust::HostTrustModeV1::WciOperated,
+            Some(1_000),
+        )
+        .unwrap();
+        let source = PoolSessionSource {
+            endpoint_did: "did:key:creator".into(),
+            local: false,
+        };
+        let expires_at = 200;
+        let expired_storage = super::super::RemoteSealStorage::reserve_for_creator(
+            data_dir,
+            &source.endpoint_did,
+            1,
+            expires_at,
+        )
+        .await
+        .unwrap();
+        let expired_spool = expired_storage.directory().to_path_buf();
+        let expired_key = Digest32::new([0x31; 32]);
+        let expired_session = [0x31; 16];
+        let live = live_upload_fixture(
+            &source,
+            Arc::clone(&expired_storage),
+            expired_session,
+            expires_at,
+        );
+
+        let active_storage = super::super::RemoteSealStorage::reserve_for_creator(
+            data_dir,
+            &source.endpoint_did,
+            1,
+            expires_at + 100,
+        )
+        .await
+        .unwrap();
+        let active_root = active_storage.charge_root().to_path_buf();
+        let active = live_upload_fixture(
+            &source,
+            Arc::clone(&active_storage),
+            [0x32; 16],
+            expires_at + 100,
+        );
+        let service = RemoteObjectSealService::default();
+        {
+            let mut uploads = service.by_request.lock().await;
+            uploads.insert(expired_key, Arc::clone(&live));
+            uploads.insert(Digest32::new([0x32; 32]), active);
+        }
+        drop(active_storage);
+
+        assert!(Arc::strong_count(&live) >= 2);
+        assert!(matches!(
+            service.session(expired_session, &source, expires_at).await,
+            Err(LOST)
+        ));
+        let active_roots = {
+            let uploads = service.by_request.lock().await;
+            let retained = uploads.get(&expired_key).unwrap();
+            assert_eq!(Arc::strong_count(retained), 2);
+            assert_eq!(uploads.len(), MAX_ACTIVE_SEALS_PER_CREATOR);
+            uploads
+                .values()
+                .map(|upload| upload.storage_root.clone())
+                .collect()
+        };
+        assert_eq!(
+            super::super::storage::garbage_collect_expired_unsealed(
+                data_dir,
+                expires_at,
+                &active_roots,
+            )
+            .unwrap(),
+            0
+        );
+        assert!(expired_spool.is_dir());
+        assert!(active_root.is_dir());
+
+        let active_for_creator = service
+            .by_request
+            .lock()
+            .await
+            .values()
+            .filter(|upload| upload.source.endpoint_did == source.endpoint_did)
+            .count();
+        assert_eq!(active_for_creator, MAX_ACTIVE_SEALS_PER_CREATOR);
+        let mut admissions = service.creator_admissions.lock().await;
+        assert_eq!(
+            check_creator_admission(
+                &mut admissions,
+                &source.endpoint_did,
+                active_for_creator,
+                expires_at,
+            ),
+            Err("creator_busy")
+        );
+        drop(admissions);
+
+        drop(live);
+        assert!(matches!(
+            service.session(expired_session, &source, expires_at).await,
+            Err(LOST)
+        ));
+        let active_roots = {
+            let uploads = service.by_request.lock().await;
+            assert!(!uploads.contains_key(&expired_key));
+            assert_eq!(uploads.len(), 1);
+            uploads
+                .values()
+                .map(|upload| upload.storage_root.clone())
+                .collect()
+        };
+        assert_eq!(
+            super::super::storage::garbage_collect_expired_unsealed(
+                data_dir,
+                expires_at,
+                &active_roots,
+            )
+            .unwrap(),
+            1
+        );
+        assert!(!expired_spool.exists());
+        assert!(active_root.is_dir());
+        drop(expired_storage);
+    }
 
     #[test]
     fn creator_admission_refuses_concurrent_and_rate_limit_overflow() {

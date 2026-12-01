@@ -768,15 +768,19 @@ mod tests {
     }
 
     #[test]
-    fn active_roots_match_the_same_directory_by_file_identity() {
+    fn active_roots_match_a_renamed_directory_by_file_identity() {
         let home = tempfile::tempdir().unwrap();
-        let metadata = fs::symlink_metadata(home.path()).unwrap();
-        let active_roots = ActiveRoots {
-            paths: BTreeSet::new(),
-            canonical: BTreeSet::new(),
-            identities: BTreeSet::from([file_identity(&metadata)]),
-        };
+        let original = home.path().join("original");
+        let moved = home.path().join("moved");
+        fs::create_dir(&original).unwrap();
+        let active_roots = ActiveRoots::new(&BTreeSet::from([original.clone()])).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        let metadata = fs::symlink_metadata(&moved).unwrap();
 
-        assert!(active_roots.contains(home.path(), &metadata).unwrap());
+        assert!(!active_roots.paths.contains(&moved));
+        assert!(!active_roots
+            .canonical
+            .contains(&fs::canonicalize(&moved).unwrap()));
+        assert!(active_roots.contains(&moved, &metadata).unwrap());
     }
 }
