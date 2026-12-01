@@ -397,7 +397,7 @@ installer_repair_existing_permissions() {
     bin_root="$(installer_physical_root "$INSTALL_DIR")" || return 1
     # Resolve storage roots only. The managed elastos entries remain literal,
     # so descriptor traversal still refuses links inside the installation.
-    installer_repair_permissions "$home_root" "${data_root%/}/elastos" "${bin_root%/}/elastos"
+    installer_repair_permissions "$home_root" "${data_root%/}/elastos" "${bin_root%/}/elastos" "$DATA_DIR"
 }
 
 installer_repair_permissions() {
@@ -410,8 +410,9 @@ import stat
 import sys
 
 
-def repair_permissions(home, data, binary):
+def repair_permissions(home, data, binary, logical_data=None):
     home, data, binary = map(os.path.abspath, (home, data, binary))
+    logical_data = data if logical_data is None else logical_data
     targets = [(os.path.dirname(binary), True, 0), (data, True, 0),
                (binary, False, 0o022),
                (os.path.join(os.path.dirname(binary), ".elastos.install.lock"), False, 0o077),
@@ -433,6 +434,9 @@ def repair_permissions(home, data, binary):
 
     def open_path(path, directory):
         if path in descriptors:
+            expected = stat.S_ISDIR if directory else stat.S_ISREG
+            if not expected(os.fstat(descriptors[path]).st_mode):
+                raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
             return descriptors[path]
         parent, name = os.path.split(path)
         parent_fd = open_path(parent, True)
@@ -467,9 +471,15 @@ def repair_permissions(home, data, binary):
             components = {}
             if manifest_fd is not None:
                 try:
-                    with os.fdopen(os.dup(manifest_fd)) as manifest:
-                        components = json.load(manifest).get("external", {})
-                except (ValueError, UnicodeError, AttributeError):
+                    limit = 4 * 1024 * 1024
+                    if os.fstat(manifest_fd).st_size > limit:
+                        raise ValueError("Component manifest exceeds the size limit")
+                    with os.fdopen(os.dup(manifest_fd), "rb") as manifest:
+                        raw_manifest = manifest.read(limit + 1)
+                    if len(raw_manifest) > limit:
+                        raise ValueError("Component manifest exceeds the size limit")
+                    components = json.loads(raw_manifest.decode("utf-8")).get("external", {})
+                except (ValueError, UnicodeError, AttributeError, RecursionError):
                     pass
             if not isinstance(components, dict):
                 components = {}
@@ -493,23 +503,39 @@ def repair_permissions(home, data, binary):
                     binary_path = info.get("binary_path") if isinstance(info, dict) else None
                     # ensure_bundle_executable_link uses only the platform row's
                     # paths, both relative and without parent traversal.
-                    safe = all(isinstance(value, str) and "\0" not in value
-                               and not os.path.isabs(value) and ".." not in value.split("/")
+                    safe = all(isinstance(value, str) and value and "\0" not in value
+                               and not os.path.isabs(value)
+                               and all(part not in ("", ".", "..") for part in value.split("/"))
                                for value in (install, binary_path))
-                    expected = os.path.normpath(os.path.join(data, install, binary_path)) if safe else data
-                    resolved = os.path.normpath(os.path.join(component_root, os.readlink(name, dir_fd=component_fd)))
+                    expected = os.path.join(data, install, binary_path) if safe else data
+                    logical_expected = os.path.join(logical_data, install, binary_path) if safe else logical_data
+                    raw = os.readlink(name, dir_fd=component_fd)
                     if (not safe or before.st_uid != os.geteuid()
                             or os.path.commonpath((data, expected)) != data
-                            or resolved != expected
+                            or not os.path.isabs(raw)
+                            or any(part in ("", ".", "..") for part in raw.split("/")[1:])
+                            or raw not in (expected, logical_expected)
+                            or os.path.realpath(logical_data) != data
                             or os.path.realpath(path) != os.path.realpath(expected)):
                         raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
                     bindings.append((component_fd, name, before, path))
-                    target_paths.add(expected)
+                    # Register every bundle directory before the descriptor walk
+                    # so each owner and mode receives the normal target checks.
+                    directory = data
+                    for part in os.path.relpath(os.path.dirname(expected), data).split("/"):
+                        directory = os.path.join(directory, part)
+                        if directory not in target_paths:
+                            targets.append((directory, True, 0o022))
+                            target_paths.add(directory)
+                    if expected not in target_paths:
+                        targets.append((expected, False, 0o022))
+                        target_paths.add(expected)
                     if open_path(expected, False) is None:
                         raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
                     path = expected
-                targets.append((path, False, 0o022))
-                target_paths.add(path)
+                if path not in target_paths:
+                    targets.append((path, False, 0o022))
+                    target_paths.add(path)
         for path, directory, refused in targets:
             if not os.path.lexists(path):
                 continue

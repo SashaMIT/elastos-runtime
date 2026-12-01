@@ -1044,6 +1044,169 @@ class PermissionRepairTests(unittest.TestCase):
                 self.assertTrue(link.is_symlink())
                 self.assertEqual((target.stat().st_ino, target.read_bytes(), os.readlink(link)), before)
 
+    def test_component_intermediate_directory_modes_and_owner(self):
+        for case in ("world", "group", "foreign"):
+            with self.subTest(case=case):
+                fixture = PermissionRepairTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                _, target, _ = fixture.component_link("*")
+                # Cover every directory strictly between data and the file.
+                for directory in (target.parent, target.parent.parent, target.parent.parent.parent):
+                    with self.subTest(directory=directory.relative_to(fixture.data)):
+                        directory.chmod(0o777 if case == "world" else 0o775)
+                        original = os.stat
+                        def foreign(name, *args, **kwargs):
+                            found = original(name, *args, **kwargs)
+                            if (str(name) == directory.name and kwargs.get("dir_fd") is not None
+                                    and os.fstat(kwargs["dir_fd"]).st_ino == directory.parent.stat().st_ino):
+                                values = list(found)
+                                values[4] = os.geteuid() + 1000
+                                return os.stat_result(values)
+                            return found
+                        with (mock.patch.object(os, "stat", side_effect=foreign) if case == "foreign" else nullcontext()):
+                            if case == "group":
+                                fixture.repair()
+                                self.assertEqual(directory.stat().st_mode & 0o777, 0o755)
+                            else:
+                                with mock.patch.object(os, "fchmod") as changes:
+                                    with self.assertRaisesRegex(ValueError, "world-writable" if case == "world" else "not owned by you"):
+                                        fixture.repair()
+                                    changes.assert_not_called()
+                        directory.chmod(0o755)
+
+    def test_component_link_text_is_literal_absolute_path(self):
+        link, target, _ = self.component_link("*")
+        existing = target.parent / "existing"
+        existing.mkdir()
+        for raw in ("../tools/helper/bin/helper", str(existing) + "/../helper",
+                    str(target.parent) + "/./helper", str(target.parent) + "//helper"):
+            with self.subTest(raw=raw):
+                link.unlink()
+                link.symlink_to(raw)
+                with mock.patch.object(os, "fchmod") as changes:
+                    with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
+                        self.repair()
+                    changes.assert_not_called()
+
+    def test_component_links_through_logical_storage_ancestor(self):
+        link, target, _ = self.component_link("*")
+        storage = self.home / "storage"
+        storage.mkdir()
+        self.data.rename(storage / "data")
+        ancestor = self.home / "logical"
+        ancestor.symlink_to(storage, target_is_directory=True)
+        logical = ancestor / "data"
+        self.data = storage / "data"
+        link = self.data / "bin/helper"
+        target = self.data / "tools/helper/bin/helper"
+        target.chmod(0o775)
+        for raw in (logical / "tools/helper/bin/helper", target):
+            with self.subTest(raw=raw):
+                link.unlink()
+                link.symlink_to(raw)
+                PERMISSIONS["repair_permissions"](str(self.home), str(self.data), str(self.binary), str(logical))
+                self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(os.readlink(link), str(raw))
+        wrong = self.home / "wrong"
+        wrong.mkdir()
+        with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
+            PERMISSIONS["repair_permissions"](str(self.home), str(self.data), str(self.binary), str(wrong))
+
+    def test_shell_preflight_passes_logical_data_dir(self):
+        # Exercise the real shell caller without downloading or starting Runtime.
+        local = self.home / ".local"
+        local.mkdir()
+        storage = self.home / "storage"
+        storage.mkdir()
+        self.data.rename(storage / "elastos")
+        (local / "share").symlink_to(storage, target_is_directory=True)
+        self.data = local / "share/elastos"
+        self.components = self.data / "components.json"
+        link, target, _ = self.component_link("*")
+        target.chmod(0o775)
+        result = subprocess.run(["/bin/bash", "-c", HELPERS + '\ninstaller_repair_existing_permissions'],
+                                env=dict(os.environ, HOME=str(self.home), DATA_DIR=str(self.data),
+                                         INSTALL_DIR=str(self.binary.parent)), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(os.readlink(link), str(target))
+
+    def test_component_manifest_paths_have_normal_segments(self):
+        link, _, manifest = self.component_link("*")
+        row = manifest["external"]["helper"]["platforms"]["*"]
+        for install, binary_path in (("", "tools/helper/bin/helper"),
+                                     (".", "tools/helper/bin/helper"),
+                                     ("tools//helper", "bin/helper"),
+                                     ("tools/./helper", "bin/helper"),
+                                     ("tools/helper/", "bin/helper"),
+                                     ("./tools/helper", "bin/helper"),
+                                     ("tools/helper/bin/helper", ""),
+                                     ("tools/helper/bin/helper", "."),
+                                     ("tools/helper", "bin//helper"),
+                                     ("tools/helper", "bin/./helper"),
+                                     ("tools/helper", "bin/helper/"),
+                                     ("tools/helper", "./bin/helper")):
+            with self.subTest(install=install, binary=binary_path):
+                row.update(install_path=install, binary_path=binary_path)
+                link.unlink()
+                link.symlink_to(os.path.normpath(os.path.join(self.data, install, binary_path)))
+                self.components.write_text(json.dumps(manifest))
+                with mock.patch.object(os, "fchmod") as changes:
+                    with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
+                        self.repair()
+                    changes.assert_not_called()
+
+    def test_cached_directory_cannot_be_component_file(self):
+        link, _, manifest = self.component_link("*")
+        row = manifest["external"]["helper"]["platforms"]["*"]
+        row.update(install_path="tools", binary_path="helper/bin")
+        link.unlink()
+        link.symlink_to(self.data / "tools/helper/bin")
+        self.components.write_text(json.dumps(manifest))
+        # Cache the directory by opening another valid component first.
+        (self.data / "bin/aaa").symlink_to(self.data / "tools/helper/bin/helper")
+        manifest["external"]["aaa"] = {"platforms": {"*": {
+            "install_path": "tools/helper", "binary_path": "bin/helper"}}}
+        self.components.write_text(json.dumps(manifest))
+        with mock.patch.object(os, "fchmod") as changes:
+            with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
+                self.repair()
+            changes.assert_not_called()
+
+    def test_component_alias_keeps_existing_private_target_policy(self):
+        link, _, manifest = self.component_link("*")
+        private = self.data / "installation/release.json"
+        private.parent.mkdir()
+        private.write_bytes(b"private release")
+        private.chmod(0o660)
+        row = manifest["external"]["helper"]["platforms"]["*"]
+        row.update(install_path="installation", binary_path="release.json")
+        link.unlink()
+        link.symlink_to(private)
+        self.components.write_text(json.dumps(manifest))
+        self.repair()
+        self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+
+    def test_component_manifest_resource_and_encoding_limits(self):
+        _, _, manifest = self.component_link("*")
+        valid = json.dumps(manifest).encode("utf-8")
+        for case, raw in (("oversized", valid + b" " * (4 * 1024 * 1024)),
+                          ("deep", b'{"external":' + b"[" * 2000 + b"0" + b"]" * 2000 + b"}"),
+                          ("utf8", valid[:-1] + b', "unused": "\xff"}')):
+            with self.subTest(case=case):
+                self.components.write_bytes(raw)
+                original = os.fdopen
+                def locale_fdopen(fd, *args, **kwargs):
+                    # A locale-dependent text reader would accept this manifest.
+                    if not args and "mode" not in kwargs:
+                        kwargs["encoding"] = "latin-1"
+                    return original(fd, *args, **kwargs)
+                with mock.patch.object(os, "fdopen", side_effect=locale_fdopen), mock.patch.object(os, "fchmod") as changes:
+                    with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
+                        self.repair()
+                    changes.assert_not_called()
+
     def test_component_bin_link_replaced_before_repair_is_refused(self):
         link, target, _ = self.component_link("*")
         original = os.open
