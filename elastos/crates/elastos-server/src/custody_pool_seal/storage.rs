@@ -458,10 +458,7 @@ fn remove_tree_no_follow(path: &Path, expected: &fs::Metadata) -> anyhow::Result
 fn remove_tree_no_follow(path: &Path, expected: &fs::Metadata) -> anyhow::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     anyhow::ensure!(
-        expected.is_dir() == metadata.is_dir()
-            && expected.is_file() == metadata.is_file()
-            && expected.file_type().is_symlink() == metadata.file_type().is_symlink()
-            && expected.len() == metadata.len(),
+        same_non_unix_file(expected, &metadata),
         "remote seal storage entry changed"
     );
     if metadata.file_type().is_symlink() || metadata.is_file() {
@@ -474,8 +471,21 @@ fn remove_tree_no_follow(path: &Path, expected: &fs::Metadata) -> anyhow::Result
         let metadata = fs::symlink_metadata(&path)?;
         remove_tree_no_follow(&path, &metadata)?;
     }
+    let metadata = fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        same_non_unix_file(expected, &metadata),
+        "remote seal storage entry changed"
+    );
     fs::remove_dir(path)?;
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn same_non_unix_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.is_dir() == right.is_dir()
+        && left.is_file() == right.is_file()
+        && left.file_type().is_symlink() == right.file_type().is_symlink()
+        && left.len() == right.len()
 }
 
 fn read_text(path: &Path, max_bytes: u64) -> anyhow::Result<Option<String>> {
@@ -755,5 +765,18 @@ mod tests {
         )
         .is_err());
         assert!(active.root.is_dir());
+    }
+
+    #[test]
+    fn active_roots_match_the_same_directory_by_file_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let metadata = fs::symlink_metadata(home.path()).unwrap();
+        let active_roots = ActiveRoots {
+            paths: BTreeSet::new(),
+            canonical: BTreeSet::new(),
+            identities: BTreeSet::from([file_identity(&metadata)]),
+        };
+
+        assert!(active_roots.contains(home.path(), &metadata).unwrap());
     }
 }
