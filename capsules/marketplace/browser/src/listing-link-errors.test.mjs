@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { parseRuntimeCustodyListings, uint256Decimal } from "./listing.js";
+import { parseRuntimeCustodyListings, runtimeListingStateCopy, uint256Decimal } from "./listing.js";
 import { createReadSlots } from "./market-access.js";
 
 const PAGE = process.env.MARKETPLACE_PAGE_UNDER_TEST || new URL("../marketplace.js", import.meta.url);
@@ -16,7 +16,10 @@ function marketListingErrorMessage() {
   assert.ok(start > 0, "marketListingErrorMessage is in marketplace.js");
   const end = source.indexOf("\n  }\n", start);
   const unreachable = source.match(/const MARKET_UNREACHABLE_COPY = ("[^"]*");/)[1];
-  return new Function(`const MARKET_UNREACHABLE_COPY = ${unreachable}; return ${source.slice(start, end + 4)}`)();
+  return new Function(
+    "runtimeListingStateCopy",
+    `const MARKET_UNREACHABLE_COPY = ${unreachable}; return ${source.slice(start, end + 4)}`,
+  )(runtimeListingStateCopy);
 }
 
 test("a link that is not a listing is told so, finally", () => {
@@ -148,7 +151,8 @@ test("successful Add reloads the real parser and Explore cards without hiding fe
     listings: [row, { ...row, mint_id: "cd".repeat(32), listing_uri: null, token_id: "0x2" }] };
   const source = readFileSync(PAGE, "utf8");
   const names = ["importListing", "readMarketListing", "requestMarketListing", "postObjectProvider",
-    "loadMediaData", "showToast", "renderExploreSections", "exploreSourceItems", "filteredMediaListings",
+    "loadMediaData", "showToast", "renderExploreSections", "exploreSplitListings", "exploreLocalSectionMarkup",
+    "exploreSourceItems", "filteredMediaListings",
     "sortExploreListings", "groupExploreListings", "exploreGroupFor", "exploreGroupId", "shelfNotice",
     "renderMediaCard", "cardStateName", "statusTag", "priceBlock", "mediaCardSubtitle",
     "cardActions", "cardSecondaryActions", "mediaActionButton", "buyStateNoteMarkup", "availabilitySummary"];

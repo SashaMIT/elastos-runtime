@@ -23,6 +23,11 @@ function emptyShelfBranch() {
 
 test("empty Explore carries the market approval note", () => {
   assert.match(emptyShelfBranch(), /marketNotice\(\)/, "the empty shelf must say the market needs approval");
+  const source = readFileSync(PAGE, "utf8");
+  const start = source.indexOf("function marketNotice()");
+  const notice = source.slice(start, source.indexOf("\n  function ", start + 1));
+  assert.match(notice, /Allow Elacity Marketplace catalog access/);
+  assert.match(notice, /open-inbox/);
 });
 
 test("the approval note is said only when the market needs approval", () => {

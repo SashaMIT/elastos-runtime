@@ -9,6 +9,8 @@ import {
   parseRuntimeCustodyListings,
   uint256Decimal,
   viewerForListing,
+  marketListingLinkFromInput,
+  runtimeListingStateCopy,
 } from "./src/listing.js";
 // The market listing contract (Runtime's `elastos.marketplace.listing/v1`)
 // and the `buy_offer` answer contract, read exactly as `src/market-listing.js`
@@ -346,7 +348,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // query, no seller -- the same shape `market-listing.js`'s own `ASSET_URI`
   // accepts, checked here before Runtime is asked anything.
   const NATIVE_PAY_TOKEN = "0x0000000000000000000000000000000000000000";
-  const MARKET_LINK_URI = /^(?:elastos|ipfs):\/\/(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 
   boot();
 
@@ -1757,6 +1758,34 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return (meta && meta.title) || listing.displayName;
   }
 
+  // While the remote market needs approval, this Home's own mints and purchases
+  // stay on Explore in a section of their own, apart from the index catalog.
+  function exploreSplitListings(listings) {
+    if (state.mediaTab !== "explore" || !state.catalogNeedsApproval) {
+      return { local: [], market: listings };
+    }
+    return {
+      local: listings.filter((listing) => !listing.catalogOnly),
+      market: listings.filter((listing) => listing.catalogOnly),
+    };
+  }
+
+  function exploreLocalSectionMarkup(localListings) {
+    if (!localListings.length) {
+      return "";
+    }
+    return `
+      <section class="section explore-local-section">
+        <div class="section-head">
+          <h2>Your items <span class="n">${localListings.length}</span></h2>
+        </div>
+        <div class="grid videos">
+          ${localListings.map(renderMediaCard).join("")}
+        </div>
+      </section>
+    `;
+  }
+
   function renderExploreSections() {
     if (state.mediaTab === "explore" && !state.catalogReady) {
       renderMarketPending();
@@ -1776,16 +1805,20 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     const sorted = sortExploreListings(listings);
+    const { local: localShelf, market: marketShelf } = exploreSplitListings(sorted);
     const counts = new Map();
     for (const listing of sorted) {
       const id = exploreGroupId(listing);
       counts.set(id, (counts.get(id) || 0) + 1);
     }
     renderExploreChips(counts, sorted.length);
-    const groups = groupExploreListings(sorted)
+    const filteredLocalShelf = state.exploreFilter === "all"
+      ? localShelf
+      : localShelf.filter((listing) => exploreGroupId(listing) === state.exploreFilter);
+    const groups = groupExploreListings(marketShelf)
       .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
-    if (!groups.length) {
-      els.storeSections.innerHTML = notice + emptyState(
+    if (!groups.length && !filteredLocalShelf.length) {
+      els.storeSections.innerHTML = notice + marketNotice() + emptyState(
         "Nothing of that kind",
         "This shelf holds nothing in the kind you picked.",
         icons.media,
@@ -1813,7 +1846,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     const arriving = state.mediaTab === "explore" && state.catalogLoading;
-    els.storeSections.innerHTML = notice + marketNotice() + groups.map((group) => `
+    const localSection = exploreLocalSectionMarkup(filteredLocalShelf);
+    els.storeSections.innerHTML = notice + marketNotice() + localSection + groups.map((group) => `
       <section class="section">
         <div class="section-head">
           <h2>${escapeHtml(group.title)} <span class="n">${group.listings.length}</span></h2>
@@ -1907,9 +1941,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     if (state.catalogNeedsApproval) {
       return `
-        <p class="store-inline-note">
-          Other people’s items need your approval. Approve “Marketplace requests the channel list” in your Inbox, then refresh.
-        </p>
+        <section class="store-catalog-approval" aria-labelledby="catalog-approval-title">
+          <h2 id="catalog-approval-title" class="store-catalog-approval-title">Allow Elacity Marketplace catalog access</h2>
+          <p class="store-catalog-approval-copy">
+            Approve Marketplace requests the channel list in your Inbox to browse items from other Homes.
+          </p>
+          <button type="button" class="btn btn-primary" data-action="open-inbox">Open Inbox</button>
+        </section>
       `;
     }
     return "";
@@ -3065,14 +3103,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (readyAt !== null) {
         throw Object.assign(new Error(finalityCopy(readyAt, Date.now())), { code, readyAt });
       }
-      throw Object.assign(new Error(marketListingErrorMessage(code)), {
-        code: code === PENDING_FINALITY_CODE ? "malformed" : code,
-      });
+      const errorCode = code === PENDING_FINALITY_CODE ? "malformed" : code;
+      throw Object.assign(new Error(marketListingErrorMessage(errorCode)), { code: errorCode });
     }
     return data;
   }
 
   function marketListingErrorMessage(code) {
+    const typed = runtimeListingStateCopy(code);
+    if (typed) {
+      return typed;
+    }
     if (code === "asset_mismatch") {
       return "That link doesn’t match this item.";
     }
@@ -3945,8 +3986,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // file inside the folder), is cut back to its folder first. Checked before
   // Runtime is asked anything.
   function marketLinkFromInput(value) {
-    const text = String(value ?? "").trim().replace(/^(ipfs:\/\/[^/]+)\/[^/]+$/, "$1");
-    return MARKET_LINK_URI.test(text) ? text : "";
+    return marketListingLinkFromInput(value);
+  }
+
+  function openInboxFromMarketplace() {
+    if (window.top === window || !homeParentOrigin) {
+      showToast("Open Marketplace from Home to open Inbox.", true);
+      return;
+    }
+    window.top.postMessage({
+      type: "home:open-target",
+      target: "inbox",
+      homeToken,
+    }, homeParentOrigin);
   }
 
   // The old import path only ever recognised `elastos://`. Both schemes name
@@ -4169,6 +4221,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
         if (action === "open-creator") {
           openApp(CREATOR_CAPSULE_ID);
+        }
+        if (action === "open-inbox") {
+          openInboxFromMarketplace();
         }
         if (action === "explore-filter") {
           state.exploreFilter = String(target.dataset.filter || "all");

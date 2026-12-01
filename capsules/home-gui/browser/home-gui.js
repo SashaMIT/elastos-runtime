@@ -76,6 +76,7 @@ import {
   configureWindowHooks,
   handleShellResize,
   openTarget,
+  closeCatalogGatedWindows,
   focusWindow,
   renewBrowserWindowAuthority,
   restoreShellSession,
@@ -746,6 +747,7 @@ export function homeGuiLauncherIsOpen() {
 export function syncHomeGuiProjection(previous, summary, options = {}) {
   shellState.currentSummary = summary;
   shellState.requestSummaryRefresh = homeGuiHostActions.requestSummaryRefresh;
+  closeCatalogGatedWindows(summary);
   applyHomeGuiUiPreferences(homeGuiUiPreferencesFromSummary(summary));
   if (options.initialize === true || options.principalChanged === true) {
     initializeShellLayout(summary);

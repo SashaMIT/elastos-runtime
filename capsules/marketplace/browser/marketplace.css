@@ -348,6 +348,34 @@ button {
   letter-spacing: 0;
 }
 
+.store-catalog-approval {
+  margin: 0 0 16px;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.store-catalog-approval-title {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.store-catalog-approval-copy {
+  margin: 0 0 12px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+  letter-spacing: 0;
+}
+
+.explore-local-section {
+  margin-bottom: 8px;
+}
+
 .app-icon {
   display: flex;
   align-items: center;

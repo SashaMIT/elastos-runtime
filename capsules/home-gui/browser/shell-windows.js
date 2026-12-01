@@ -19,6 +19,7 @@ import {
   saveShellSessionState,
   ignoreRepeatedAction,
   targetById,
+  catalogListsTarget,
   WINDOW_TOP_INSET,
   WINDOW_BOTTOM_INSET,
   pushUiPreferencesToFrameWindow,
@@ -372,6 +373,7 @@ const DOCUMENTS_PREFERENCES_TYPE =
 const OPAQUE_CAPSULE_ORIGIN = "null";
 const HOME_AGENT_TARGET_ID = "assistant";
 const MAX_SESSION_WINDOWS = 24;
+const CATALOG_GATED_TARGETS = ["custody"];
 function isSingleWindowTarget(targetId, summary = shellState.currentSummary) {
   const target = targetById(summary, targetId)
     || (targetId === "wallet-walletconnect" ? summary?.capsule_catalog?.capsules?.find(capsule => capsule.launchable && capsule.launch_target === targetId) : undefined);
@@ -1675,7 +1677,7 @@ function renderSystemErrorWindow({
 
 function renderTargetLaunchError(targetId, error) {
   // A selection refusal stays in the existing app, which owns its review feedback.
-  if (error?.selectionOnly) return;
+  if (error?.selectionOnly || error?.catalogGated) return;
   const title = shellState.currentSummary ? targetTitle(shellState.currentSummary, targetId) : targetId;
   console.error(`failed to launch ${targetId}`, error);
   renderSystemErrorWindow({
@@ -1780,8 +1782,22 @@ function launchActionKey(targetId, query) {
   return `open-target:${targetId}:${JSON.stringify(pairs)}`;
 }
 
+export function closeCatalogGatedWindows(summary = shellState.currentSummary) {
+  for (const entry of [...shellState.windows.values()]) {
+    if (CATALOG_GATED_TARGETS.includes(entry.targetId) && !catalogListsTarget(summary, entry.targetId)) {
+      closeWindow(entry.id);
+    }
+  }
+}
+
 export function openTarget(targetId, options = {}) {
   if (windowHooks?.holdHomeSetupAct?.(targetId) === true) {
+    return;
+  }
+  if (
+    CATALOG_GATED_TARGETS.includes(targetId)
+    && !catalogListsTarget(shellState.currentSummary, targetId)
+  ) {
     return;
   }
   if (targetId === HOME_AGENT_TARGET_ID || targetId === "home-agent") {
@@ -1968,6 +1984,12 @@ async function createBrowserTargetWindow(targetId, options = {}) {
   const launched = options.authorizedLaunch
     ? { ...options.authorizedLaunch }
     : await requireWindowHooks().launchTarget(targetId, launchQuery);
+  if (
+    CATALOG_GATED_TARGETS.includes(targetId)
+    && !catalogListsTarget(shellState.currentSummary, targetId)
+  ) {
+    throw Object.assign(new Error("This app is not in the catalog."), { catalogGated: true });
+  }
   launched.title = canonicalTargetTitle(launched.target, launched.title);
   if (launched.attach_kind !== "iframe") {
     throw new Error(`unsupported attach kind: ${launched.attach_kind || "unknown"}`);
