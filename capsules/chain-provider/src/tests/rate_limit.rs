@@ -13,6 +13,7 @@ const FINALIZED_HASH: &str = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 fn rate_limited_provider(rpc_url: String) -> ChainProvider {
     let mut provider = provider_with_rpc(rpc_url);
     provider.sleep = record_sleep;
+    provider.retry_jitter = |_, _| Duration::ZERO;
     provider
 }
 
@@ -36,6 +37,26 @@ fn error_code_of<T: std::fmt::Debug>(result: Result<T, Response>) -> String {
 }
 
 #[test]
+fn healthy_rpc_origins_rotate_in_round_robin_order() {
+    let provider = rate_limited_provider("http://127.0.0.1:9".to_string());
+    let sources = vec![
+        "https://one.example".to_string(),
+        "https://two.example".to_string(),
+        "https://three.example".to_string(),
+    ];
+
+    assert_eq!(provider.corroboration_order(&sources), sources);
+    assert_eq!(
+        provider.corroboration_order(&sources),
+        vec![sources[1].clone(), sources[2].clone(), sources[0].clone()]
+    );
+    assert_eq!(
+        provider.corroboration_order(&sources),
+        vec![sources[2].clone(), sources[0].clone(), sources[1].clone()]
+    );
+}
+
+#[test]
 fn evm_rpc_retries_a_rate_limited_request_until_it_succeeds() {
     let (url, counter) = spawn_scripted_rpc_server(vec![
         ScriptedReply::RateLimited(None),
@@ -50,7 +71,7 @@ fn evm_rpc_retries_a_rate_limited_request_until_it_succeeds() {
     assert_eq!(requests(&counter), 3);
     assert_eq!(
         recorded_sleeps(),
-        vec![Duration::from_millis(250), Duration::from_millis(750)]
+        vec![Duration::from_millis(250), Duration::from_millis(500)]
     );
     // A source that recovered within its retries is not cooled.
     let sources = vec![url.clone(), "http://127.0.0.1:9".to_string()];
@@ -91,20 +112,30 @@ fn evm_rpc_caps_a_long_retry_after_and_stops_after_two_retries() {
     assert_eq!(requests(&counter), 3, "at most two retries after the first");
     assert_eq!(
         recorded_sleeps(),
-        vec![Duration::from_millis(250), Duration::from_millis(750)],
+        vec![Duration::from_millis(250), Duration::from_millis(500)],
         "a Retry-After above two seconds falls back to the bounded schedule"
     );
 }
 
 #[test]
-fn evm_rpc_does_not_retry_errors_other_than_429() {
-    let (url, counter) = spawn_scripted_rpc_server(vec![ScriptedReply::Status(503)]);
+fn evm_rpc_retries_transient_http_errors_with_exponential_backoff() {
+    let (url, counter) = spawn_scripted_rpc_server(vec![
+        ScriptedReply::Status(503),
+        ScriptedReply::Status(503),
+        chain_id_reply(),
+    ]);
     let provider = rate_limited_provider(url.clone());
     assert_eq!(
-        error_code_of(provider.evm_rpc(&esc_network(&provider), "eth_chainId", json!([]))),
-        "upstream_http_error"
+        provider
+            .evm_rpc(&esc_network(&provider), "eth_chainId", json!([]))
+            .unwrap(),
+        json!("0x14")
     );
-    assert_eq!(requests(&counter), 1);
+    assert_eq!(requests(&counter), 3);
+    assert_eq!(
+        recorded_sleeps(),
+        vec![Duration::from_millis(250), Duration::from_millis(500)]
+    );
 
     let (rejecting, rejecting_counter) = spawn_scripted_rpc_server(vec![ScriptedReply::Rpc(
         "eth_chainId",
@@ -124,10 +155,95 @@ fn evm_rpc_does_not_retry_errors_other_than_429() {
         error_code_of(provider.evm_rpc(&network, "eth_chainId", json!([]))),
         "upstream_unreachable"
     );
-    assert!(recorded_sleeps().is_empty());
-    // None of these errors cools a source.
-    let sources = vec![url, network.rpc_url.clone()];
-    assert_eq!(provider.corroboration_order(&sources), sources);
+    assert_eq!(requests(&rejecting_counter), 1);
+}
+
+#[test]
+fn transient_retry_adds_bounded_injected_jitter() {
+    let (url, counter) = spawn_scripted_rpc_server(vec![
+        ScriptedReply::Status(502),
+        ScriptedReply::Status(504),
+        chain_id_reply(),
+    ]);
+    let mut provider = rate_limited_provider(url);
+    provider.retry_jitter = |_, retry| Duration::from_millis(40 + retry as u64 * 10);
+
+    provider
+        .evm_rpc(&esc_network(&provider), "eth_chainId", json!([]))
+        .unwrap();
+    assert_eq!(requests(&counter), 3);
+    assert_eq!(
+        recorded_sleeps(),
+        vec![Duration::from_millis(290), Duration::from_millis(550)]
+    );
+}
+
+#[test]
+fn transient_retry_waits_do_not_exceed_the_read_deadline() {
+    let (url, counter) = spawn_scripted_rpc_server(vec![
+        ScriptedReply::Status(502),
+        ScriptedReply::Status(503),
+        chain_id_reply(),
+    ]);
+    let mut provider = rate_limited_provider(url);
+    provider.retry_jitter = |_, retry| Duration::from_millis(40 + retry as u64 * 10);
+    let network = esc_network(&provider);
+    let deadline = RpcReadDeadline::after(Duration::from_millis(700), Duration::from_secs(5));
+
+    assert_eq!(
+        error_code_of(provider.evm_rpc_within(&network, "eth_chainId", json!([]), Some(deadline))),
+        "upstream_http_error"
+    );
+    assert_eq!(requests(&counter), 2);
+    assert_eq!(recorded_sleeps(), vec![Duration::from_millis(290)]);
+}
+
+#[test]
+fn repeated_transient_http_failures_are_cooled() {
+    let (url, counter) = spawn_scripted_rpc_server(vec![
+        ScriptedReply::Status(503),
+        ScriptedReply::Status(503),
+        ScriptedReply::Status(503),
+    ]);
+    let provider = rate_limited_provider(url.clone());
+
+    assert_eq!(
+        error_code_of(provider.evm_rpc(&esc_network(&provider), "eth_chainId", json!([]))),
+        "upstream_http_error"
+    );
+    assert_eq!(requests(&counter), 3);
+    let healthy = "https://healthy.example".to_string();
+    assert_eq!(
+        provider.corroboration_order(&[url.clone(), healthy.clone()]),
+        vec![healthy, url]
+    );
+}
+
+#[test]
+fn repeated_transport_failures_are_retried_and_cooled() {
+    let dead = "http://127.0.0.1:9".to_string();
+    let mut provider = rate_limited_provider(dead.clone());
+
+    assert_eq!(
+        error_code_of(provider.evm_rpc(&esc_network(&provider), "eth_chainId", json!([]))),
+        "upstream_unreachable"
+    );
+    assert_eq!(
+        recorded_sleeps(),
+        vec![Duration::from_millis(250), Duration::from_millis(500)]
+    );
+    let healthy = "https://healthy.example".to_string();
+    assert_eq!(
+        provider.corroboration_order(&[dead.clone(), healthy.clone()]),
+        vec![healthy.clone(), dead.clone()]
+    );
+    provider.now_unix_seconds = || RIGHTS_EVIDENCE_NOW + 60;
+    let _ = provider.corroboration_order(&[dead.clone(), healthy.clone()]);
+    assert_eq!(
+        provider.corroboration_order(&[dead.clone(), healthy.clone()]),
+        vec![dead, healthy],
+        "the recovered origin rejoins healthy round-robin order"
+    );
 }
 
 #[test]
@@ -166,7 +282,7 @@ fn evm_rpc_batch_cools_an_origin_that_stays_rate_limited() {
     assert_eq!(requests(&counter), 3);
     assert_eq!(
         recorded_sleeps(),
-        vec![Duration::from_millis(250), Duration::from_millis(750)]
+        vec![Duration::from_millis(250), Duration::from_millis(500)]
     );
     let other = "http://127.0.0.1:9".to_string();
     assert_eq!(
@@ -181,14 +297,16 @@ fn rate_limit_logs_name_the_host_only() {
     for line in [
         rate_limit_retry_log(url, 1, Duration::from_millis(250)),
         rate_limit_cooldown_log(url),
+        transient_retry_log(url, 1, Duration::from_millis(250), "transport"),
+        transient_cooldown_log(url, "http_5xx"),
     ] {
         assert!(line.contains("rpc.example.com"), "{line}");
         for leaked in ["SECRETKEY", "apikey", "abc123", "secret", "/v2", "user"] {
             assert!(!line.contains(leaked), "log leaked {leaked}: {line}");
         }
     }
-    assert!(rate_limit_retry_log(url, 2, Duration::from_millis(750)).contains("retry=2"));
-    assert!(rate_limit_retry_log(url, 2, Duration::from_millis(750)).contains("wait_ms=750"));
+    assert!(rate_limit_retry_log(url, 2, Duration::from_millis(500)).contains("retry=2"));
+    assert!(rate_limit_retry_log(url, 2, Duration::from_millis(500)).contains("wait_ms=500"));
 }
 
 fn at_finalized() -> Value {
@@ -272,11 +390,11 @@ fn a_persistently_rate_limited_source_is_cooled_and_the_read_corroborates_elsewh
     assert_eq!(requests(&limited_counter), 3);
     assert_eq!(
         recorded_sleeps(),
-        vec![Duration::from_millis(250), Duration::from_millis(750)]
+        vec![Duration::from_millis(250), Duration::from_millis(500)]
     );
     assert_eq!(
         provider.corroboration_order(&sources),
-        vec![second.clone(), third.clone(), limited.clone()],
+        vec![third.clone(), second.clone(), limited.clone()],
         "the cooled origin is asked last"
     );
 

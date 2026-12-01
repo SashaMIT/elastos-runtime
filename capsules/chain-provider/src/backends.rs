@@ -19,12 +19,12 @@ use super::*;
 /// answered and knew nothing.
 pub(super) const EVM_RPC_BATCH_MAX: usize = 3;
 
-/// How many more times a request answered HTTP 429 is sent (R47).
-const EVM_RPC_RATE_LIMIT_RETRIES: usize = 2;
-/// The waits before those retries when the source names no usable
-/// `Retry-After`.
-const EVM_RPC_RATE_LIMIT_BACKOFF: [Duration; EVM_RPC_RATE_LIMIT_RETRIES] =
-    [Duration::from_millis(250), Duration::from_millis(750)];
+/// How many more times a transient request is sent (R47).
+const EVM_RPC_TRANSIENT_RETRIES: usize = 2;
+/// Exponential waits before those retries, before bounded jitter.
+const EVM_RPC_TRANSIENT_BACKOFF: [Duration; EVM_RPC_TRANSIENT_RETRIES] =
+    [Duration::from_millis(250), Duration::from_millis(500)];
+const EVM_RPC_MAX_JITTER: Duration = Duration::from_millis(100);
 /// The longest `Retry-After` honoured; a longer one uses the backoff above.
 const EVM_RPC_RATE_LIMIT_MAX_RETRY_AFTER_SECS: u64 = 2;
 /// How long an origin that stayed rate-limited is asked last.
@@ -32,10 +32,10 @@ pub(super) const RATE_LIMITED_ORIGIN_COOLDOWN_SECS: u64 = 60;
 
 /// The wait before retry `retry` (0-based): the source's own `Retry-After`
 /// when it asks for at most two seconds, else the bounded backoff.
-fn rate_limit_wait(retry_after_secs: Option<u64>, retry: usize) -> Duration {
+fn transient_wait(retry_after_secs: Option<u64>, retry: usize, jitter: Duration) -> Duration {
     match retry_after_secs {
         Some(secs) if secs <= EVM_RPC_RATE_LIMIT_MAX_RETRY_AFTER_SECS => Duration::from_secs(secs),
-        _ => EVM_RPC_RATE_LIMIT_BACKOFF[retry],
+        _ => EVM_RPC_TRANSIENT_BACKOFF[retry] + jitter.min(EVM_RPC_MAX_JITTER),
     }
 }
 
@@ -72,15 +72,17 @@ impl RpcReadDeadline {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
-    /// The time the next request may take, or `None` once the read is over.
-    pub(super) fn next_request_timeout(&self) -> Option<Duration> {
-        let remaining = self.remaining();
+    /// The time the next request may take after reserved injected waits, or
+    /// `None` once the read is over.
+    fn next_request_timeout_after(&self, reserved: Duration) -> Option<Duration> {
+        let remaining = self.remaining().saturating_sub(reserved);
         (!remaining.is_zero()).then(|| remaining.min(self.request_timeout))
     }
 
-    /// Whether a wait of `wait` still leaves the read time to ask again.
-    fn allows_wait(&self, wait: Duration) -> bool {
-        wait < self.remaining()
+    /// Whether a wait still leaves time after waits reserved by an injected
+    /// sleeper that may not advance the monotonic clock.
+    fn allows_wait_after(&self, reserved: Duration, wait: Duration) -> bool {
+        wait < self.remaining().saturating_sub(reserved)
     }
 
     pub(super) fn passed(&self) -> bool {
@@ -112,6 +114,30 @@ pub(super) fn rate_limit_cooldown_log(rpc_url: &str) -> String {
         "chain-provider: rpc source cooled source={} reason=http_429 cooldown_secs={RATE_LIMITED_ORIGIN_COOLDOWN_SECS}",
         rpc_source_host(rpc_url),
     )
+}
+
+pub(super) fn transient_retry_log(
+    rpc_url: &str,
+    retry: usize,
+    wait: Duration,
+    reason: &str,
+) -> String {
+    format!(
+        "chain-provider: rpc source retry source={} reason={reason} retry={retry} wait_ms={}",
+        rpc_source_host(rpc_url),
+        wait.as_millis(),
+    )
+}
+
+pub(super) fn transient_cooldown_log(rpc_url: &str, reason: &str) -> String {
+    format!(
+        "chain-provider: rpc source cooled source={} reason={reason} cooldown_secs={RATE_LIMITED_ORIGIN_COOLDOWN_SECS}",
+        rpc_source_host(rpc_url),
+    )
+}
+
+fn transient_http_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
 }
 
 /// Reads a batch answer, and decides whether it is an answer at all.
@@ -182,40 +208,62 @@ impl ChainProvider {
     /// else can.
     pub(super) fn corroboration_order(&self, evidence_rpc_urls: &[String]) -> Vec<String> {
         let now = (self.now_unix_seconds)();
-        let (ready, cooled): (Vec<String>, Vec<String>) = evidence_rpc_urls
+        let mut health = self
+            .rpc_health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        health
+            .origins
+            .retain(|_, origin| now < origin.cooldown_until);
+        let (mut ready, cooled): (Vec<String>, Vec<String>) = evidence_rpc_urls
             .iter()
             .cloned()
-            .partition(|rpc_url| !self.rpc_origin_cooling(rpc_url, now));
+            .partition(|rpc_url| !health.origins.contains_key(&rpc_origin(rpc_url)));
+        if !ready.is_empty() {
+            let start = health.next_healthy_start % ready.len();
+            ready.rotate_left(start);
+            health.next_healthy_start = health.next_healthy_start.wrapping_add(1);
+        }
         ready.into_iter().chain(cooled).collect()
     }
 
-    fn rpc_origin_cooling(&self, rpc_url: &str, now: u64) -> bool {
-        let cooldowns = self
-            .rate_limited_origins
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cooldowns
-            .get(&rpc_origin(rpc_url))
-            .is_some_and(|until| now < *until)
-    }
-
-    fn cool_rpc_origin(&self, rpc_url: &str) {
-        let until = (self.now_unix_seconds)().saturating_add(RATE_LIMITED_ORIGIN_COOLDOWN_SECS);
-        self.rate_limited_origins
+    fn record_rpc_origin_healthy(&self, rpc_url: &str) {
+        self.rpc_health
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(rpc_origin(rpc_url), until);
-        eprintln!("{}", rate_limit_cooldown_log(rpc_url));
+            .origins
+            .remove(&rpc_origin(rpc_url));
     }
 
-    /// Posts one JSON-RPC payload (single or batch). A 429 is retried at most
-    /// twice (R47); an origin still answering 429 after that is cooled. Every
-    /// other outcome returns at once, exactly as before.
+    fn cool_rpc_origin(&self, rpc_url: &str, reason: &str) {
+        let until = (self.now_unix_seconds)().saturating_add(RATE_LIMITED_ORIGIN_COOLDOWN_SECS);
+        self.rpc_health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .origins
+            .insert(
+                rpc_origin(rpc_url),
+                RpcOriginHealth {
+                    cooldown_until: until,
+                },
+            );
+        let log = if reason == "http_429" {
+            rate_limit_cooldown_log(rpc_url)
+        } else {
+            transient_cooldown_log(rpc_url, reason)
+        };
+        eprintln!("{log}");
+    }
+
+    /// Posts one JSON-RPC payload (single or batch). A 429, transient gateway
+    /// status, connect failure or timeout is retried at most twice (R47); an
+    /// origin still failing after that is cooled.
     ///
     /// With a `deadline`, each attempt is bounded by the time the read has
     /// left, and a retry that would wait past it is not made: the answer is
-    /// the 429 itself, and the origin is not cooled on that shortened proof.
-    fn post_evm_rpc(
+    /// the transient answer itself, and the origin is not cooled on that
+    /// shortened proof.
+    pub(super) fn post_evm_rpc(
         &self,
         rpc_url: &str,
         payload: &Value,
@@ -223,10 +271,11 @@ impl ChainProvider {
         deadline: Option<RpcReadDeadline>,
     ) -> Result<reqwest::blocking::Response, Response> {
         let mut retry = 0;
+        let mut reserved_wait = Duration::ZERO;
         loop {
             let mut request = self.client.post(rpc_url).json(payload);
             if let Some(deadline) = deadline {
-                let Some(timeout) = deadline.next_request_timeout() else {
+                let Some(timeout) = deadline.next_request_timeout_after(reserved_wait) else {
                     return Err(Response::error(
                         "upstream_unreachable",
                         "EVM RPC read deadline passed",
@@ -234,29 +283,68 @@ impl ChainProvider {
                 };
                 request = request.timeout(timeout);
             }
-            let response = request
-                .send()
-                .map_err(|_| Response::error("upstream_unreachable", unreachable))?;
+            let response = match request.send() {
+                Ok(response) => response,
+                Err(err) => {
+                    let transient = err.is_timeout() || err.is_connect();
+                    if transient && retry < EVM_RPC_TRANSIENT_RETRIES {
+                        let wait = transient_wait(None, retry, (self.retry_jitter)(rpc_url, retry));
+                        if deadline
+                            .is_none_or(|deadline| deadline.allows_wait_after(reserved_wait, wait))
+                        {
+                            retry += 1;
+                            reserved_wait += wait;
+                            eprintln!("{}", transient_retry_log(rpc_url, retry, wait, "transport"));
+                            (self.sleep)(wait);
+                            continue;
+                        }
+                    } else if transient {
+                        self.cool_rpc_origin(rpc_url, "transport");
+                    }
+                    return Err(Response::error("upstream_unreachable", unreachable));
+                }
+            };
             let status = response.status();
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                if retry < EVM_RPC_RATE_LIMIT_RETRIES {
-                    let wait = rate_limit_wait(retry_after_secs(&response), retry);
-                    if deadline.is_none_or(|deadline| deadline.allows_wait(wait)) {
+            if transient_http_status(status) {
+                let reason = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    "http_429"
+                } else {
+                    "http_5xx"
+                };
+                if retry < EVM_RPC_TRANSIENT_RETRIES {
+                    let wait = transient_wait(
+                        retry_after_secs(&response),
+                        retry,
+                        (self.retry_jitter)(rpc_url, retry),
+                    );
+                    if deadline
+                        .is_none_or(|deadline| deadline.allows_wait_after(reserved_wait, wait))
+                    {
                         retry += 1;
-                        eprintln!("{}", rate_limit_retry_log(rpc_url, retry, wait));
+                        reserved_wait += wait;
+                        let log = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                            rate_limit_retry_log(rpc_url, retry, wait)
+                        } else {
+                            transient_retry_log(rpc_url, retry, wait, reason)
+                        };
+                        eprintln!("{log}");
                         (self.sleep)(wait);
                         continue;
                     }
                 } else {
-                    self.cool_rpc_origin(rpc_url);
+                    self.cool_rpc_origin(rpc_url, reason);
                 }
             }
             if !status.is_success() {
+                if !transient_http_status(status) {
+                    self.record_rpc_origin_healthy(rpc_url);
+                }
                 return Err(Response::error(
                     "upstream_http_error",
                     &format!("upstream returned HTTP {}", status.as_u16()),
                 ));
             }
+            self.record_rpc_origin_healthy(rpc_url);
             return Ok(response);
         }
     }

@@ -13,7 +13,7 @@ use elastos_protected_content_contracts::{
     RuntimeReleaseOperationAnyV1, WalletAddress, MAX_RIGHTS_EVIDENCE_LIFETIME_SECS,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -238,6 +238,48 @@ const RIGHTS_READ_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// would expire on its way to the custody node, so it is refused here as
 /// `rights_evidence_expired` instead.
 const RIGHTS_EVIDENCE_MIN_REMAINING_SECS: u64 = 2;
+const RIGHTS_CACHE_CAPACITY: usize = 256;
+const RIGHTS_CACHE_TTL_SECS: u64 = 15;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RightsCacheKey {
+    network_id: String,
+    chain_id: u64,
+    contract: String,
+    data: String,
+    query_kind: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct RightsCacheEntry {
+    observation: ProtectedContentRightsObservation,
+    cached_at: u64,
+}
+
+#[derive(Default)]
+struct RightsCache {
+    entries: VecDeque<(RightsCacheKey, RightsCacheEntry)>,
+}
+
+#[derive(Default)]
+struct RpcOriginHealth {
+    cooldown_until: u64,
+}
+
+#[derive(Default)]
+struct RpcHealthState {
+    origins: HashMap<String, RpcOriginHealth>,
+    next_healthy_start: usize,
+}
+
+fn deterministic_rpc_retry_jitter(rpc_url: &str, retry: usize) -> Duration {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in rpc_url.bytes().chain((retry as u64).to_le_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    Duration::from_millis(hash % 101)
+}
 
 struct ChainProvider {
     networks: Vec<ChainNetwork>,
@@ -252,9 +294,13 @@ struct ChainProvider {
     /// How a rate-limited RPC request waits before its retry. Injected, like
     /// the clock, so tests never wait.
     sleep: fn(Duration),
-    /// Origins that still answered HTTP 429 after their retries, with the
-    /// Unix second their cooldown ends. Corroborated reads ask them last.
-    rate_limited_origins: Mutex<HashMap<String, u64>>,
+    /// Bounded deterministic jitter for transient retries. Tests inject exact
+    /// values without real time or randomness.
+    retry_jitter: fn(&str, usize) -> Duration,
+    /// Per-origin cooldowns and the next healthy origin to ask first.
+    rpc_health: Mutex<RpcHealthState>,
+    /// Positive, corroborated finalized rights observations only.
+    rights_cache: Mutex<RightsCache>,
     /// The bounds of a corroborated rights read. Fields, like the clock, so
     /// tests can shorten them.
     rights_read_budget: Duration,
@@ -291,12 +337,78 @@ impl ChainProvider {
             protected_content_runtime_issuer: None,
             now_unix_seconds: now_ts,
             sleep: std::thread::sleep,
-            rate_limited_origins: Mutex::new(HashMap::new()),
+            retry_jitter: deterministic_rpc_retry_jitter,
+            rpc_health: Mutex::new(RpcHealthState::default()),
+            rights_cache: Mutex::new(RightsCache::default()),
             rights_read_budget: RIGHTS_READ_BUDGET,
             rights_read_request_timeout: RIGHTS_READ_REQUEST_TIMEOUT,
             protected_content_max_finalized_block_age_secs:
                 PROTECTED_CONTENT_KEY_RELEASE_MAX_FINALIZED_AGE_SECS,
         }
+    }
+
+    fn cached_rights_observation(
+        &self,
+        key: &RightsCacheKey,
+        now: u64,
+        operation_expires_at: u64,
+    ) -> Option<RightsCacheEntry> {
+        let mut cache = self
+            .rights_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let max_block_age = self.protected_content_max_finalized_block_age_secs;
+        cache.entries.retain(|(_, entry)| {
+            now >= entry.cached_at
+                && now.saturating_sub(entry.cached_at) <= RIGHTS_CACHE_TTL_SECS
+                && now.saturating_sub(entry.observation.finalized_block_timestamp) <= max_block_age
+                && entry
+                    .cached_at
+                    .checked_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)
+                    .is_some_and(|expires_at| {
+                        expires_at >= now.saturating_add(RIGHTS_EVIDENCE_MIN_REMAINING_SECS)
+                    })
+        });
+        if operation_expires_at < now.saturating_add(RIGHTS_EVIDENCE_MIN_REMAINING_SECS) {
+            return None;
+        }
+        cache
+            .entries
+            .iter()
+            .find_map(|(candidate, entry)| (candidate == key).then_some(*entry))
+    }
+
+    fn cache_rights_observation(
+        &self,
+        key: RightsCacheKey,
+        observation: ProtectedContentRightsObservation,
+        now: u64,
+    ) {
+        if observation.outcome != ProtectedContentRightsObservationKind::HasAccess(true)
+            || now.saturating_sub(observation.finalized_block_timestamp)
+                > self.protected_content_max_finalized_block_age_secs
+        {
+            return;
+        }
+        let mut cache = self
+            .rights_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.entries.retain(|(candidate, entry)| {
+            candidate != &key
+                && now >= entry.cached_at
+                && now.saturating_sub(entry.cached_at) <= RIGHTS_CACHE_TTL_SECS
+        });
+        if cache.entries.len() >= RIGHTS_CACHE_CAPACITY {
+            cache.entries.pop_front();
+        }
+        cache.entries.push_back((
+            key,
+            RightsCacheEntry {
+                observation,
+                cached_at: now,
+            },
+        ));
     }
 
     fn handle(&mut self, req: Request) -> Response {
@@ -645,6 +757,11 @@ impl ChainProvider {
         }
         self.protected_content_runtime_issuer = next_runtime_issuer;
         self.protected_content_max_finalized_block_age_secs = next_max_finalized_block_age;
+        self.rights_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .clear();
         Response::ok(json!({
             "provider": "chain",
             "protocol_version": "1.0",
@@ -1260,27 +1377,39 @@ impl ChainProvider {
                 }
             }
         };
-        let observation = match self.observe_protected_content_rights(
-            network,
-            &policy_source.evidence_rpc_urls,
-            policy.chain_id(),
-            ProtectedContentRightsCall {
-                contract: &method.contract,
-                data: &data,
-                expected_content_access_id: Some(&policy.content_access_id()),
-                // Evidence that authorizes releasing a content key.
-                // Irreversible once released, so it rests only on finalized
-                // state.
-                block: ProtectedContentRightsBlock::Finalized,
-            },
-        ) {
-            Ok(observation) => observation,
-            Err(response) => return response,
+        let cache_key = RightsCacheKey {
+            network_id: network.id.clone(),
+            chain_id: policy.chain_id(),
+            contract: method.contract.clone(),
+            data: data.clone(),
+            query_kind: "finalized_rights",
         };
-        let observed_at = (self.now_unix_seconds)().max(now);
+        let call = ProtectedContentRightsCall {
+            contract: &method.contract,
+            data: &data,
+            expected_content_access_id: Some(&policy.content_access_id()),
+            // Evidence that authorizes releasing a content key.
+            // Irreversible once released, so it rests only on finalized
+            // state.
+            block: ProtectedContentRightsBlock::Finalized,
+        };
+        let (observation, observation_acquired_at, cache_hit) =
+            match self.cached_rights_observation(&cache_key, now, operation_expires_at) {
+                Some(entry) => (entry.observation, entry.cached_at, true),
+                None => match self.observe_protected_content_rights(
+                    network,
+                    &policy_source.evidence_rpc_urls,
+                    policy.chain_id(),
+                    call,
+                ) {
+                    Ok(observation) => (observation, 0, false),
+                    Err(response) => return response,
+                },
+            };
+        let checked_at = (self.now_unix_seconds)().max(now);
         if let Err(err) = validate_finalized_observation_freshness(
             observation.finalized_block_timestamp,
-            observed_at,
+            checked_at,
             self.protected_content_max_finalized_block_age_secs,
             PROTECTED_CONTENT_PURCHASE_ACCESS_MAX_FUTURE_SKEW_SECS,
         ) {
@@ -1298,7 +1427,11 @@ impl ChainProvider {
         // The evidence is as old as the chain read that produced it, so it is
         // stamped when that read ends. Stamped with the clock read before the
         // read, a slow read returned evidence that had already expired.
-        let acquired_at = observed_at;
+        let acquired_at = if cache_hit {
+            observation_acquired_at
+        } else {
+            checked_at
+        };
         let expires_at = match acquired_at
             .checked_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)
             .map(|expires_at| expires_at.min(operation_expires_at))
@@ -1311,10 +1444,10 @@ impl ChainProvider {
                 )
             }
         };
-        if expires_at < acquired_at.saturating_add(RIGHTS_EVIDENCE_MIN_REMAINING_SECS) {
+        if expires_at < checked_at.saturating_add(RIGHTS_EVIDENCE_MIN_REMAINING_SECS) {
             eprintln!(
                 "chain-provider: rights evidence expired during the read operation_left_secs={}",
-                operation_expires_at.saturating_sub(acquired_at),
+                operation_expires_at.saturating_sub(checked_at),
             );
             return Response::error(
                 "rights_evidence_expired",
@@ -1349,6 +1482,9 @@ impl ChainProvider {
             Ok(hash) => hash,
             Err(err) => return Response::error("invalid_evidence", &err.to_string()),
         };
+        if !cache_hit {
+            self.cache_rights_observation(cache_key, observation, acquired_at);
+        }
         Response::ok(json!({
             "schema": "elastos.chain.protected-content-rights-evidence/v1",
             "chain_id": observation.chain_id,
@@ -4924,10 +5060,9 @@ impl ChainProvider {
         deadline: RpcReadDeadline,
     ) -> Option<ProtectedContentRightsObservationKind> {
         let response = self
-            .client
-            .post(&network.rpc_url)
-            .timeout(deadline.next_request_timeout()?)
-            .json(&json!({
+            .post_evm_rpc(
+                &network.rpc_url,
+                &json!({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "eth_call",
@@ -4938,12 +5073,11 @@ impl ChainProvider {
                         "requireCanonical": true
                     }
                 ],
-            }))
-            .send()
+                }),
+                "EVM RPC source is unreachable",
+                Some(deadline),
+            )
             .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
         let body = response.json::<Value>().ok()?;
         if let Some(error) = body.get("error") {
             return decode_protected_content_unbound_content_id(
