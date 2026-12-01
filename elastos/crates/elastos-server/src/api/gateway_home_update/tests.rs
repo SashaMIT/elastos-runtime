@@ -2680,13 +2680,14 @@ async fn update_notice_hung_close_deadline_releases_shared_worker() {
         let (_, source, key) = update_inputs(dir.path()).unwrap();
         let worker_cache = cache.clone();
         let (started, starting) = tokio::sync::oneshot::channel();
-        let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (dropped, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let (release_close, wait_close) = tokio::sync::oneshot::channel::<()>();
         let worker = tokio::spawn(async move {
             UpdateCheckCache::check_and_store(&worker_cache, key, || async move {
                 let result = crate::carrier::update_check_close_fixture(async move {
                     let _lifetime = dropped;
                     let _ = started.send(());
-                    std::future::pending::<()>().await;
+                    let _ = wait_close.await;
                 })
                 .await;
                 super::super::gateway_home_update::checked_outcome(
@@ -2702,7 +2703,21 @@ async fn update_notice_hung_close_deadline_releases_shared_worker() {
             .await
             .expect("deadline frees background waiter")
             .unwrap();
-        assert!(stopped.await.is_err());
+        assert!(
+            matches!(
+                stopped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "timed-out close must stay running instead of aborting iroh endpoint shutdown"
+        );
+        let _ = release_close.send(());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), stopped)
+                .await
+                .unwrap()
+                .is_err(),
+            "retained close task must finish and release its endpoint handle once unblocked"
+        );
         assert_eq!(
             notice_list(&app, &inbox).await,
             first,
