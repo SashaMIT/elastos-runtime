@@ -49,8 +49,6 @@ const MAX_PENDING_REGISTRATION_CHARS = 65536;
 const SESSION_REFRESH_TIMEOUT_MS = 10_000;
 let pendingRegistration = null;
 let pendingRegistrationInvalid = false;
-let pendingRegistrationMemory = null;
-let pendingRegistrationStorageBlocked = false;
 let enrollmentPurpose = "create";
 let guestRegistrationAvailable = false;
 
@@ -132,10 +130,17 @@ export async function showHomeUnlock(onUnlocked, options = {}) {
         }
       }
     } catch (error) {
-      if (pendingRegistrationInvalid) unlockMode = "invalid_saved";
-      renderUnlockMode({ registered, guestRegistrationEnabled });
-      setUnlockStatus(error.message, "error");
-      return;
+      if (pendingRegistrationInvalid) {
+        unlockMode = "invalid_saved";
+        renderUnlockMode({ registered, guestRegistrationEnabled });
+        setUnlockStatus(error.message, "error");
+        return;
+      }
+      if (!registered || status.owner_setup_pending === true) {
+        renderUnlockMode({ registered, guestRegistrationEnabled });
+        setUnlockStatus(error.message, "error");
+        return;
+      }
     }
     renderUnlockMode({ registered, guestRegistrationEnabled });
     setUnlockStatus(unlockStatusCopy(registered, guestRegistrationEnabled), "muted");
@@ -624,18 +629,11 @@ function validatePendingRegistration(pending) {
 }
 
 function readPendingRegistration() {
-  let raw = null;
+  let raw;
   try {
     raw = window.sessionStorage.getItem(PENDING_REGISTRATION_KEY);
   } catch (_) {
-    pendingRegistrationStorageBlocked = true;
-    if (pendingRegistrationMemory) {
-      return validatePendingRegistration(JSON.parse(JSON.stringify(pendingRegistrationMemory)));
-    }
-    return null;
-  }
-  if (raw === null && pendingRegistrationMemory) {
-    return validatePendingRegistration(JSON.parse(JSON.stringify(pendingRegistrationMemory)));
+    throw new Error("Home cannot read setup retry data. Check browser storage and try again.");
   }
   if (raw === null) return null;
   if (typeof raw !== "string" || raw.length > MAX_PENDING_REGISTRATION_CHARS) {
@@ -653,25 +651,21 @@ function readPendingRegistration() {
 
 function savePendingRegistration(pending) {
   validatePendingRegistration(pending);
-  pendingRegistrationMemory = JSON.parse(JSON.stringify(pending));
   const raw = JSON.stringify(pending);
   if (raw.length > MAX_PENDING_REGISTRATION_CHARS) throw new Error("Home setup retry data is too large.");
   try {
     window.sessionStorage.setItem(PENDING_REGISTRATION_KEY, raw);
   } catch (_) {
-    pendingRegistrationStorageBlocked = true;
+    throw new Error("Home cannot save setup retry data. Check browser storage and retry this attempt.");
   }
 }
 
 function clearPendingRegistration() {
-  pendingRegistrationMemory = null;
   try {
     window.sessionStorage.removeItem(PENDING_REGISTRATION_KEY);
   } catch (_) {
-    if (!pendingRegistrationStorageBlocked) {
-      setUnlockStatus("Home cannot clear setup retry data. Check browser storage and try again.", "error");
-      return false;
-    }
+    setUnlockStatus("Home cannot clear setup retry data. Check browser storage and try again.", "error");
+    return false;
   }
   pendingRegistration = null;
   pendingRegistrationInvalid = false;
@@ -987,9 +981,9 @@ async function runPasskeyCreate() {
       || ![response.principal_id, response.session_id, response.home_token].every(value => boundedString(value, 32768))) {
       throw new Error("Home setup returned an invalid completion.");
     }
-    clearPendingRegistration();
-    pendingRegistration = null;
-    pendingRegistrationMemory = null;
+    if (!clearPendingRegistration()) {
+      throw new Error("Home cannot clear setup retry data. Check browser storage and retry.");
+    }
     setHomeAuthorityToken(response?.home_token, response);
     if (pending.intent.purpose === "recover") {
       recoverySession = response;

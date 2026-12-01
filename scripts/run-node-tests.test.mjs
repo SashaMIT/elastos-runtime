@@ -186,9 +186,14 @@ test('runner limits simultaneous files so Browser processes have a fixed memory 
 test("runner --bail stops after the first failed file and names its failure", t => {
   const directory = mkdtempSync(join(tmpdir(), "node-runner-bail-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const later = join(directory, "later.mjs");
+  // Keep both files in the same temp directory with explicit order prefixes so
+  // Node's lexicographical test file sort always runs fail.mjs before later.mjs,
+  // even when the checkout lives under a path that sorts after tmpdir() (e.g. /work/src vs /tmp).
+  const firstFail = join(directory, "01-fail.mjs");
+  writeFileSync(firstFail, readFileSync(join(fixtures, "fail.mjs"), "utf8"));
+  const later = join(directory, "02-later.mjs");
   writeFileSync(later, `import test from 'node:test';test('later file', async () => { await new Promise(r => setTimeout(r, 2000)); console.log('LATER FILE RAN'); });`);
-  const run = (...flags) => spawnSync(process.execPath, [join(scripts, "run-node-tests.mjs"), ...flags, join(fixtures, "fail.mjs"), later], {
+  const run = (...flags) => spawnSync(process.execPath, [join(scripts, "run-node-tests.mjs"), ...flags, firstFail, later], {
     env, encoding: "utf8", timeout: 30_000,
   });
   const bailed = run("--bail");

@@ -3280,7 +3280,7 @@ async function onRecoveryDownload(options = {}) {
       if (recoveryStatusSnapshot) {
         setRecoveryStatus(recoveryStatusSnapshot);
       }
-      showRecoveryNote("Recovery Kit download was cancelled.", "muted");
+      showRecoveryNote("Recovery Kit save was cancelled.", "muted");
     } else {
       if (recoveryStatusSnapshot) {
         setRecoveryStatus(recoveryStatusSnapshot);

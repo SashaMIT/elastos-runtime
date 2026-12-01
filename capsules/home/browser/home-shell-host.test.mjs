@@ -7,7 +7,7 @@ const source = readFileSync(new URL("./home-shell-host.js", import.meta.url), "u
 const exportSource = source
   .slice(
     source.indexOf("export function passkeyStepUpResultErrorPayload"),
-    source.indexOf("function hasExactMessageKeys"),
+    source.indexOf("function isBoundedStepUpRequest"),
   )
   .replace("export function passkeyStepUpResultErrorPayload", "function passkeyStepUpResultErrorPayload");
 const passkeyStepUpResultErrorPayload = vm.runInContext(

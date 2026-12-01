@@ -479,8 +479,10 @@ for (const stage of ["before-begin", "after-create"]) {
   await home.show();
   home.element("#home-enrollment-recover").checked = true;
   home.element("#home-enrollment-recover").emit("change");
-  assert.equal(home.element("#home-recovery-file").clicked, 1);
+  assert.equal(home.element("#home-recovery-file").clicked, undefined);
+  assert.equal(home.element("#home-unlock-primary").textContent, "Choose Recovery Kit");
   await home.api.runPasskeyCreate();
+  assert.equal(home.element("#home-recovery-file").clicked, 1);
   assert.equal(f.creates(), 0, "file cancellation started a passkey");
   await home.selectKit({ schema: "wrong" });
   await home.api.runPasskeyCreate();
@@ -534,7 +536,7 @@ for (const stage of ["before-begin", "after-create"]) {
   const f = fixture({ purpose: "recover" }), home = f.reload();
   await home.show(); await home.choose();
   f.afterCreate(() => { const error = Error("Passkey cancelled"); error.name = "NotAllowedError"; throw error; });
-  await assert.rejects(home.api.runPasskeyCreate(), { name: "NotAllowedError", message: "Passkey cancelled" });
+  await assert.rejects(home.api.runPasskeyCreate(), /Passkey check was cancelled/);
   assert.equal(home.element("#home-unlock-primary").textContent, "Choose Recovery Kit");
   assert.equal(f.requests.filter(r => r.path === "/api/auth/recovery/full-import").length, 0);
   assert.equal(home.opened(), null);

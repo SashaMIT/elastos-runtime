@@ -579,7 +579,7 @@ test("plainUnlockErrorMessage replaces raw WebAuthn spec URLs on cancel", async 
   assert.equal(scrubbed.tone, "muted");
 });
 
-test("showHomeUnlock does not throw when sessionStorage read is blocked", async () => {
+test("showHomeUnlock lets returning sign-in proceed cleanly when sessionStorage read is blocked", async () => {
   const { showHomeUnlock } = await import("./shell-auth.js?v=home-wallpaper-20261030b");
   window.sessionStorage = {
     getItem() { throw new Error("blocked"); },
@@ -588,6 +588,7 @@ test("showHomeUnlock does not throw when sessionStorage read is blocked", async 
   };
   routes["/api/auth/passkey/status"] = () => ({ body: { registered: true } });
   await assert.doesNotReject(() => showHomeUnlock(() => {}));
+  assert.equal(element("#home-unlock-status").textContent, "");
 });
 
 test("opening Home keeps wallet identities out of browser storage", async () => {
@@ -599,20 +600,16 @@ test("opening Home keeps wallet identities out of browser storage", async () => 
  } finally {delete globalThis.localStorage;}
 });
 
-test("registration completion uses clearPendingRegistration and clears in-memory pending setup", async () => {
+test("registration completion uses fail-closed clearPendingRegistration", async () => {
   const key = "elastos.home.pending-registration/v1";
   const pending = savedRegistration();
   const storage = new Map([[key, JSON.stringify(pending)]]);
   let removeThrows = false;
-  let storageBlocked = false;
   window.sessionStorage = {
     getItem: (name) => storage.get(name) ?? null,
     setItem: (name, value) => storage.set(name, value),
     removeItem: (name) => {
-      if (removeThrows) {
-        storageBlocked = true;
-        throw new Error("blocked");
-      }
+      if (removeThrows) throw new Error("blocked");
       storage.delete(name);
     },
   };
@@ -620,17 +617,16 @@ test("registration completion uses clearPendingRegistration and clears in-memory
   await showHomeUnlock(() => {});
   assert.equal(element("#home-unlock-title").textContent, "Resume setup");
   removeThrows = true;
-  assert.equal(clearPendingRegistration(), true);
-  assert.equal(storageBlocked, true);
-  storageBlocked = false;
+  assert.equal(clearPendingRegistration(), false);
+  assert.match(element("#home-unlock-status").textContent, /cannot clear/);
+  assert.equal(storage.has(key), true);
   removeThrows = false;
-  storage.set(key, JSON.stringify(pending));
-  await showHomeUnlock(() => {});
-  assert.equal(element("#home-unlock-title").textContent, "Resume setup");
+  assert.equal(clearPendingRegistration(), true);
+  assert.equal(storage.has(key), false);
   const source = await import("node:fs").then((fs) =>
     fs.readFileSync(new URL("./shell-auth.js", import.meta.url), "utf8"),
   );
-  assert.match(source, /clearPendingRegistration\(\);\s*\n\s*pendingRegistration = null;\s*\n\s*pendingRegistrationMemory = null;/);
+  assert.match(source, /if \(!clearPendingRegistration\(\)\) \{\s*\n\s*throw new Error\("Home cannot clear setup retry data\. Check browser storage and retry\."\);/);
 });
 
 test("Change name / Start over on an unregistered Home returns to first-time setup", async () => {

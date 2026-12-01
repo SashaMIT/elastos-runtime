@@ -2713,6 +2713,13 @@ function libraryCreatorHandoffQuery(query) {
   return true;
 }
 
+function hasExactMessageKeys(message, expectedKeys) {
+  const actual = Object.keys(message).sort();
+  const expected = [...expectedKeys].sort();
+  return actual.length === expected.length
+    && actual.every((key, index) => key === expected[index]);
+}
+
 export function passkeyStepUpResultErrorPayload(error) {
   const name = error instanceof Error ? String(error.name || "") : "";
   const message = error instanceof Error ? String(error.message || "") : String(error || "");
@@ -2722,13 +2729,6 @@ export function passkeyStepUpResultErrorPayload(error) {
     return { error: "Passkey verification was cancelled." };
   }
   return { error: message || "Passkey verification failed." };
-}
-
-function hasExactMessageKeys(message, expectedKeys) {
-  const actual = Object.keys(message).sort();
-  const expected = [...expectedKeys].sort();
-  return actual.length === expected.length
-    && actual.every((key, index) => key === expected[index]);
 }
 
 function isBoundedStepUpRequest(request) {
