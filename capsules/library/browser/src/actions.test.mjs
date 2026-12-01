@@ -274,6 +274,9 @@ test("Creator handoff URI accepts spaces in file and folder names", () => {
     true,
   );
   assert.equal(creatorHandoffUriWithinBounds("localhost://home/../secret"), false);
+  assert.equal(creatorHandoffUriWithinBounds("localhost://home/file\tname.mp4"), false);
+  assert.equal(creatorHandoffUriWithinBounds("localhost://home/file\rname.mp4"), false);
+  assert.equal(creatorHandoffUriWithinBounds("localhost://home/file\nname.mp4"), false);
   assert.equal(
     buildCreatorHandoffQuery({
       uri: "localhost://home/Documents/My Video.mp4",

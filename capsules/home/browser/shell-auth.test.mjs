@@ -124,6 +124,7 @@ const settle = async () => {
 const {
   addAccountPasskey,
   bindHomeUnlock,
+  clearPendingRegistration,
   recoveryImportIncompleteMessage,
   profileReadinessActionTarget,
   showHomeUnlock,
@@ -596,4 +597,67 @@ test("opening Home keeps wallet identities out of browser storage", async () => 
   routes['/api/auth/passkey/status']=()=>({body:{registered:true}});
   await showHomeUnlock(()=>{});assert.deepEqual([...values.keys()],[]);
  } finally {delete globalThis.localStorage;}
+});
+
+test("registration completion uses clearPendingRegistration and clears in-memory pending setup", async () => {
+  const key = "elastos.home.pending-registration/v1";
+  const pending = savedRegistration();
+  const storage = new Map([[key, JSON.stringify(pending)]]);
+  let removeThrows = false;
+  let storageBlocked = false;
+  window.sessionStorage = {
+    getItem: (name) => storage.get(name) ?? null,
+    setItem: (name, value) => storage.set(name, value),
+    removeItem: (name) => {
+      if (removeThrows) {
+        storageBlocked = true;
+        throw new Error("blocked");
+      }
+      storage.delete(name);
+    },
+  };
+  routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
+  await showHomeUnlock(() => {});
+  assert.equal(element("#home-unlock-title").textContent, "Resume setup");
+  removeThrows = true;
+  assert.equal(clearPendingRegistration(), true);
+  assert.equal(storageBlocked, true);
+  storageBlocked = false;
+  removeThrows = false;
+  storage.set(key, JSON.stringify(pending));
+  await showHomeUnlock(() => {});
+  assert.equal(element("#home-unlock-title").textContent, "Resume setup");
+  const source = await import("node:fs").then((fs) =>
+    fs.readFileSync(new URL("./shell-auth.js", import.meta.url), "utf8"),
+  );
+  assert.match(source, /clearPendingRegistration\(\);\s*\n\s*pendingRegistration = null;\s*\n\s*pendingRegistrationMemory = null;/);
+});
+
+test("Change name / Start over on an unregistered Home returns to first-time setup", async () => {
+  const source = await import("node:fs").then((fs) =>
+    fs.readFileSync(new URL("./shell-auth.js", import.meta.url), "utf8"),
+  );
+  const dismiss = source.slice(
+    source.indexOf("function dismissPendingSetup"),
+    source.indexOf("function renderEnrollmentChoice"),
+  );
+  assert.match(dismiss, /showHomeUnlock\(unlockCallback\)/);
+  assert.doesNotMatch(dismiss, /renderUnlockMode\(\{ registered: true/);
+
+  const key = "elastos.home.pending-registration/v1";
+  const pending = { ...savedRegistration(), ceremony_id: null, response: null };
+  const storage = new Map([[key, JSON.stringify(pending)]]);
+  window.sessionStorage = {
+    getItem: (name) => storage.get(name) ?? null,
+    setItem: (name, value) => storage.set(name, value),
+    removeItem: (name) => storage.delete(name),
+  };
+  routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: true } });
+  await showHomeUnlock(() => {});
+  clearPendingRegistration();
+  routes["/api/auth/passkey/status"] = () => ({ body: { registered: false, guest_registration_enabled: false } });
+  await showHomeUnlock(() => {});
+  assert.equal(element("#home-unlock-title").textContent, "Set up Home");
+  assert.equal(element("#home-unlock-primary").textContent, "Create admin passkey");
+  assert.equal(element("#home-unlock-name").hidden, false);
 });

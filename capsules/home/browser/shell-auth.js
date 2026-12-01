@@ -691,9 +691,7 @@ function dismissPendingSetup() {
   }
   if (!pendingRegistration || pendingRegistration.response) return;
   if (!clearPendingRegistration()) return;
-  enrollmentPurpose = "create";
-  unlockMode = guestRegistrationAvailable ? "create_guest" : "create";
-  renderUnlockMode({ registered: true, guestRegistrationEnabled: guestRegistrationAvailable });
+  void showHomeUnlock(unlockCallback).catch(reportUnlockError);
   setUnlockStatus("You can change your display name and start again.", "muted");
 }
 
@@ -989,9 +987,9 @@ async function runPasskeyCreate() {
       || ![response.principal_id, response.session_id, response.home_token].every(value => boundedString(value, 32768))) {
       throw new Error("Home setup returned an invalid completion.");
     }
-    try { window.sessionStorage.removeItem(PENDING_REGISTRATION_KEY); }
-    catch (_) { throw new Error("Home cannot clear setup retry data. Check browser storage and retry."); }
+    clearPendingRegistration();
     pendingRegistration = null;
+    pendingRegistrationMemory = null;
     setHomeAuthorityToken(response?.home_token, response);
     if (pending.intent.purpose === "recover") {
       recoverySession = response;
@@ -1225,7 +1223,7 @@ function plainUnlockErrorMessage(error) {
   return { message, tone: "error" };
 }
 
-export { plainUnlockErrorMessage };
+export { plainUnlockErrorMessage, clearPendingRegistration };
 
 function setButtonsDisabled(disabled) {
   if (unlockPerson) {

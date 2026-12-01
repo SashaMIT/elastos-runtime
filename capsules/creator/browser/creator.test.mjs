@@ -27,6 +27,9 @@ import {
   creatorPublicErrorMessage,
   copyTextToClipboard,
   libraryHandoffFromQueryObject,
+  libraryHandoffApplyPlan,
+  LIBRARY_HANDOFF_BUSY_MESSAGE,
+  collectUnfinishedProtectionFolderUris,
   mergeUnfinishedProtectionAnswers,
   awaitHomeOpenTargetAck,
   creatorSystemSecurityOpenMessage,
@@ -1375,6 +1378,11 @@ test("the stage list includes public_metadata between publish and assemble", () 
   assert.match(readCreatorSource(), /\["analyze", "transcode", "encrypt", "publish", "public_metadata", "assemble"\]/);
 });
 
+test("Creator boot does not call recovery status with the app launch token", () => {
+  const source = readFileSync(new URL("./creator.js", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /\/api\/auth\/recovery\/status/);
+});
+
 test("boot still offers unfinished mints when gated", () => {
   const source = readCreatorSource();
   const start = source.indexOf("  function boot() {");
@@ -1481,6 +1489,47 @@ test("Creator handoff URI accepts Library paths with spaces", () => {
     creatorHandoffUriWithinBounds("localhost://principal/My Clips/Summer 2026.mp4"),
     true,
   );
+  assert.equal(creatorHandoffUriWithinBounds("localhost://principal/file\tname.mp4"), false);
+  assert.equal(creatorHandoffUriWithinBounds("localhost://principal/file\rname.mp4"), false);
+  assert.equal(creatorHandoffUriWithinBounds("localhost://principal/file\nname.mp4"), false);
+});
+
+test("libraryHandoffApplyPlan refuses during publish and resets after listed", () => {
+  assert.deepEqual(libraryHandoffApplyPlan({ submitting: true, listed: false }), {
+    action: "refuse",
+    message: LIBRARY_HANDOFF_BUSY_MESSAGE,
+  });
+  assert.deepEqual(libraryHandoffApplyPlan({ submitting: false, listed: true }), {
+    action: "reset",
+  });
+  assert.deepEqual(libraryHandoffApplyPlan({ submitting: false, listed: false }), {
+    action: "apply",
+  });
+});
+
+test("collectUnfinishedProtectionFolderUris discovers nested Library folders", async () => {
+  const roots = [{ uri: "localhost://home" }];
+  const listed = new Set();
+  const folders = await collectUnfinishedProtectionFolderUris(roots, async (uri) => {
+    listed.add(uri);
+    if (uri === "localhost://home") {
+      return {
+        objects: [
+          { kind: "directory", uri: "localhost://home/Videos" },
+        ],
+      };
+    }
+    if (uri === "localhost://home/Videos") {
+      return {
+        objects: [
+          { kind: "directory", uri: "localhost://home/Videos/My Clips" },
+        ],
+      };
+    }
+    return { objects: [] };
+  });
+  assert.ok(folders.includes("localhost://home/Videos/My Clips"));
+  assert.ok(listed.has("localhost://home/Videos"));
 });
 
 test("libraryHandoffFromQueryObject parses shell navigate queries", () => {

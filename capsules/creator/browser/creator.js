@@ -145,7 +145,7 @@ export const RECOVERY_BUNDLE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-bundl
 const MINT_ID_HEX_RE = /^[0-9a-f]{64}$/;
 const LOCALHOST_LIBRARY_URI_PREFIX = "localhost://";
 const LOCALHOST_LIBRARY_URI_MAX_LEN = 512;
-const LOCALHOST_HANDOFF_CONTROL_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u009F]/;
+const LOCALHOST_HANDOFF_CONTROL_CHARS = /[\x00-\x1F\x7F\u009F]/;
 const LISTING_URI_RE = /^(?:elastos|ipfs):\/\//i;
 
 /** Total Library handoff URI length including the `localhost://` prefix (max 512). */
@@ -196,6 +196,63 @@ export function mergeUnfinishedProtectionAnswers(answers) {
     }
   }
   return { unfinished };
+}
+
+const UNFINISHED_FOLDER_MAX_DEPTH = 3;
+const UNFINISHED_FOLDER_MAX_DIRS = 32;
+
+function libraryListObjectIsDirectory(object) {
+  return object && object.kind === "directory";
+}
+
+/** Discover Library folder URIs for unfinished-protection scans (bounded BFS). */
+export async function collectUnfinishedProtectionFolderUris(roots, listFolder) {
+  const folders = new Set();
+  const queue = [];
+  let listedDirs = 0;
+
+  for (const root of roots || []) {
+    const uri = typeof root === "string" ? root : root?.uri;
+    if (!uri) continue;
+    const trimmed = String(uri).replace(/\/+$/, "");
+    folders.add(trimmed);
+    folders.add(`${trimmed}/Creator`);
+    queue.push({ uri: trimmed, depth: 0 });
+  }
+
+  while (queue.length > 0 && listedDirs < UNFINISHED_FOLDER_MAX_DIRS) {
+    const { uri, depth } = queue.shift();
+    if (depth >= UNFINISHED_FOLDER_MAX_DEPTH) continue;
+    listedDirs += 1;
+    let data;
+    try {
+      data = await listFolder(uri);
+    } catch {
+      continue;
+    }
+    const objects = Array.isArray(data?.objects) ? data.objects : [];
+    for (const object of objects) {
+      if (!libraryListObjectIsDirectory(object) || !object.uri) continue;
+      const child = String(object.uri).replace(/\/+$/, "");
+      if (folders.has(child)) continue;
+      folders.add(child);
+      queue.push({ uri: child, depth: depth + 1 });
+    }
+  }
+  return [...folders];
+}
+
+export const LIBRARY_HANDOFF_BUSY_MESSAGE =
+  "Finish the current publish before opening another file.";
+
+export function libraryHandoffApplyPlan({ submitting, listed }) {
+  if (submitting) {
+    return { action: "refuse", message: LIBRARY_HANDOFF_BUSY_MESSAGE };
+  }
+  if (listed) {
+    return { action: "reset" };
+  }
+  return { action: "apply" };
 }
 
 /** Copy text in the browser, with a hidden-field fallback. */
@@ -1749,16 +1806,8 @@ function bootCreatorApp() {
   }
 
   async function refreshRecoveryConfigured() {
-    if (!homeToken) return;
-    try {
-      const response = await fetch("/api/auth/recovery/status", {
-        headers: { "x-elastos-home-token": homeToken, accept: "application/json" },
-      });
-      const body = await response.json().catch(() => ({}));
-      recoveryConfigured = response.ok && body?.recovery_configured === true;
-    } catch {
-      recoveryConfigured = false;
-    }
+    // Creator launch tokens cannot read Home recovery status; the nudge stays dismissible without a 403 probe.
+    recoveryConfigured = false;
   }
 
   function handleCreatorShellNavigate(event) {
@@ -1804,8 +1853,16 @@ function bootCreatorApp() {
   }
 
   function applyLibraryHandoff(entry) {
-    if (!entry || listed) {
+    if (!entry) {
       return;
+    }
+    const plan = libraryHandoffApplyPlan({ submitting, listed });
+    if (plan.action === "refuse") {
+      setStatus(plan.message, "err");
+      return;
+    }
+    if (plan.action === "reset") {
+      resetForAnotherFile();
     }
     finalityPending = false;
     libraryHandoffRevision = String(entry.revision || "").trim();
@@ -1882,15 +1939,12 @@ function bootCreatorApp() {
   // way, so a new mint of those files simply proceeds.
   async function offerUnfinished() {
     const roots = await providerApi("roots", {});
-    const folders = new Set();
-    for (const root of roots.roots || []) {
-      if (!root?.uri) continue;
-      const trimmed = String(root.uri).replace(/\/+$/, "");
-      folders.add(trimmed);
-      folders.add(`${trimmed}/Creator`);
-    }
+    const folders = await collectUnfinishedProtectionFolderUris(
+      roots.roots || [],
+      (uri) => providerApi("list", { uri }).catch(() => null),
+    );
     const answers = await Promise.all(
-      [...folders].map((uri) => providerApi("unfinished_protections", { uri }).catch(() => null)),
+      folders.map((uri) => providerApi("unfinished_protections", { uri }).catch(() => null)),
     );
     const answer = mergeUnfinishedProtectionAnswers(answers.filter(Boolean));
     await channelsReady;

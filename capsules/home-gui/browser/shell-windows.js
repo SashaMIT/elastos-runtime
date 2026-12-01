@@ -1433,10 +1433,23 @@ function postPeopleNavigate(entry, query) {
   frame.contentWindow.postMessage({ type: "elastos.people.navigate/v1", homeToken, query }, "*");
 }
 
+function creatorNavigateFrameReady(entry, frame) {
+  return Boolean(
+    entry
+    && shellState.windows.get(entry.id) === entry
+    && entry.targetId === "creator"
+    && frame
+    && frame.dataset.route
+    && String(frame.dataset.route).includes("/apps/creator/")
+    && frame.contentWindow,
+  );
+}
+
 function postCreatorNavigate(entry, query) {
   const frame = entry.node.querySelector(".window-frame");
-  const homeToken = browserLaunchAuthority(frame?.dataset.route)?.homeToken;
-  if (!homeToken || !frame?.contentWindow) return false;
+  if (!creatorNavigateFrameReady(entry, frame)) return false;
+  const homeToken = browserLaunchAuthority(frame.dataset.route)?.homeToken;
+  if (!homeToken) return false;
   frame.contentWindow.postMessage({
     type: "elastos.creator.navigate/v1",
     homeToken,

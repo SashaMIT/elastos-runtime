@@ -2173,10 +2173,7 @@ window.addEventListener("message", (event) => {
     };
     requestPasskeyStepUp(context.homeToken, operation, request)
       .then((stepUpToken) => reply({ stepUpToken }))
-      .catch((error) => reply({
-        error: error instanceof Error ? error.message : "Passkey verification failed.",
-        errorName: error instanceof Error ? String(error.name || "") : "",
-      }));
+      .catch((error) => reply(passkeyStepUpResultErrorPayload(error)));
     return;
   }
   if (data.type === "elastos.home.passkey-add.request/v1") {
@@ -2680,7 +2677,7 @@ function creatorHandoffUriWithinBoundsForHost(uri) {
   if (!uri.startsWith(prefix)) {
     return false;
   }
-  if (/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u009F]/.test(uri)) {
+  if (/[\x00-\x1F\x7F\u009F]/.test(uri)) {
     return false;
   }
   const path = uri.slice(prefix.length);
@@ -2714,6 +2711,17 @@ function libraryCreatorHandoffQuery(query) {
     return false;
   }
   return true;
+}
+
+export function passkeyStepUpResultErrorPayload(error) {
+  const name = error instanceof Error ? String(error.name || "") : "";
+  const message = error instanceof Error ? String(error.message || "") : String(error || "");
+  if (name === "NotAllowedError" || name === "AbortError"
+    || /cancelled|canceled|not allowed/i.test(message)
+    || message.includes("w3.org") || message.includes("webauthn")) {
+    return { error: "Passkey verification was cancelled." };
+  }
+  return { error: message || "Passkey verification failed." };
 }
 
 function hasExactMessageKeys(message, expectedKeys) {

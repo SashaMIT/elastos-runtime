@@ -3283,6 +3283,11 @@ async function onRecoveryDownload(options = {}) {
       }
     } else {
       showRecoveryNote(publicSystemError(error, "Recovery action could not be completed."), "error");
+      if (recoveryStatusSnapshot) {
+        setRecoveryStatus(recoveryStatusSnapshot);
+      } else {
+        setRecoveryStatus("Error", "error");
+      }
     }
     setRecoveryButton("Download Recovery Kit", false);
     return false;
@@ -4707,9 +4712,7 @@ function requestHomePasskeyStepUp(homeToken, parentOrigin, operation, request) {
       const stepUpToken = readText(result.stepUpToken);
       const expectedKeys = stepUpToken
         ? ["type", "requestId", "stepUpToken"]
-        : result && Object.hasOwn(result, "errorName")
-          ? ["type", "requestId", "error", "errorName"]
-          : ["type", "requestId", "error"];
+        : ["type", "requestId", "error"];
       if (!hasExactKeys(result, expectedKeys)) {
         reject(new Error("Passkey verification returned an invalid result."));
         return;
@@ -4718,9 +4721,10 @@ function requestHomePasskeyStepUp(homeToken, parentOrigin, operation, request) {
         resolve(stepUpToken);
         return;
       }
-      const errorName = readText(result.errorName);
       const error = new Error(readText(result.error) || "Passkey verification failed.");
-      if (errorName) error.name = errorName;
+      if (/Passkey verification was cancelled/i.test(error.message)) {
+        error.name = "AbortError";
+      }
       reject(error);
     };
     window.addEventListener("message", onResult);

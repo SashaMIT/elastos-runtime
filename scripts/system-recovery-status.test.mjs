@@ -171,3 +171,12 @@ test("full Recovery Kit import sends a fresh passkey approval bound to the exact
   assert(JSON.stringify(approvals[0]).length < 1024, "large encrypted kits use a compact approval intent");
   assert.equal(JSON.parse(posts[0].body).package.ciphertext.length, 128 * 1024);
 });
+
+test("recovery download restores status after a non-cancel failure", () => {
+  const fragment = source.slice(
+    source.indexOf("async function onRecoveryDownload("),
+    source.indexOf("async function onRecoveryImport("),
+  );
+  assert.match(fragment, /recoveryStatusSnapshot/);
+  assert.match(fragment, /setRecoveryStatus\("Error", "error"\)/);
+});
