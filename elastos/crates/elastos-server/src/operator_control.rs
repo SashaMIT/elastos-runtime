@@ -1213,6 +1213,46 @@ async fn attach_shell_token(
     Ok(response.token)
 }
 
+/// Query only daemons whose coordinates belong to the selected Home.
+pub(crate) async fn probe_local_custody_share(data_dir: &Path, node_key: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return false;
+    };
+    for path in [
+        crate::runtime_control::gateway_runtime_coord_path(data_dir),
+        data_dir.join("runtime-coords.json"),
+        crate::runtime_control::home_runtime_coord_path(data_dir),
+    ] {
+        let Some(coords) = crate::runtime_control::read_private_runtime_coords(&path) else {
+            continue;
+        };
+        let Ok(token) = attach_shell_token(&client, &coords).await else {
+            continue;
+        };
+        let response = client
+            .get(format!(
+                "{}/api/custody/local-share/{node_key}",
+                coords.api_url
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await;
+        let _ = client
+            .post(format!("{}/api/auth/detach", coords.api_url))
+            .bearer_auth(token)
+            .send()
+            .await;
+        if response.is_ok_and(|r| r.status() == reqwest::StatusCode::NO_CONTENT) {
+            return true;
+        }
+    }
+    false
+}
+
 async fn fetch_runtime_version(client: &reqwest::Client, api_url: &str) -> Option<String> {
     client
         .get(format!("{}/api/health", api_url))

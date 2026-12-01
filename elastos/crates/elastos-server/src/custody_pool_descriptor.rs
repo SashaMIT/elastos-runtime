@@ -394,11 +394,12 @@ pub(crate) fn stage_owner_rollover(
     build_composition: impl FnOnce() -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<RolloverPreparedV1> {
     let _guard = lock()?;
-    let Some(SignedPoolDescriptorAnyV1::V3(previous)) = load_owner_descriptor(data_dir)? else {
-        return Err(crate::custody_pool_setup::CustodyRefusal::new("no_pool").into());
-    };
     let active = installed_composition(data_dir, now)?
         .ok_or_else(|| crate::custody_pool_setup::CustodyRefusal::new("no_pool"))?;
+    let previous = match load_owner_descriptor(data_dir)? {
+        Some(SignedPoolDescriptorAnyV1::V3(previous)) => previous,
+        stored => owner_descriptor_for_composition(data_dir, &active, stored, now)?,
+    };
     anyhow::ensure!(
         previous.statement().epochs().contains(&active.bundle),
         "the active custody composition is missing from the current descriptor"
@@ -425,6 +426,9 @@ pub(crate) fn stage_owner_rollover(
         "staged custody composition exceeds its limit"
     );
     let composition = parse_owner_composition(&bytes, now)?;
+    if previous.statement().epochs().contains(&composition.bundle) {
+        return Err(duplicate_epoch_refusal().into());
+    }
     let stored = SignedPoolDescriptorAnyV1::from(previous.clone());
     let candidate = build_descriptor(
         data_dir,
@@ -660,6 +664,16 @@ pub(crate) fn owner_descriptor(
         return Ok(None);
     };
     let stored = load_owner_descriptor(data_dir)?;
+    owner_descriptor_for_composition(data_dir, &composition, stored, now).map(Some)
+}
+
+/// Caller holds the descriptor lock.
+fn owner_descriptor_for_composition(
+    data_dir: &Path,
+    composition: &InstalledComposition,
+    stored: Option<SignedPoolDescriptorAnyV1>,
+    now: u64,
+) -> anyhow::Result<SignedPoolDescriptorV3> {
     let (serve, mint) = match &stored {
         Some(stored) => (*stored.serve_policy(), stored.mint_policy().clone()),
         None => (
@@ -674,7 +688,7 @@ pub(crate) fn owner_descriptor(
             MintPolicyV1::owner_default(own_runtime_issuer(data_dir)?),
         ),
     };
-    sign_descriptor(data_dir, &composition, stored, serve, mint, now).map(Some)
+    sign_descriptor(data_dir, composition, stored, serve, mint, now)
 }
 
 /// Sets the pool's policies and re-signs the descriptor at the next
@@ -733,6 +747,13 @@ fn sign_descriptor(
     Ok(descriptor)
 }
 
+fn duplicate_epoch_refusal() -> crate::custody_pool_setup::CustodyRefusal {
+    crate::custody_pool_setup::CustodyRefusal::with_detail(
+        "duplicate_epoch",
+        "To renew this pool, rotate at least one node's custody key or replace a committee node.",
+    )
+}
+
 /// Sign and verify a candidate before publishing it as the owner's head.
 fn build_descriptor(
     data_dir: &Path,
@@ -756,10 +777,9 @@ fn build_descriptor(
     if !epochs.contains(&composition.bundle) {
         let active_epoch = composition.bundle.epoch_identity()?;
         for kept in &epochs {
-            anyhow::ensure!(
-                kept.epoch_identity()? != active_epoch,
-                "the installed custody composition would replace a kept epoch bundle"
-            );
+            if kept.epoch_identity()? == active_epoch {
+                return Err(duplicate_epoch_refusal().into());
+            }
         }
         epochs.push(composition.bundle.clone());
     }

@@ -274,6 +274,39 @@ async fn custody_fetch_maps_bad_address() {
 }
 
 #[tokio::test]
+async fn rollover_prepare_accepts_evergreen_only_on_a_wci_home() {
+    let fixture = custody_fixture();
+    let mut slots = three_remote_slots();
+    crate::custody_pool_setup::create_signing_key(&fixture.data_dir).unwrap();
+    let (status, installed) = install_pool(&fixture, &slots).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    let prepare = |slots: Value| {
+        custody_call(
+            &fixture.app,
+            &fixture.token,
+            "POST",
+            "/api/apps/custody/pool/rollover/prepare",
+            Some(json!({"slots": slots, "term_days": 65535, "operation_id": "01".repeat(16)})),
+        )
+    };
+    let (status, refused) = prepare(slots.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["code"], "bad_term");
+    crate::host_trust::seed_wci_host_for_test(&fixture.data_dir);
+    let (status, refused) = prepare(slots.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refused["code"], "duplicate_epoch");
+    assert!(refused["detail"]
+        .as_str()
+        .unwrap()
+        .contains("rotate at least one node"));
+    slots[2] = json!({"card": labelled_card("Dave", "Rome", CUSTODY_ONLY)});
+    let (status, staged) = prepare(slots).await;
+    assert_eq!(status, StatusCode::OK, "{staged}");
+    assert!(staged["proposal_base64"].is_string());
+}
+
+#[tokio::test]
 async fn custody_install_requires_step_up() {
     let fixture = custody_fixture();
     let (status, _) = custody_call(

@@ -246,6 +246,8 @@ struct RecoveryKitMaterialImport {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FullRecoveryBundleExportRequest {
+    #[serde(default)]
+    pub profile_display_name: Option<String>,
     pub schema: String,
     pub principal_id: String,
     pub localhost_root: String,
@@ -485,6 +487,16 @@ pub async fn full_recovery_bundle_export(
     headers: HeaderMap,
     Json(input): Json<FullRecoveryBundleExportRequest>,
 ) -> Response {
+    if let Some(name) = &input.profile_display_name {
+        if let Err(error) = crate::collaboration_profile_authority::clean_profile_display_name(name)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid Profile name: {error}"),
+            )
+                .into_response();
+        }
+    }
     match full_recovery_bundle_export_inner(&state, &headers, input).await {
         Ok(value) => Json(value).into_response(),
         Err(err) => principal_root_migration_required_response(&err)
@@ -2166,12 +2178,15 @@ fn full_recovery_bundle_establish_kit(
     input: &FullRecoveryBundleExportRequest,
     now: u64,
 ) -> anyhow::Result<RecoveryKitV1> {
-    let intent = serde_json::json!({
+    let mut intent = serde_json::json!({
         "principal_id": input.principal_id,
         "localhost_root": input.localhost_root,
         "label": input.label,
         "download_password": input.download_password,
     });
+    if let Some(name) = &input.profile_display_name {
+        intent["profile_display_name"] = json!(name);
+    }
     // The approval is validated and consumed before the scan, so a scan of
     // any length cannot outlive it. A refusal after this point costs one
     // more passkey approval: nothing was written yet, and the used approval
@@ -2268,6 +2283,16 @@ async fn full_recovery_bundle_export_inner(
     let now = crate::auth::now_ts();
     let kit =
         full_recovery_bundle_establish_kit(state, &launch, &context, &principal, &input, now)?;
+    if let Some(name) = &input.profile_display_name {
+        crate::collaboration_profile_authority::ensure_initial_profile_authority(
+            &state.data_dir,
+            &principal.principal_id,
+            &principal.localhost_root,
+            &principal.proof_binding_id,
+            name,
+            now,
+        )?;
+    }
     let wallet_recovery_set = export_managed_recovery_set(state, &wallet_authority).await?;
     let wallet_recovery_keys = full_bundle_wallet_recovery_keys(wallet_recovery_set)?;
     let wallet_recovery_key_count = wallet_recovery_keys.len();
@@ -5730,6 +5755,7 @@ mod tests {
             &state,
             &home_token_headers(&owner.system_token),
             FullRecoveryBundleExportRequest {
+                profile_display_name: None,
                 schema: FULL_RECOVERY_BUNDLE_EXPORT_REQUEST_SCHEMA.to_string(),
                 principal_id: owner.principal_id,
                 localhost_root: owner.localhost_root,

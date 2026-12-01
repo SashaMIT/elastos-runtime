@@ -33,6 +33,58 @@ fn runtime_custody_creator_approval_policy() -> RuntimeCustodyCreatorApprovalPol
         .unwrap_or_default()
 }
 
+/// The watcher and Creator serialize on the Library source lock. Keep one
+/// acknowledgement for the originating launch after Library records a listing.
+/// A new attempt, another launch, or a later replay sees the journal's normal
+/// duplicate result. Losing this display-only state on restart is harmless.
+pub(crate) fn creator_publish_continuation_completed(
+    mint_id: Digest32,
+    authority: &RuntimeWalletAuthority,
+    new_attempt: bool,
+) -> bool {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    struct Completion {
+        mint: Digest32,
+        launch: String,
+        at: Instant,
+    }
+    static COMPLETIONS: Mutex<VecDeque<Completion>> = Mutex::new(VecDeque::new());
+    let mut completed = COMPLETIONS.lock().unwrap_or_else(|err| err.into_inner());
+    let now = Instant::now();
+    // Creator polls every three seconds. Allow a delayed poll without making
+    // an old publication appear fresh after the creator has left the page.
+    while completed
+        .front()
+        .is_some_and(|c| now.duration_since(c.at) > Duration::from_secs(60))
+    {
+        completed.pop_front();
+    }
+    let launch = authority.verified_context().launch_id();
+    let prior = completed
+        .iter()
+        .position(|c| c.mint == mint_id && c.launch == launch);
+    if let Some(index) = prior {
+        completed.remove(index);
+    }
+    if runtime_custody_creator_approval_policy()
+        == RuntimeCustodyCreatorApprovalPolicy::ExistingAuthorizationOnly
+    {
+        if completed.len() == 1024 {
+            completed.pop_front();
+        }
+        completed.push_back(Completion {
+            mint: mint_id,
+            launch: launch.to_owned(),
+            at: now,
+        });
+        return false;
+    }
+    prior.is_some() && !new_attempt
+}
+
 fn runtime_custody_creator_may_issue_approval(reissue: bool) -> bool {
     reissue
         && runtime_custody_creator_approval_policy()

@@ -1660,40 +1660,30 @@ async fn setup_server_infrastructure_impl(
         );
         }
 
-        if let Some(path) = crate::find_installed_provider_binary("custody-provider") {
-            if let Err(e) = verify_provider_binary("custody-provider", &path) {
-                tracing::warn!(
-                    "Skipping custody-provider due to verification failure: {}",
-                    e
-                );
-            } else {
-                match elastos_server::protected_content_runtime::start_custody_provider_at_boot(
-                &provider_registry,
-                &path,
-                &data_dir,
-            )
-            .await
-            {
-                Ok(elastos_server::protected_content_runtime::CustodyProviderStartup::Registered) => {
-                    tracing::info!("custody-provider registered on the Runtime-only custody target");
+        let custody_binary =
+            crate::find_installed_provider_binary("custody-provider").filter(|path| {
+                match verify_provider_binary("custody-provider", path) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(%error, "Skipping unverified custody-provider");
+                        false
+                    }
                 }
-                Ok(elastos_server::protected_content_runtime::CustodyProviderStartup::NotProvisioned) => {
-                    tracing::info!(
-                        "custody-provider not started: this Home holds no custody root yet; it starts when a pool creates one"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to register inactive Runtime-only custody provider: {}",
-                        e
-                    );
-                }
+            });
+        match elastos_server::protected_content_runtime::start_custody_provider_at_boot(
+            &provider_registry,
+            custody_binary.as_deref(),
+            &data_dir,
+        )
+        .await
+        {
+            Ok(elastos_server::protected_content_runtime::CustodyProviderStartup::Registered) => {
+                tracing::info!("custody-provider registered on the Runtime-only custody target")
             }
-            }
-        } else {
-            tracing::warn!(
-            "custody-provider binary is not installed; the inactive Runtime custody route will be unavailable"
-        );
+            Ok(
+                elastos_server::protected_content_runtime::CustodyProviderStartup::NotProvisioned,
+            ) => tracing::debug!("This Home has no local custody share to start"),
+            Err(error) => tracing::warn!(%error, "Failed to start custody services"),
         }
     }
 

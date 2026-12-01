@@ -2644,13 +2644,21 @@ async fn library_publish(
                 "object": object,
             }),
         )?;
+        let mut security = record.content_security;
+        if crate::api::gateway::creator_publish_continuation_completed(
+            facts.mint_id,
+            authority,
+            loaded.new_attempt,
+        ) {
+            security["settled_before_this_request"] = json!(false);
+        }
         return Ok(json!({
             "object": object,
             "uri": format!("elastos://{}", record.cid),
             "cid": record.cid,
             "receipt": record.receipt,
             "availability": record.availability,
-            "content_security": record.content_security,
+            "content_security": security,
             "listing_uri": record.listing_uri,
             "published_at": record.published_at,
         }));

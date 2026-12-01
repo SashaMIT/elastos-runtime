@@ -606,10 +606,7 @@ pub(super) async fn custody_rollover_prepare(
         Ok(body) => body,
         Err(rejection) => return custody_bad_request(rejection),
     };
-    let Some(term_days) = u16::try_from(input.term_days)
-        .ok()
-        .filter(|days| POOL_TERM_DAYS.contains(days))
-    else {
+    let Ok(term_days) = u16::try_from(input.term_days) else {
         return custody_refusal_response("bad_term", None);
     };
     let Some(operation_id) = rollover_operation_id(&input.operation_id) else {
@@ -708,6 +705,16 @@ pub(super) async fn custody_pool_install(
     let write = custody_consent::lock_custody_writes().await;
     match custody_pool_setup::install(&state.data_dir, &cards, term_days).await {
         Ok(installed) => {
+            if let Some(registry) = &state.provider_registry {
+                if let Err(error) = crate::custody_pool_service::register_custody_pool_service(
+                    registry,
+                    &state.data_dir,
+                )
+                .await
+                {
+                    tracing::warn!(%error, "Failed to register the newly installed custody pool");
+                }
+            }
             record_pool_notices(&state, &launch.context);
             drop(write);
             if let Ok(messages) = custody_messages(&state) {

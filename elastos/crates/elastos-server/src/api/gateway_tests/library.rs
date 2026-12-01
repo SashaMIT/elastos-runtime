@@ -8300,15 +8300,13 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
         runtime_custody_creator_test_input(&authority.principal_id, &uri, 0x82, &wallet_account_id);
     let facts = seed_completed_runtime_custody_mint(dir.path(), &input);
     let mint_id = facts.mint_id;
-    let replay_content_cid = facts.content_cid.clone();
-    let replay_content_id = facts.content_id.clone();
 
     let pending = runtime_custody_publish_creator_tail_for_test(
         &state,
         &runtime_authority,
         registry.clone(),
         input.clone(),
-        facts,
+        recovery_facts(&facts),
     )
     .await
     .unwrap_err();
@@ -8329,30 +8327,20 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
     let replay_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let replay_authority =
         runtime_wallet_authority_for_app_token(dir.path(), LIBRARY_CAPSULE_ID, &replay_token);
-    let replay_facts = crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts {
-        content_cid: replay_content_cid.clone(),
-        mint_id,
-        content_id: replay_content_id.clone(),
-        display_name: "protected-tail.mp4".to_string(),
-        availability: json!({"status": "local_pinned"}),
-        receipt: json!({"schema": "elastos.content.availability.receipt/v1"}),
-        content_security: json!({"mode": "runtime_custody"}),
-        listing_uri: None,
-        capsule_uri: None,
-    };
     set_mock_runtime_listing_publish_failure(true);
     let publish_error = runtime_custody_publish_creator_tail_for_test(
         &state,
         &replay_authority,
         registry.clone(),
         input.clone(),
-        replay_facts,
+        recovery_facts(&facts),
     )
     .await
     .unwrap_err();
-    assert!(publish_error
-        .to_string()
-        .contains("mock protected content listing publish failed"));
+    assert!(
+        format!("{publish_error:#}").contains("mock protected content listing publish failed"),
+        "{publish_error:#}"
+    );
     assert!(
         crate::protected_content_runtime::load_runtime_custody_listing(dir.path(), mint_id)
             .unwrap()
@@ -8362,23 +8350,12 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
     let replay_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let replay_authority =
         runtime_wallet_authority_for_app_token(dir.path(), LIBRARY_CAPSULE_ID, &replay_token);
-    let replay_facts = crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts {
-        content_cid: replay_content_cid.clone(),
-        mint_id,
-        content_id: replay_content_id.clone(),
-        display_name: "protected-tail.mp4".to_string(),
-        availability: json!({"status": "local_pinned"}),
-        receipt: json!({"schema": "elastos.content.availability.receipt/v1"}),
-        content_security: json!({"mode": "runtime_custody"}),
-        listing_uri: None,
-        capsule_uri: None,
-    };
     let ok = runtime_custody_publish_creator_tail_for_test(
         &state,
         &replay_authority,
         registry.clone(),
         input.clone(),
-        replay_facts,
+        recovery_facts(&facts),
     )
     .await
     .unwrap();
@@ -8419,8 +8396,8 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
         crate::protected_content_runtime::load_runtime_custody_listing(dir.path(), mint_id)
             .unwrap()
             .unwrap();
-    assert_eq!(listing.package.content_cid, replay_content_cid);
-    assert_eq!(listing.package.content_id, replay_content_id);
+    assert_eq!(listing.package.content_cid, facts.content_cid);
+    assert_eq!(listing.package.content_id, facts.content_id);
     assert_eq!(listing.package.display_name, "protected-tail.mp4");
     assert_eq!(listing.package.quantity, "0x2");
     assert_eq!(
@@ -8456,7 +8433,7 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
     );
     assert_eq!(
         listing_publish["availability_requirements"],
-        json!({"min_replicas": 1, "require_live_multi_peer_proof": false})
+        json!({"min_replicas": 3, "require_live_multi_peer_proof": true})
     );
     assert_eq!(
         listing_publish["links"],
@@ -8469,23 +8446,12 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
     let replay_again_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let replay_again_authority =
         runtime_wallet_authority_for_app_token(dir.path(), LIBRARY_CAPSULE_ID, &replay_again_token);
-    let replay_again_facts = crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts {
-        content_cid: replay_content_cid,
-        mint_id,
-        content_id: replay_content_id,
-        display_name: "protected-tail.mp4".to_string(),
-        availability: json!({"status": "local_pinned"}),
-        receipt: json!({"schema": "elastos.content.availability.receipt/v1"}),
-        content_security: json!({"mode": "runtime_custody"}),
-        listing_uri: None,
-        capsule_uri: None,
-    };
     let replay = runtime_custody_publish_creator_tail_for_test(
         &state,
         &replay_again_authority,
         registry,
         input,
-        replay_again_facts,
+        facts,
     )
     .await
     .unwrap();
@@ -10791,6 +10757,21 @@ async fn test_creator_finality_watcher_and_foreground_resume_share_library_sourc
     let (foreground_status, foreground) = foreground.await.unwrap();
     assert_eq!(foreground_status, StatusCode::OK, "{foreground}");
     assert_eq!(foreground["status"], "ok", "{foreground}");
+    assert_ne!(
+        foreground["data"]["content_security"]["settled_before_this_request"], true,
+        "the foreground poll belongs to the publish the watcher just completed"
+    );
+    let (_, replay) = post_library(
+        app,
+        &creator_token,
+        "publish",
+        json!({"uri": uri, "protection": {"mode": "runtime_custody_resume"}}),
+    )
+    .await;
+    assert_eq!(
+        replay["data"]["content_security"]["settled_before_this_request"],
+        true
+    );
     assert_eq!(mock_chain_broadcast_count(&signed_transaction), 1);
     assert!(
         crate::library::listing_publication_recorded(

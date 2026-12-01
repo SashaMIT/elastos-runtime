@@ -129,13 +129,12 @@ impl std::fmt::Display for CustodyRefusal {
 impl std::error::Error for CustodyRefusal {}
 
 pub(crate) const HOST_INIT_FIX: &str =
-    "elastos custody host init --wci-operated --max-storage-bytes <BYTES>";
-pub(crate) const CUSTODY_PROVIDER_FIX: &str = "elastos setup --with custody-provider";
-pub(crate) const DECRYPT_PROVIDER_FIX: &str =
-    "elastos setup --with protected-content-decrypt-provider";
-pub(crate) const CONTENT_STORAGE_FIX: &str = "elastos setup --with kubo,ipfs-provider";
+    "custody host init --wci-operated --max-storage-bytes <BYTES>";
+pub(crate) const CUSTODY_PROVIDER_FIX: &str = "setup --with custody-provider";
+pub(crate) const DECRYPT_PROVIDER_FIX: &str = "setup --with protected-content-decrypt-provider";
+pub(crate) const CONTENT_STORAGE_FIX: &str = "setup --with kubo,ipfs-provider";
 pub(crate) const SERVED_POOLS_FIX: &str =
-    "Approve a custody pool request in Custody > Hosting to create the served-pools entry and content.replica grant.";
+    "Open Inbox on this Home and approve the pool hosting request.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct PreflightCheck {
@@ -146,7 +145,7 @@ pub(crate) struct PreflightCheck {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) fix: Option<&'static str>,
+    pub(crate) fix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -160,7 +159,7 @@ impl CustodyPreflight {
         self.checks.iter().find(|check| !check.passed).map(|check| {
             let mut refusal = CustodyRefusal::new(check.code.unwrap_or("preflight_failed"));
             refusal.detail.clone_from(&check.detail);
-            refusal.fix = check.fix.map(str::to_string);
+            refusal.fix.clone_from(&check.fix);
             refusal
         })
     }
@@ -180,14 +179,23 @@ fn refused(
     id: &'static str,
     code: &'static str,
     detail: Option<String>,
-    fix: &'static str,
+    fix: impl Into<String>,
 ) -> PreflightCheck {
     PreflightCheck {
         id,
         passed: false,
         code: Some(code),
         detail,
-        fix: Some(fix),
+        fix: Some(fix.into()),
+    }
+}
+
+fn local_fix(data_dir: &Path, command: &str) -> String {
+    if data_dir == crate::sources::default_data_dir() {
+        format!("elastos {command}")
+    } else {
+        let path = crate::install_transaction::shell_quote_path(data_dir);
+        format!("elastos --data-dir {path} {command}")
     }
 }
 
@@ -224,7 +232,7 @@ fn host_configuration_preflight(data_dir: &Path) -> CustodyPreflight {
                 "host_trust",
                 crate::host_trust::HOST_TRUST_REQUIRED,
                 None,
-                HOST_INIT_FIX,
+                local_fix(data_dir, HOST_INIT_FIX),
             )
         },
     );
@@ -236,7 +244,7 @@ fn host_configuration_preflight(data_dir: &Path) -> CustodyPreflight {
                 "storage_max",
                 crate::host_trust::HOST_STORAGE_MAX_UNSET,
                 None,
-                HOST_INIT_FIX,
+                local_fix(data_dir, HOST_INIT_FIX),
             )
         },
     );
@@ -255,7 +263,7 @@ pub(crate) fn ensure_host_configuration(data_dir: &Path) -> anyhow::Result<()> {
     if !crate::host_trust::host_trusted(data_dir) {
         return Err(CustodyRefusal::with_fix(
             crate::host_trust::HOST_TRUST_REQUIRED,
-            HOST_INIT_FIX,
+            local_fix(data_dir, HOST_INIT_FIX),
         )
         .into());
     }
@@ -276,7 +284,7 @@ pub(crate) fn local_preflight(data_dir: &Path) -> CustodyPreflight {
             "custody_provider",
             "custody_provider_missing",
             custody_detail,
-            CUSTODY_PROVIDER_FIX,
+            local_fix(data_dir, CUSTODY_PROVIDER_FIX),
         )
     });
     let (decrypt_ready, decrypt_detail) =
@@ -288,7 +296,7 @@ pub(crate) fn local_preflight(data_dir: &Path) -> CustodyPreflight {
             "decrypt_provider",
             "decrypt_provider_missing",
             decrypt_detail,
-            DECRYPT_PROVIDER_FIX,
+            local_fix(data_dir, DECRYPT_PROVIDER_FIX),
         )
     });
 
@@ -301,7 +309,7 @@ pub(crate) fn local_preflight(data_dir: &Path) -> CustodyPreflight {
             "content_storage",
             "content_storage_missing",
             kubo_detail.or(ipfs_detail),
-            CONTENT_STORAGE_FIX,
+            local_fix(data_dir, CONTENT_STORAGE_FIX),
         )
     });
 
@@ -351,7 +359,7 @@ pub(crate) fn peer_preflight(peer: &OperatorPeer) -> CustodyPreflight {
             "custody_provider",
             "custody_provider_missing",
             None,
-            CUSTODY_PROVIDER_FIX,
+            "Ask this peer's operator to advertise both the custody and chain roles on its node card.",
         )
     }];
     checks.push(if has("ipfs") {
@@ -361,7 +369,7 @@ pub(crate) fn peer_preflight(peer: &OperatorPeer) -> CustodyPreflight {
             "content_storage",
             "content_storage_missing",
             None,
-            CONTENT_STORAGE_FIX,
+            "Ask this peer's operator to advertise the ipfs role on its node card.",
         )
     });
     CustodyPreflight {
@@ -1780,15 +1788,26 @@ pub(crate) async fn pool_health(
             detail: Some(detail.to_string()),
         };
         let Some(did) = node.peer_did.clone() else {
-            let local = read_local_node_or_warn(data_dir);
-            members.push(if local_node_running(local.as_ref(), registry).await {
+            let dir = data_dir.to_path_buf();
+            let key = node.node_public_key_hex.clone();
+            let share = node.share;
+            let in_daemon = registry.is_some();
+            probes.spawn(async move {
+                let online = if in_daemon {
+                    local_share_online(&dir, &key).await
+                } else {
+                    crate::operator_control::probe_local_custody_share(&dir, &key).await
+                };
+                let (state, detail) = if online {
+                    (MemberState::Online, None)
+                } else {
+                    (MemberState::NotAnswering, Some("not_running".into()))
+                };
                 MemberHealthView {
-                    share: node.share,
-                    state: MemberState::Online,
-                    detail: None,
+                    share,
+                    state,
+                    detail,
                 }
-            } else {
-                unhealthy(MemberState::NotAnswering, "not_running")
             });
             continue;
         };
@@ -2098,12 +2117,14 @@ pub(crate) async fn register_local_custody_provider(
     }
 }
 
-/// This Home's node is serving in the running Runtime.
-async fn local_node_running(
-    node: Option<&LocalNode>,
-    registry: Option<&Arc<ProviderRegistry>>,
-) -> bool {
-    node.is_some() && custody_provider_ready(registry).await
+/// Ask the provider which node keys are loaded. A saved node card survives a stopped share.
+pub(crate) async fn local_share_online(data_dir: &Path, node_key: &str) -> bool {
+    if !crate::host_trust::host_trusted(data_dir) {
+        return false;
+    }
+    let status = crate::protected_content_runtime::custody_provider_root_statuses(data_dir);
+    matches!(tokio::time::timeout(HEALTH_PROBE_WAIT, status).await, Ok(Some(roots))
+        if roots.iter().any(|root| root.configured && root.node_public_key.as_deref() == Some(node_key)))
 }
 
 /// This Home's custody provider is serving in the running Runtime.
@@ -3857,42 +3878,50 @@ pub(crate) mod tests {
     #[test]
     fn local_preflight_orders_structured_refusals_and_fix_hints() {
         let dir = safe_ancestor_tempdir();
-        let data_dir = dir.path().join("data");
+        let data_dir = dir.path().join("operator's home");
         owner_only_dir(&data_dir);
 
+        let prefix = format!(
+            "elastos --data-dir '{}/operator'\\''s home' ",
+            dir.path().display()
+        );
+        let host = format!("{prefix}custody host init --wci-operated --max-storage-bytes <BYTES>");
+        let custody = format!("{prefix}setup --with custody-provider");
+        let decrypt = format!("{prefix}setup --with protected-content-decrypt-provider");
+        let storage = format!("{prefix}setup --with kubo,ipfs-provider");
         let report = local_preflight(&data_dir);
         assert!(!report.ready);
         assert_eq!(
             report
                 .checks
                 .iter()
-                .map(|check| (check.id, check.code, check.fix))
+                .map(|check| (check.id, check.code, check.fix.as_deref()))
                 .collect::<Vec<_>>(),
             [
                 (
                     "host_trust",
                     Some("host_trust_required"),
-                    Some(HOST_INIT_FIX)
+                    Some(host.as_str())
                 ),
                 (
                     "storage_max",
                     Some("storage_max_unset"),
-                    Some(HOST_INIT_FIX)
+                    Some(host.as_str())
                 ),
                 (
                     "custody_provider",
                     Some("custody_provider_missing"),
-                    Some(CUSTODY_PROVIDER_FIX)
+                    Some(custody.as_str())
                 ),
                 (
                     "decrypt_provider",
                     Some("decrypt_provider_missing"),
-                    Some(DECRYPT_PROVIDER_FIX)
+                    Some(decrypt.as_str())
                 ),
                 (
                     "content_storage",
                     Some("content_storage_missing"),
-                    Some(CONTENT_STORAGE_FIX)
+                    Some(storage.as_str())
                 ),
                 (
                     "served_pools",
@@ -3903,7 +3932,7 @@ pub(crate) mod tests {
         );
         let refusal = report.first_refusal().unwrap();
         assert_eq!(refusal.code(), "host_trust_required");
-        assert_eq!(refusal.fix(), Some(HOST_INIT_FIX));
+        assert_eq!(refusal.fix(), Some(host.as_str()));
     }
 
     #[test]
@@ -3918,7 +3947,20 @@ pub(crate) mod tests {
         assert_eq!(report.checks.len(), 2);
         assert_eq!(report.checks[0], passed("custody_provider"));
         assert_eq!(report.checks[1].code, Some("content_storage_missing"));
-        assert_eq!(report.checks[1].fix, Some(CONTENT_STORAGE_FIX));
+        assert!(report.checks[1]
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("ipfs role"));
+        let missing_chain = OperatorPeer {
+            provides: vec!["custody".into(), "ipfs".into()],
+            ..custody_only.clone()
+        };
+        assert!(peer_preflight(&missing_chain).checks[0]
+            .fix
+            .as_deref()
+            .unwrap()
+            .contains("chain roles"));
         assert!(!report.ready);
 
         // Registered node cards from register_record always have allow: Vec::new().
@@ -5564,10 +5606,26 @@ pub(crate) mod tests {
         assert_eq!((health.online, health.status), (1, PoolHealth::Down));
 
         let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_runtime_provider_target(CUSTODY_PROVIDER_ID, Arc::new(ReadyCustodyProvider))
+        let key = node_public_key_hex(&read_local_node(&data_dir).unwrap().unwrap().descriptor);
+        let (binary, _, _) =
+            crate::protected_content_runtime::tests::write_mock_custody_provider_with_status(
+                dir.path(),
+                &crate::protected_content_runtime::tests::custody_status_with_roots(&key),
+            );
+        register_custody_provider(&registry, &binary, &data_dir)
             .await
             .unwrap();
+        let control = crate::api::gateway_local_control::start_gateway_local_control(
+            &data_dir,
+            registry.clone(),
+        )
+        .await
+        .unwrap();
+        let cli = pool_health(&data_dir, None).await.unwrap().unwrap();
+        assert_eq!(member_health(&cli, home_share), (MemberState::Online, None));
+        assert!(
+            !crate::operator_control::probe_local_custody_share(&data_dir, &"00".repeat(32)).await
+        );
         let health = pool_health(&data_dir, Some(&registry))
             .await
             .unwrap()
@@ -5584,6 +5642,12 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((health.online, health.status), (3, PoolHealth::Healthy));
+        registry
+            .unregister_runtime_provider_target(CUSTODY_PROVIDER_ID)
+            .await
+            .unwrap();
+        assert!(!crate::operator_control::probe_local_custody_share(&data_dir, &key).await);
+        control.shutdown().await.unwrap();
     }
 
     /// Plan B T2.3: an approved pool with no pool-active yet waits; the

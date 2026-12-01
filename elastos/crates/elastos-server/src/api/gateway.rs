@@ -245,11 +245,11 @@ pub(super) use gateway_passkey_step_up::{
 };
 use gateway_provider_proxy::*;
 pub(crate) use gateway_provider_proxy::{
-    bus_model_provider_request, place_runtime_custody_listing_copies,
-    resolve_runtime_custody_creator_publish_binding, runtime_custody_buy_via_gateway,
-    runtime_custody_download_owned_copy_via_gateway, runtime_custody_publish_object_via_gateway,
-    runtime_custody_publish_via_gateway, ResolvedProtectedContentMintReceipt,
-    ResolvedProtectedContentVerifiedListing,
+    bus_model_provider_request, creator_publish_continuation_completed,
+    place_runtime_custody_listing_copies, resolve_runtime_custody_creator_publish_binding,
+    runtime_custody_buy_via_gateway, runtime_custody_download_owned_copy_via_gateway,
+    runtime_custody_publish_object_via_gateway, runtime_custody_publish_via_gateway,
+    ResolvedProtectedContentMintReceipt, ResolvedProtectedContentVerifiedListing,
 };
 #[cfg(test)]
 pub(crate) use gateway_provider_proxy::{

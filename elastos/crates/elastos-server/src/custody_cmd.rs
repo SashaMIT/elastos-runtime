@@ -9,7 +9,9 @@ use serde::Serialize;
 
 use crate::custody_pool_setup::{self, CustodyPreflight};
 
-const HOST_COMPONENTS: [&str; 4] = [
+const HOST_COMPONENTS: [&str; 6] = [
+    "custody",
+    "chain-provider",
     "custody-provider",
     "protected-content-decrypt-provider",
     "kubo",
@@ -298,6 +300,10 @@ fn format_human_lines(value: &serde_json::Value) -> anyhow::Result<Vec<String>> 
     }
     if value["schema"] == "elastos.custody.status/v1" {
         lines.push(format!(
+            "Data directory: {}",
+            value["data_dir"].as_str().unwrap_or("unknown")
+        ));
+        lines.push(format!(
             "Host trust: {}",
             value["host_trust"].as_str().unwrap_or("refused")
         ));
@@ -385,11 +391,42 @@ fn format_human_lines(value: &serde_json::Value) -> anyhow::Result<Vec<String>> 
         }
         return Ok(lines);
     }
-    if value["probe_source"].as_str() == Some("cli_direct") {
-        lines.push(
-            "Probe source: cli_direct (short-lived CLI dial; live continuous probes run inside the Home daemon)."
-                .to_string(),
-        );
+    if value["schema"] == "elastos.custody.pool-health/v1" {
+        let health = &value["health"];
+        if health.is_null() {
+            return Ok(vec!["This Home has no installed pool.".into()]);
+        }
+        lines.push(format!(
+            "Pool health: {}. {} of {} shares online ({} required).",
+            health["status"]
+                .as_str()
+                .unwrap_or("unknown")
+                .replace('_', " "),
+            health["online"],
+            health["total"],
+            health["required"]
+        ));
+        for member in health["members"].as_array().into_iter().flatten() {
+            let state = member["state"]
+                .as_str()
+                .unwrap_or("unknown")
+                .replace('_', " ");
+            let detail = member["detail"]
+                .as_str()
+                .map(|s| format!(" ({})", s.replace('_', " ")))
+                .unwrap_or_default();
+            lines.push(format!("Share {}: {state}{detail}", member["share"]));
+        }
+        return Ok(lines);
+    }
+    if value["schema"] == "elastos.custody.pool-verify/v1" {
+        let verification = &value["verification"];
+        return Ok(vec![format!(
+            "Pool signature verified. Fingerprint: {}",
+            verification["fingerprint_full"]
+                .as_str()
+                .context("missing verified pool fingerprint")?
+        )]);
     }
     lines.push(serde_json::to_string_pretty(value)?);
     Ok(lines)
@@ -591,6 +628,9 @@ mod tests {
         assert!(status.get("owned_pool").is_some());
         assert!(status["served_pools"].is_number());
 
+        assert!(format_human_lines(&status)
+            .unwrap()
+            .contains(&format!("Data directory: {}", data_dir.display())));
         let list = nodes_output(&data_dir, false).unwrap();
         assert_eq!(list["schema"], "elastos.custody.nodes/v1");
         assert!(list["nodes"].is_array());
@@ -604,7 +644,11 @@ mod tests {
         let health = pool_health_output(&data_dir).await.unwrap();
         assert_eq!(health["schema"], "elastos.custody.pool-health/v1");
         assert_eq!(health["probe_source"], "cli_direct");
-        assert!(health.get("health").is_some());
+        assert_eq!(health["health"], serde_json::Value::Null);
+        assert_eq!(
+            format_human_lines(&health).unwrap(),
+            ["This Home has no installed pool."]
+        );
 
         let error = pool_verify_output(&data_dir).unwrap_err();
         assert_eq!(
@@ -613,6 +657,25 @@ mod tests {
                 .unwrap()
                 .code(),
             "no_pool"
+        );
+    }
+
+    #[test]
+    fn human_health_and_verify_identify_pool_and_shares() {
+        let health = serde_json::json!({"schema":"elastos.custody.pool-health/v1", "health":{
+            "status":"at_risk", "online":2, "total":3, "required":2, "members":[
+                {"share":3, "state":"not_answering", "detail":"not_running"}]}});
+        assert_eq!(
+            format_human_lines(&health).unwrap(),
+            [
+                "Pool health: at risk. 2 of 3 shares online (2 required).",
+                "Share 3: not answering (not running)"
+            ]
+        );
+        let verified = serde_json::json!({"schema":"elastos.custody.pool-verify/v1","verification":{"verified":true,"fingerprint_full":"sha256:abcd"}});
+        assert_eq!(
+            format_human_lines(&verified).unwrap(),
+            ["Pool signature verified. Fingerprint: sha256:abcd"]
         );
     }
 
@@ -648,7 +711,13 @@ mod tests {
         let value = host_init_payload(&data_dir, 4096);
         assert_eq!(value["schema"], "elastos.custody.host-init/v1");
         assert_eq!(value["restart_required"], true);
-        assert_eq!(value["components"].as_array().unwrap().len(), 4);
+        let components = value["components"].as_array().unwrap();
+        for name in ["custody", "chain-provider"] {
+            assert!(
+                components.contains(&serde_json::json!(name)),
+                "{components:?}"
+            );
+        }
         assert_eq!(value["max_storage_bytes"], 4096);
         let lines = format_human_lines(&value).unwrap();
         assert!(

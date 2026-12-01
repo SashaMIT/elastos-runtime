@@ -367,7 +367,7 @@ async fn staged_owner_rollover_replays_exact_candidate_without_changing_active_f
 
     let owner = card_owner().await;
     let now = now();
-    let active = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
+    assert!(load_owner_descriptor(&owner.data_dir).unwrap().is_none());
     let active_path = runtime_custody_composition_config_path(&owner.data_dir);
     let before = std::fs::read(&active_path).unwrap();
     let replacement = Party::new("Eve", true);
@@ -409,6 +409,8 @@ async fn staged_owner_rollover_replays_exact_candidate_without_changing_active_f
         now,
     )
     .unwrap();
+    let active = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
+    assert_eq!(active.statement().sequence(), 1);
     let replay = crate::custody_pool_setup::prepare_rollover(
         &lock_custody_writes().await,
         &owner.data_dir,
@@ -771,10 +773,58 @@ fn a_different_bundle_with_a_kept_epoch_identity_is_refused() {
     let first = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
     install_composition_for_rollover(&owner, &descriptors, now + 3_600);
     let error = owner_descriptor(&owner.data_dir, now + 3_600).unwrap_err();
-    assert!(error.to_string().contains("replace a kept epoch bundle"));
+    assert!(
+        error.to_string().contains("rotate at least one node"),
+        "{error}"
+    );
     assert_eq!(
         load_owner_descriptor(&owner.data_dir).unwrap(),
         Some(any(&first))
+    );
+}
+
+#[tokio::test]
+async fn remote_only_pool_owner_registers_describe_without_a_local_share() {
+    let owner = terminal_owner();
+    std::fs::write(
+        owner.data_dir.join("config.toml"),
+        "protected_content = true\n",
+    )
+    .unwrap();
+    let registry = std::sync::Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    crate::protected_content_runtime::start_custody_provider_at_boot(
+        &registry,
+        None,
+        &owner.data_dir,
+    )
+    .await
+    .unwrap();
+    let pool = owner_pool(&owner.data_dir);
+    let reply = crate::protected_content_runtime::invoke_json_provider(
+        &registry,
+        "custody-pool",
+        "describe",
+        serde_json::json!({"op": "describe", "pool": pool.to_did_key().unwrap()}),
+    )
+    .await
+    .unwrap();
+    let descriptor: SignedPoolDescriptorV3 = decode_canonical_contract_base64(
+        reply["descriptor_b64"].as_str().unwrap(),
+        MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1,
+        "owner reply",
+    )
+    .unwrap();
+    descriptor.verify(now()).unwrap();
+    assert_eq!(descriptor.statement().pool(), &pool);
+    assert!(
+        !registry
+            .has_runtime_provider_target_registration("custody")
+            .await
+    );
+    assert!(
+        crate::protected_content_runtime::custody_provider_root_paths(&owner.data_dir)
+            .unwrap()
+            .is_empty()
     );
 }
 

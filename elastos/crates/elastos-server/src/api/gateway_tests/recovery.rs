@@ -38,12 +38,26 @@ async fn export_full_recovery_bundle_response(
     authority: &TestPasskeyAuthority,
     principal: &crate::auth::PrincipalRecord,
 ) -> Response {
-    let intent = json!({
+    export_full_recovery_with_name(app, data_dir, authority, principal, None, None).await
+}
+
+async fn export_full_recovery_with_name(
+    app: &axum::Router,
+    data_dir: &std::path::Path,
+    authority: &TestPasskeyAuthority,
+    principal: &crate::auth::PrincipalRecord,
+    approved_name: Option<&str>,
+    submitted_name: Option<&str>,
+) -> Response {
+    let mut intent = json!({
         "principal_id": authority.principal_id,
         "localhost_root": principal.localhost_root,
         "label": "Recovery test",
         "download_password": null,
     });
+    if let Some(name) = approved_name {
+        intent["profile_display_name"] = json!(name);
+    }
     let step_up = step_up_token_for_app_context(
         data_dir,
         SYSTEM_CAPSULE_ID,
@@ -51,7 +65,14 @@ async fn export_full_recovery_bundle_response(
         "auth.full-recovery-bundle.export",
         &intent,
     );
-    let mut request = intent.clone();
+    let mut request = intent;
+    request
+        .as_object_mut()
+        .unwrap()
+        .remove("profile_display_name");
+    if let Some(name) = submitted_name {
+        request["profile_display_name"] = json!(name);
+    }
     request["schema"] = json!("elastos.full-recovery-bundle.export.request/v1");
     request["step_up_token"] = json!(step_up);
     app.clone()
@@ -66,6 +87,56 @@ async fn export_full_recovery_bundle_response(
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn full_recovery_export_binds_optional_profile_and_exports_that_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    let principal =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
+            .unwrap();
+    elastos_identity::load_or_create_did(dir.path()).unwrap();
+    let app = gateway_router(wallet_test_state(dir.path()).await);
+    for (approved, submitted) in [
+        (None, Some("Alex")),
+        (Some("Alex"), None),
+        (Some("Alex"), Some("Other")),
+        (Some(" "), Some(" ")),
+    ] {
+        let response = export_full_recovery_with_name(
+            &app,
+            dir.path(),
+            &authority,
+            &principal,
+            approved,
+            submitted,
+        )
+        .await;
+        assert!(response.status().is_client_error());
+        assert!(crate::auth::load_principal_root_protection(
+            dir.path(),
+            &principal.principal_id,
+            &principal.localhost_root
+        )
+        .unwrap()
+        .is_none());
+    }
+    for name in [Some("Alex"), None, Some("Other")] {
+        let response =
+            export_full_recovery_with_name(&app, dir.path(), &authority, &principal, name, name)
+                .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let bundle: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            bundle["people_identity"]["profile_authority_bundle"]["signed_profile"]["payload"]
+                ["display_name"],
+            "Alex"
+        );
+    }
 }
 
 async fn create_and_export_raw_full_recovery_bundle(

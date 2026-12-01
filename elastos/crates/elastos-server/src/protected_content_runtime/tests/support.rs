@@ -3431,7 +3431,7 @@ pub(super) fn write_mock_custody_provider(root: &Path) -> (PathBuf, PathBuf, Pat
 }
 
 #[cfg(unix)]
-pub(super) fn write_mock_custody_provider_with_status(
+pub(crate) fn write_mock_custody_provider_with_status(
     root: &Path,
     status: &Value,
 ) -> (PathBuf, PathBuf, PathBuf) {
@@ -7682,7 +7682,7 @@ pub(super) async fn object_epc1_fetches(harness: &LibraryMintHarness) -> usize {
 }
 
 #[cfg(unix)]
-pub(super) fn custody_status_with_roots(node_public_key_hex: &str) -> Value {
+pub(crate) fn custody_status_with_roots(node_public_key_hex: &str) -> Value {
     let mut status = ProtectedStartupProvider::Custody.status();
     status["data"]["roots"] = json!([{
         "path": "inactive",
