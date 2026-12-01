@@ -39,21 +39,22 @@ WCI media and object reads are separate. They need a rights signature chain the
 backend verifies before it asks quorum holders for clear bytes:
 
 1. `POST /custody/prepare` — start a bounded read session for a mint the wallet
-   owns (or passes ownership checks on each read).
+   owns. The caller sends the SIWE bearer token in the `Authorization` header.
 2. `POST /custody/open` — complete the session open after the rights signature
-   is validated.
-3. `GET /custody/media/<mint_id>` or
-   `GET /custody/object/<mint_id>/<chunk_index>` — stream one bounded part.
-4. `POST /custody/close` — release the session.
+   is validated. The JSON response includes a short-lived custody bearer token
+   (`elastos.public-web-viewer.custody-session.v1`) and a viewer session handle.
+3. `GET /media/<mint_id>` and `GET /object/<mint_id>/<chunk_index>` — stream one
+   bounded part. Send the custody bearer from step 2 in the `Authorization:
+   Bearer` header. These paths are not under `/custody/`; `/custody/media/...`
+   and `/custody/object/...` are not registered and return `404`.
+4. `POST /custody/close` — release the session. Send the same custody bearer in
+   `Authorization`.
 
-The legacy SIWE-only paths
-
-- `GET /media/<mint_id>`
-- `GET /object/<mint_id>/<chunk_index>`
-
-intentionally return `401` on the WCI backend when no rights-signed custody
-session exists. WCI reads are not SIWE session reads; the gateway refuses them
-without the prepare/open chain above.
+A SIWE-only bearer from `POST /siwe/verify` (`elastos.public-web-viewer.session.v1`,
+without a custody viewer handle) does not authorize WCI reads. On the WCI
+backend those `GET /media/<mint_id>` and `GET /object/<mint_id>/<chunk_index>`
+calls return `401` until the wallet completes the prepare/open chain and uses
+the custody bearer from `POST /custody/open`.
 
 The gateway applies the same wallet, IP, request-rate, concurrent-stream, and
 temporary-staging limits on every path above.

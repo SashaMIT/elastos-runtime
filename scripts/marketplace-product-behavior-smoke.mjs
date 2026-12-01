@@ -314,7 +314,8 @@ assert(
     && js.includes("Your wallet asks you to approve the payment.")
     && js.includes("uint256Decimal(listing.price)")
     && js.includes("uint256Decimal(listing.quantity)")
-    && js.includes("abbreviateAddress(listing.sellerAddress)")
+    && js.includes("Seller ${escapeHtml(abbreviateAddress(sellerAddr))}")
+    && js.includes("money.title")
     && js.includes("showBuyConfirmation(target.dataset.mint)"),
   "Marketplace must show a purchase's terms, and what follows them, before it spends anything.",
 );

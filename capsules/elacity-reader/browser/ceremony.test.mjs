@@ -1111,6 +1111,51 @@ test("a dropped read is re-asked on its own a few times within seconds, then sta
   assert.equal(world.statusText(), "", "error status clears after a part succeeds");
 });
 
+test("buyer copy shows reconnecting only while host retries are still scheduled", () => {
+  const fallback = "Could not open this item right now. Try again shortly.";
+  const poolMessage = "This file isn't available from the pool right now. Try again later.";
+  assert.equal(
+    buyerFacingReaderMessage(poolMessage, fallback, { code: POOL_READ_UNAVAILABLE, hostRetryActive: true }),
+    "Reconnecting to another host server...",
+  );
+  assert.equal(
+    buyerFacingReaderMessage(poolMessage, fallback, { code: POOL_READ_UNAVAILABLE, hostRetryActive: false }),
+    fallback,
+  );
+  assert.doesNotMatch(
+    buyerFacingReaderMessage(poolMessage, fallback, { code: POOL_READ_UNAVAILABLE, hostRetryActive: false }),
+    /Reconnecting/i,
+  );
+});
+
+test("after early pool retries exhaust the stall copy is terminal, not reconnecting", async () => {
+  const world = harness({
+    replies: [
+      expiringOpenReply(2, 5),
+      sizedPartReply(0, OBJECT_CHUNK_BYTES),
+      poolReadLost(),
+      poolReadLost(),
+      poolReadLost(),
+      poolReadLost(),
+    ],
+  });
+
+  const opening = world.controller.open();
+  await settle();
+  for (let wake = 0; wake < EARLY_READ_RETRIES; wake += 1) {
+    await world.tick();
+  }
+  assert.equal(world.pendingTimers(), 1, "rights-expiry wake remains");
+  assert.doesNotMatch(world.statusText(), /Reconnecting/i);
+  assert.equal(world.statusText(), "Part of this file is unavailable.");
+  world.controller.dispose();
+  try {
+    await opening;
+  } catch {
+    // dispose ends the open
+  }
+});
+
 test("a pool refusal after the approval shows Try again and opens nothing on its own", async () => {
   const world = harness({ replies: [POOL_CONTENT_UNAVAILABLE, openReply(), partReply()] });
 

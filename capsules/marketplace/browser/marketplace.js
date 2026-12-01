@@ -2962,9 +2962,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     detailPreviousFocus = document.activeElement;
     const money = formatMoney(listing);
-    const priceLine = money.unit
-      ? `${money.value} ${money.unit}`
-      : money.value;
+    const priceLine = money.title || (money.unit ? `${money.value} ${money.unit}` : money.value);
+    const payTokenLine = abbreviateAddress(listing.payToken);
+    const operative = listing.item?.operative;
+    const sellerAddr = listing.sellerAddress;
+    const operativeLine = operative && operative.toLowerCase() !== String(sellerAddr || "").toLowerCase()
+      ? `<li><span class="permission-icon">${icons.check}</span>Operative ${escapeHtml(abbreviateAddress(operative))}</li>`
+      : "";
     const quantityLeft = uint256Decimal(listing.quantity);
     els.detailContent.innerHTML = `
       <header class="modal-header">
@@ -2978,7 +2982,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <section class="modal-section">
           <div class="modal-section-title">What you pay</div>
           <ul class="permissions-list">
-            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(priceLine)}</li>
+            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(priceLine)} (${escapeHtml(payTokenLine)})</li>
             <li><span class="permission-icon">${icons.check}</span>One copy, of ${escapeHtml(quantityLeft)} still listed</li>
             <li><span class="permission-icon">${icons.check}</span>${escapeHtml(availabilitySummary(listing.availability))}</li>
           </ul>
@@ -2987,7 +2991,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           <summary class="modal-section-title">Technical details</summary>
           <ul class="permissions-list">
             <li><span class="permission-icon">${icons.check}</span>Token ID ${escapeHtml(listing.tokenId)}</li>
-            <li><span class="permission-icon">${icons.check}</span>Operative ${escapeHtml(abbreviateAddress(listing.sellerAddress))}</li>
+            <li><span class="permission-icon">${icons.check}</span>Pay token ${escapeHtml(payTokenLine)}</li>
+            <li><span class="permission-icon">${icons.check}</span>Seller ${escapeHtml(abbreviateAddress(sellerAddr))}</li>
+            ${operativeLine}
             <li><span class="permission-icon">${icons.check}</span>${escapeHtml(availabilitySummary(listing.availability, { detailed: true }))}</li>
           </ul>
         </details>

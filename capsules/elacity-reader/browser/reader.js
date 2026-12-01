@@ -96,9 +96,9 @@ export const POOL_READ_UNAVAILABLE = "pool_read_unavailable";
  * What everyday Buyers see from a provider message: no custody or Runtime
  * jargon, and a distinct line for transient host retries.
  */
-export function buyerFacingReaderMessage(message, fallback, { code } = {}) {
+export function buyerFacingReaderMessage(message, fallback, { code, hostRetryActive } = {}) {
   const text = String(message || "").trim();
-  if (code === POOL_READ_UNAVAILABLE) {
+  if (code === POOL_READ_UNAVAILABLE && hostRetryActive) {
     return HOST_RETRY_COPY;
   }
   if (!text || BUYER_INTERNAL_MESSAGE.test(text)) {
@@ -614,9 +614,9 @@ export function createReaderController({
     }
   }
 
-  function messageOf(error, fallback) {
+  function messageOf(error, fallback, { hostRetryActive } = {}) {
     const raw = error instanceof Error && error.message ? error.message : fallback;
-    return buyerFacingReaderMessage(raw, fallback, { code: error?.code });
+    return buyerFacingReaderMessage(raw, fallback, { code: error?.code, hostRetryActive });
   }
 
   async function postProvider(op, body, options = {}) {
@@ -843,7 +843,7 @@ export function createReaderController({
    * it at most `LATE_READ_RETRIES` times, and only the Runtime's typed
    * `pool_session_renewal_required` reopens.
    */
-  function stallRead(error, wakeInMs) {
+  function stallRead(error, wakeInMs, { hostRetryActive = false } = {}) {
     return new Promise((resolve) => {
       reopenWake = resolve;
       cancelResume();
@@ -853,7 +853,7 @@ export function createReaderController({
           wakeReopen();
         }, wakeInMs);
       }
-      const message = messageOf(error, PART_UNAVAILABLE);
+      const message = messageOf(error, PART_UNAVAILABLE, { hostRetryActive });
       if (view) {
         setStatus(message, "error");
       } else {
@@ -901,6 +901,7 @@ export function createReaderController({
         }
         const untilExpiry = current.expiresAt - nowSeconds();
         let wakeInMs = null;
+        let hostRetryActive = false;
         if (untilExpiry > 0) {
           // J3-F10 (D6): a read the pool dropped (Runtime's typed transient
           // code) is asked again within seconds, a few times; then, and for
@@ -908,6 +909,7 @@ export function createReaderController({
           // expire (C3).
           wakeInMs = untilExpiry * 1000;
           if (error?.code === POOL_READ_UNAVAILABLE && earlyWakes < EARLY_READ_RETRIES) {
+            hostRetryActive = true;
             earlyWakes += 1;
             wakeInMs = Math.min(wakeInMs, EARLY_READ_RETRY_MS);
           }
@@ -916,7 +918,7 @@ export function createReaderController({
           wakeInMs = LATE_READ_RETRY_MS;
         }
         stalled = true;
-        await stallRead(error, wakeInMs);
+        await stallRead(error, wakeInMs, { hostRetryActive });
         cancelResume();
         if (disposed || closed || failed) throw stopped();
         const progress = `Reading part ${chunkIndex + 1} of ${session.chunkCount}...`;

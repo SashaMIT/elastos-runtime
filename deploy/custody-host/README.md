@@ -289,12 +289,13 @@ The second is `/shared/ipfs-peering.json` — see [IPFS peering](#ipfs-peering).
 
 ## IPFS peering
 
-In this release `ipfs-provider` runs Kubo in offline mode for nodes in this
-harness. Peering files and operator `node peer add` lines still matter for
-production Homes and for publisher gateways that pin ciphertext. In the
-simulation harness below, peering speeds up replica fan-out when Kubo peering is
-enabled in your Runtime build; treat the "ignores peering" note as harness-only
-unless your installed `ipfs-provider` documents otherwise.
+In this release `ipfs-provider` runs Kubo in offline mode. The provider ignores
+`peering` and `gateways` entries in its launch config on every Home, including
+production installs and this simulation harness. It logs
+`ipfs-provider: ignoring peering; provider is local-IPFS only` when those keys
+are present. Peering files and operator `node peer add` lines still matter for
+other Kubo nodes and publisher gateways that pin ciphertext; they do not change
+what this provider binary does.
 
 A `storage`-role node is a ciphertext replica, so the ciphertext has to reach
 it. Left alone, kubo would find it the slow way: the publishing client
