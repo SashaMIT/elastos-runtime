@@ -143,7 +143,7 @@ use elastos_protected_content_provider_contracts::{
 };
 
 #[tokio::test]
-async fn protected_content_publish_sends_the_exact_one_copy_requirement() {
+async fn protected_content_publish_sends_the_new_mint_replica_requirement() {
     let (directory, media) = protected_content_directory(0x41);
     let provider =
         ContentAvailabilityTestProvider::new(0x61, ContentAvailabilityTestConfig::accepted());
@@ -172,8 +172,8 @@ async fn protected_content_publish_sends_the_exact_one_copy_requirement() {
     assert_eq!(
         publish.get("availability_requirements"),
         Some(&json!({
-            "min_replicas": 1,
-            "require_live_multi_peer_proof": false,
+            "min_replicas": super::PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET,
+            "require_live_multi_peer_proof": true,
         }))
     );
     assert!(publish["availability_requirements"]
@@ -217,23 +217,42 @@ async fn protected_content_publish_rejects_mismatched_policy_or_count_before_pro
     }
 }
 
-/// The creator's Home holds the one required copy: its verified pin is the
-/// availability proof, whether or not Carrier announced it to a peer.
+/// New protected mints require replicated network availability (publisher pin
+/// plus independently proved pool copies); a creator-local pin alone is refused.
 #[tokio::test]
-async fn protected_content_availability_accepts_the_creator_homes_one_verified_copy() {
-    for status in ["local_pinned", "carrier_announced", "network_available"] {
-        let config = ContentAvailabilityTestConfig {
-            status: status.to_string(),
+async fn protected_content_availability_requires_replicated_network_proof_for_new_mint() {
+    assert!(publish_protected_content_for_test(
+        ContentAvailabilityTestConfig::accepted(),
+        None,
+        None,
+    )
+    .await
+    .is_ok());
+    for config in [
+        ContentAvailabilityTestConfig {
+            status: "local_pinned".to_string(),
             replicas: 1,
             live_multi_peer_proof: Some(false),
             ..ContentAvailabilityTestConfig::accepted()
-        };
-        assert!(
-            publish_protected_content_for_test(config, None, None)
-                .await
-                .is_ok(),
-            "{status}"
-        );
+        },
+        ContentAvailabilityTestConfig {
+            status: "carrier_announced".to_string(),
+            replicas: 1,
+            live_multi_peer_proof: Some(false),
+            ..ContentAvailabilityTestConfig::accepted()
+        },
+        ContentAvailabilityTestConfig {
+            replicas: 1,
+            ..ContentAvailabilityTestConfig::accepted()
+        },
+        ContentAvailabilityTestConfig {
+            live_multi_peer_proof: Some(false),
+            ..ContentAvailabilityTestConfig::accepted()
+        },
+    ] {
+        assert!(publish_protected_content_for_test(config, None, None)
+            .await
+            .is_err());
     }
 }
 
