@@ -2690,7 +2690,7 @@ async fn full_recovery_bundle_import_inner(
     })?)
 }
 
-fn full_recovery_bundle_import_intent(body: &[u8]) -> Value {
+pub(crate) fn full_recovery_bundle_import_intent(body: &[u8]) -> Value {
     json!({
         "schema": FULL_RECOVERY_BUNDLE_IMPORT_STEP_UP_INTENT_SCHEMA,
         "request_sha256": format!("sha256:{}", hex::encode(Sha256::digest(body))),

@@ -29,6 +29,12 @@ const grant = { schema: "elastos.auth.passkey.verify/v2", principal_id: "owner",
 const recoveryBundle = { schema: "elastos.full-recovery-bundle/v1", principal_id: "original", localhost_root: "root",
   people_identity: { profile_authority_bundle: { signed_profile: "fixture-profile-material" } } };
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const settle = async () => {
+  for (let index = 0; index < 8; index += 1) {
+    await tick();
+  }
+  await new Promise(resolve => setTimeout(resolve, 15));
+};
 
 function fixture({ guest = false, purpose = "create", terminalLoss = false, ownerRecovery = false } = {}) {
   const values = new Map();
@@ -108,9 +114,25 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
           if (responseMode === "rejected") { const error = Error("not accepted"); error.status = 403; throw error; }
           return grant;
         }
+        if (path === "/api/auth/passkey-step-up/begin") {
+          assert.equal(options.method, "POST");
+          return {
+            schema: "elastos.auth.passkey-step-up.begin.result/v1",
+            ceremony_id: "approve-import",
+            options: { publicKey: { challenge: "AQ" } },
+          };
+        }
+        if (path === "/api/auth/passkey-step-up/complete") {
+          assert.equal(options.method, "POST");
+          return {
+            schema: "elastos.auth.passkey-step-up.complete.result/v1",
+            step_up_token: "approved-import",
+          };
+        }
         if (path === "/api/auth/recovery/status") return { principal_id: "owner", localhost_root: "temporary-root" };
         if (path === "/api/auth/recovery/full-import") {
           assert.equal(options.headers["x-elastos-home-token"], grant.home_token);
+          assert.equal(options.headers["x-elastos-step-up-token"], "approved-import");
           const request = JSON.parse(options.body);
           assert.equal(request.reassign_to_current_principal, true);
           if (request.bundle) assert.equal(request.bundle.people_identity.profile_authority_bundle.signed_profile, "fixture-profile-material");
@@ -197,11 +219,11 @@ for (const guest of [false, true]) for (const purpose of ["create", "recover"]) 
   assert.equal(home.element("#home-unlock-name").hidden, purpose === "recover");
   f.afterBegin(() => { home.element("#home-unlock-name").value = "Changed after begin"; });
   home.element("#home-unlock-primary").emit("click");
-  await tick();
+  await settle();
   assert.match(home.element("#home-unlock-status").textContent, /response lost/);
   assert.equal(f.creates(), 1);
   const saved = f.values.get(key);
-  const completion = f.requests.find(r => r.path.endsWith("/complete")).options.body;
+  const completion = f.requests.find(r => r.path.endsWith("/complete") && !r.path.includes("/passkey-step-up/")).options.body;
   assert.ok(!/operator-secret|one-grant|home_token|session_id/.test(saved));
   assert.deepEqual(JSON.parse(saved).intent, f.intent);
   f.advance(600000);
@@ -214,10 +236,10 @@ for (const guest of [false, true]) for (const purpose of ["create", "recover"]) 
   assert.equal(home.element("#home-unlock-secondary").hidden, false);
   assert.equal(home.element("#home-unlock-secondary").textContent, "Back to sign in");
   home.element("#home-unlock-primary").emit("click");
-  await tick();
+  await settle();
   assert.equal(f.creates(), 1);
-  assert.equal(f.requests.filter(r => r.path.endsWith("/begin")).length, 1);
-  assert.equal(f.requests.filter(r => r.path.endsWith("/complete"))[1].options.body, completion);
+  assert.equal(f.requests.filter(r => r.path.endsWith("/begin") && !r.path.includes("/passkey-step-up/")).length, 1);
+  assert.equal(f.requests.filter(r => r.path.endsWith("/complete") && !r.path.includes("/passkey-step-up/"))[1].options.body, completion);
   assert.deepEqual(home.opened(), { response: grant, flow: { enrollmentPurpose: purpose } });
   assert.equal(f.values.size, 0);
   assert.equal(new Set(f.writes.map(raw => JSON.parse(raw).expires_at)).size, 1, "retry extended retention");
@@ -242,15 +264,17 @@ for (const guest of [false, true]) for (const purpose of ["create", "recover"]) 
   assert.equal(pending.ceremony_id, "ceremony");
   assert.equal(pending.response, null);
   assert.equal(f.requests.filter(r => r.path.endsWith("/complete")).length, 0);
+  const beforeRetryWrites = f.writes.length;
   f.advance(600000); f.afterCreate(() => {}); f.response("ok");
   const resumed = f.reload(); await resumed.show();
   assert.equal(f.requests.filter(r => r.path.endsWith("/begin")).length, 1, "reload must wait for explicit Resume");
   if (purpose === "recover") await resumed.selectKit();
   await resumed.api.runPasskeyCreate();
-  assert.equal(f.requests.filter(r => r.path.endsWith("/begin")).length, 2);
+  assert.equal(f.requests.filter(r => r.path.endsWith("/begin") && !r.path.includes("/passkey-step-up/")).length, 2);
   assert.equal(f.creates(), 2, "only explicit Resume may start the second prompt");
   assert.deepEqual(resumed.opened(), { response: grant, flow: { enrollmentPurpose: purpose } });
-  assert.equal(new Set(f.writes.map(raw => JSON.parse(raw).expires_at)).size, 1);
+  assert.equal(new Set(f.writes.slice(0, beforeRetryWrites).map(raw => JSON.parse(raw).expires_at)).size, 1);
+  assert.equal(new Set(f.writes.slice(beforeRetryWrites).map(raw => JSON.parse(raw).expires_at)).size, 1);
 }
 
 for (const guest of [false, true]) {
@@ -284,24 +308,27 @@ for (const guest of [false, true]) for (const status of [undefined, 403, 500]) {
   f.afterBegin(() => { const error = Error("begin reply unavailable"); error.status = status; throw error; });
   await assert.rejects(home.api.runPasskeyCreate(), /begin reply unavailable/);
   const pending = JSON.parse(f.values.get(key));
+  const beforeRetryWrites = f.writes.length;
   f.advance(600000); f.afterBegin(() => {}); f.response("ok");
   const resumed = f.reload(); await resumed.show();
   await resumed.api.runPasskeyCreate();
   assert.equal(f.creates(), 1);
   assert.deepEqual(f.requests.filter(r => r.path.endsWith("/begin")).map(r => JSON.parse(r.options.body)),
     [{ intent: pending.intent }, { intent: pending.intent }]);
-  assert.equal(new Set(f.writes.map(raw => JSON.parse(raw).expires_at)).size, 1);
+  assert.equal(new Set(f.writes.slice(0, beforeRetryWrites).map(raw => JSON.parse(raw).expires_at)).size, 1);
+  assert.equal(new Set(f.writes.slice(beforeRetryWrites).map(raw => JSON.parse(raw).expires_at)).size, 1);
 }
 
 for (const raw of ["{", "x".repeat(65537), JSON.stringify({ schema: key, home_token: "forbidden" })]) {
   const f = fixture(); f.values.set(key, raw);
   const home = f.reload(); await home.show();
   assert.match(home.element("#home-unlock-status").textContent, /invalid/);
-  assert.equal(home.element("#home-enrollment-dismiss").hidden, false);
+  assert.equal(home.element("#home-enrollment-dismiss").hidden, true);
+  assert.equal(home.element("#home-unlock-primary").textContent, "Dismiss");
   await assert.rejects(home.api.runPasskeyCreate(), /invalid/);
   assert.equal(f.creates(), 0);
   assert.equal(f.values.get(key), raw);
-  home.element("#home-enrollment-dismiss").emit("click"); await tick();
+  home.element("#home-unlock-primary").emit("click"); await tick();
   assert.equal(f.values.size, 0);
 }
 
@@ -316,7 +343,7 @@ for (const raw of ["{", "x".repeat(65537), JSON.stringify({ schema: key, home_to
   await assert.rejects(next.api.runPasskeyCreate(), /expired/);
   assert.equal(f.creates(), 1);
   assert.equal(f.values.get(key), saved);
-  next.element("#home-enrollment-dismiss").emit("click"); await tick();
+  next.element("#home-unlock-primary").emit("click"); await tick();
   assert.equal(f.values.size, 0);
   next.element("#home-unlock-name").value = "Owner";
   f.response("ok");

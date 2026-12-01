@@ -8,6 +8,7 @@ HOME_COOKIE="${ELASTOS_HOME_COOKIE:-${ELASTOS_COOKIE:-}}"
 HOME_COOKIE_JAR="${ELASTOS_HOME_COOKIE_JAR:-${ELASTOS_COOKIE_JAR:-}}"
 PASSWORD="${ELASTOS_RECOVERY_KIT_PASSWORD:-}"
 FRESH_PASSKEY_TOKEN="${ELASTOS_FRESH_PASSKEY_HOME_TOKEN:-}"
+IMPORT_STEP_UP_TOKEN="${ELASTOS_IMPORT_STEP_UP_TOKEN:-}"
 ALLOW_IMPORT="${ELASTOS_RECOVERY_KIT_IMPORT:-0}"
 CURL_AUTH_ARGS=()
 
@@ -26,6 +27,7 @@ Environment:
   ELASTOS_HOME_COOKIE             Cookie header containing home-session=<token>
   ELASTOS_HOME_COOKIE_JAR         curl cookie jar containing home-session
   ELASTOS_FRESH_PASSKEY_HOME_TOKEN  Fresh System passkey token for this export
+  ELASTOS_IMPORT_STEP_UP_TOKEN    Fresh System passkey step-up token for auth.full-recovery-bundle.import
   ELASTOS_RECOVERY_KIT_PASSWORD   Optional package password for export/import
   ELASTOS_RECOVERY_KIT_IMPORT=1   Import the exported full bundle into same root
 EOF
@@ -61,8 +63,10 @@ configure_auth() {
 post_json() {
     local path="$1"
     local body="$2"
+    shift 2
     curl -fsS \
         "${CURL_AUTH_ARGS[@]}" \
+        "$@" \
         -H "content-type: application/json" \
         -d "$body" \
         "${GATEWAY_URL}${path}"
@@ -138,6 +142,10 @@ printf '%s\n' "$kit" | jq -e \
      and (.bundle_id | type == "string" and length > 0)' >/dev/null
 
 if [[ "$ALLOW_IMPORT" == "1" ]]; then
+    if [[ -z "$IMPORT_STEP_UP_TOKEN" ]]; then
+        echo "[recovery-kit-live-smoke] SKIP import: set ELASTOS_IMPORT_STEP_UP_TOKEN from a fresh passkey approval for auth.full-recovery-bundle.import"
+        exit 0
+    fi
     echo "[recovery-kit-live-smoke] import exported full bundle into same root"
     kit_schema="$(jq -r '.schema' <<<"$kit")"
     if [[ "$kit_schema" == "elastos.full-recovery-bundle.package/v1" ]]; then
@@ -164,7 +172,7 @@ if [[ "$ALLOW_IMPORT" == "1" ]]; then
                 }'
         )"
     fi
-    imported="$(post_json "/api/auth/recovery/full-import" "$import_body")"
+    imported="$(post_json "/api/auth/recovery/full-import" "$import_body" -H "x-elastos-step-up-token: ${IMPORT_STEP_UP_TOKEN}")"
     printf '%s\n' "$imported" | jq -e \
         --arg principal_id "$principal" \
         --arg localhost_root "$localhost_root" \

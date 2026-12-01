@@ -4273,17 +4273,16 @@ function configureRuntimeUpdate() {
   scheduleRuntimeUpdateRefresh();
 }
 
-const RUNTIME_UPDATE_PHASES = Object.freeze({
-  transfer: Object.freeze(["staging", "downloading", "verifying"]),
-  active: Object.freeze(["staging", "downloading", "verifying", "restarting"]),
-  successful: Object.freeze(["updated", "restored"]),
-  finished: Object.freeze(["updated", "restored", "failed"]),
-  polling: Object.freeze(["queued", "staging", "downloading", "verifying"]),
-  offer: Object.freeze(["ready", "updated", "restored", "failed"]),
-});
-
 function runtimeUpdatePhaseIs(phase, group) {
-  return RUNTIME_UPDATE_PHASES[group].includes(readText(phase));
+  const groups = runtimeUpdatePhaseIs.groups || (runtimeUpdatePhaseIs.groups = Object.freeze({
+    transfer: Object.freeze(["staging", "downloading", "verifying"]),
+    active: Object.freeze(["staging", "downloading", "verifying", "restarting"]),
+    successful: Object.freeze(["updated", "restored"]),
+    finished: Object.freeze(["updated", "restored", "failed"]),
+    polling: Object.freeze(["queued", "staging", "downloading", "verifying"]),
+    offer: Object.freeze(["ready", "updated", "restored", "failed"]),
+  }));
+  return groups[group].includes(readText(phase));
 }
 
 function rememberReleasedRuntimeUpdateRequest(requestId) {

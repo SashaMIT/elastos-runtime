@@ -230,6 +230,7 @@ export function bindHomeUnlock({openTarget}={}) {
     recoverySession = null;
     recoveryTerminalToken = "";
     enrollmentPurpose = "create";
+    pendingRegistration = null;
     unlockMode = "create_guest";
     renderUnlockMode({ registered: true, guestRegistrationEnabled: true });
   });
@@ -863,7 +864,11 @@ async function runPasskeyCreate() {
       await completeEnrollmentRecovery();
       return;
     }
-    if (unlockMode === "resume_registration" && !pendingRegistration) pendingRegistration = readPendingRegistration();
+    if (pendingRegistrationInvalid) readPendingRegistration();
+    if (!pendingRegistration) {
+      const savedRegistration = readPendingRegistration();
+      if (unlockMode === "resume_registration") pendingRegistration = savedRegistration;
+    }
     if (unlockMode !== "resume_registration") pendingRegistration = null;
     const displayName = readUnlockName();
     if (!pendingRegistration && enrollmentPurpose === "create" && !displayName) {
@@ -927,6 +932,7 @@ async function runPasskeyCreate() {
           throw error;
         }
         pending.response = serializeCreatedCredential(credential);
+        if (unlockMode !== "resume_owner") unlockMode = "resume_registration";
         savePendingRegistration(pending);
       } else if (unlockMode !== "resume_owner") {
         throw new Error("Home setup returned an invalid response.");
