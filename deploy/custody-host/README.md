@@ -144,13 +144,13 @@ and a custody node that could not pin would wedge a mint indefinitely.
 settles every release through its own chain rights evidence, so a node without
 the chain plane fails closed on release.
 
-**Replicas in this release.** `ipfs-provider` runs Kubo offline as a local
-store and Carrier accepts no pushed replicas, so a `storage` node holds no
-copy. A mint needs only the publisher's own verified pin
-(`PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET = 1` in
-`elastos/crates/elastos-server/src/protected_content_runtime.rs`), and the
-creator's Home serves the protected copy. The text below describes the
-storage role the pool redesign brings back.
+**Replicas in this release.** A `storage` node accepts protected uploads through
+the pool's authenticated remote-seal protocol and keeps them in its private
+content store. A new mint requires the publisher's verified pin and two proven
+remote replicas
+(`PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET = 3` in
+`elastos/crates/elastos-server/src/protected_content_runtime/creator.rs`). A
+custody-only node holds custody shares and does not count as a content replica.
 
 **Why the harness asked for storage.** A protected-content mint needed
 the publisher's own local pin *plus two proven remote replicas*. These three
