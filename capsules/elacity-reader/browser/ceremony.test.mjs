@@ -11,8 +11,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  EARLY_READ_RETRIES,
   OBJECT_CHUNK_BYTES,
   OPEN_PROGRESS_SCHEMA,
+  POOL_READ_UNAVAILABLE,
   POOL_SESSION_RENEWAL_REQUIRED,
   createReaderController,
   readOpenProgress,
@@ -589,6 +591,41 @@ const settle = async (count = 16) => {
   for (let turn = 0; turn < count; turn += 1) await new Promise((r) => setImmediate(r));
 };
 
+test("renewal_required_at_chunk_two_reopens_once_and_completes_read", async () => {
+  let seen = null;
+  const world = harness({
+    replies: [
+      sizedOpenReply(3, 5),
+      sizedPartReply(0, OBJECT_CHUNK_BYTES),
+      sizedPartReply(1, OBJECT_CHUNK_BYTES),
+      renewalRequired(),
+      renewedOpenReply(3, 5),
+      renewedPartReply(2, 5),
+    ],
+    render: () => async ({ bytes }) => {
+      seen = bytes;
+      return { release() {} };
+    },
+  });
+
+  await world.controller.open();
+
+  assert.equal(world.controller.getState().failed, false);
+  assert.equal(opensOf(world).length, 2, "one open for the session, one at rights expiry");
+  const reads = world.requests.filter((request) => request.url.endsWith("read_viewer"));
+  assert.deepEqual(
+    reads.map((request) => [request.body.chunk_index, request.body.viewer_session_handle]),
+    [
+      [0, HANDLE],
+      [1, HANDLE],
+      [2, HANDLE],
+      [2, RENEWED],
+    ],
+    "chunk two is retried on the new handle after one reopen",
+  );
+  assert.equal(seen.length, 2 * OBJECT_CHUNK_BYTES + 5);
+});
+
 test("renewal_required_reopens_and_resumes_at_the_same_position", async () => {
   let seen = null;
   const world = harness({
@@ -716,6 +753,17 @@ function serverLost() {
       status: "error",
       code: "library_error",
       message: "Runtime custody decrypt provider is unavailable",
+    },
+  };
+}
+
+function poolReadLost() {
+  return {
+    ok: false,
+    payload: {
+      status: "error",
+      code: POOL_READ_UNAVAILABLE,
+      message: "This file isn't available from the pool right now. Try again later.",
     },
   };
 }
@@ -1017,6 +1065,50 @@ const POOL_CONTENT_UNAVAILABLE = {
     message: "This file isn't available from the pool right now. Try again later.",
   },
 };
+
+test("a dropped read is re-asked on its own a few times within seconds, then stalls until the expiry", async () => {
+  let seen = null;
+  const world = harness({
+    replies: [
+      expiringOpenReply(3, 5),
+      sizedPartReply(0, OBJECT_CHUNK_BYTES),
+      poolReadLost(),
+      poolReadLost(),
+      poolReadLost(),
+      poolReadLost(),
+      sizedPartReply(1, OBJECT_CHUNK_BYTES),
+      sizedPartReply(2, 5),
+    ],
+    render: () => async ({ bytes }) => {
+      seen = bytes;
+      return { release() {} };
+    },
+  });
+
+  const opening = world.controller.open();
+  await settle();
+  assert.equal(world.controller.getState().retryOffered, true, "Try again is offered during the backoff");
+  for (let wake = 0; wake < EARLY_READ_RETRIES; wake += 1) {
+    assert.equal(world.pendingTimers(), 1, `an automatic wake is queued (${wake})`);
+    await world.tick();
+  }
+  assert.deepEqual(readsOf(world), [
+    [0, HANDLE],
+    [1, HANDLE],
+    [1, HANDLE],
+    [1, HANDLE],
+    [1, HANDLE],
+  ]);
+  assert.equal(opensOf(world).length, 1, "no Wallet call before the expiry");
+  assert.equal(closesOf(world).length, 0);
+  assert.equal(world.controller.getState().retryOffered, true);
+  assert.equal(world.pendingTimers(), 1, "the wake at the rights expiry");
+  pressRetry(world);
+  await opening;
+  assert.equal(seen.length, 2 * OBJECT_CHUNK_BYTES + 5);
+  assert.equal(world.controller.getState().failed, false);
+  assert.equal(world.statusText(), "", "error status clears after a part succeeds");
+});
 
 test("a pool refusal after the approval shows Try again and opens nothing on its own", async () => {
   const world = harness({ replies: [POOL_CONTENT_UNAVAILABLE, openReply(), partReply()] });
