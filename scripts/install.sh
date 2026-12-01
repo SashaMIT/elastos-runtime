@@ -514,7 +514,7 @@ def repair_permissions(home, data, binary, logical_data=None):
                     expected = os.path.join(data, install, binary_path) if safe else data
                     logical_expected = os.path.join(logical_data, install, binary_path) if safe else logical_data
                     raw = os.readlink(name, dir_fd=component_fd)
-                    if (not safe or before.st_uid != os.geteuid()
+                    if (not safe
                             or os.path.commonpath((data, expected)) != data
                             or not os.path.isabs(raw)
                             or any(part in ("", ".", "..") for part in raw.split("/")[1:])
@@ -522,7 +522,15 @@ def repair_permissions(home, data, binary, logical_data=None):
                             or os.path.realpath(logical_data) != data
                             or os.path.realpath(path) != os.path.realpath(expected)):
                         raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
-                    bindings.append((component_fd, name, before, path))
+                    if (before.st_uid == 0 and os.geteuid() != 0
+                            and os.path.commonpath((home, path)) == home):
+                        # Root owns this link under Home. Recover the data root
+                        # and do not accept the link.
+                        root_owned.add(data)
+                        continue
+                    if before.st_uid != os.geteuid():
+                        raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
+                    bindings.append((component_fd, name, before, path, raw))
                     # Register every bundle directory before the descriptor walk
                     # so each owner and mode receives the normal target checks.
                     directory = data
@@ -565,8 +573,13 @@ def repair_permissions(home, data, binary, logical_data=None):
             raise ValueError("Restore ownership of this Home, then run the installer again: " + command)
         # Validate the complete set before the first change. Keep every parent
         # open, compare device and inode, and apply modes through descriptors.
-        for parent, name, before, path in bindings:
+        # Symlink entries also repeat the readlink text stored at validation.
+        for entry in bindings:
+            parent, name, before, path = entry[:4]
+            raw = entry[4] if len(entry) == 5 else None
             if identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != identity(before):
+                raise ValueError("Installation path changed: " + shlex.quote(path))
+            if raw is not None and os.readlink(name, dir_fd=parent) != raw:
                 raise ValueError("Installation path changed: " + shlex.quote(path))
         for descriptor, mode, path in repairs:
             os.fchmod(descriptor, mode)

@@ -7,6 +7,7 @@ bytes. Capture those separately with a request/hash receipt; this test never fet
 """
 
 import argparse
+import ast
 import base64
 import copy
 import fcntl
@@ -1026,7 +1027,7 @@ class PermissionRepairTests(unittest.TestCase):
 
     @unittest.skipIf(os.geteuid() == 0, "ownership repair requires an ordinary user")
     def test_component_link_root_owned_paths_report_recovery(self):
-        for case in ("manifest", "bundle-directory", "target"):
+        for case in ("manifest", "bundle-directory", "target", "link"):
             with self.subTest(case=case):
                 fixture = PermissionRepairTests()
                 fixture.setUp()
@@ -1040,7 +1041,7 @@ class PermissionRepairTests(unittest.TestCase):
                 manifest["external"]["helper"]["platforms"]["*"]["install_path"] = "libexec/helper"
                 fixture.components.write_text(json.dumps(manifest))
                 path = {"manifest": fixture.components, "bundle-directory": target.parent.parent,
-                        "target": target}[case]
+                        "target": target, "link": link}[case]
                 with fixture.root_owned(path), mock.patch.object(os, "fchmod") as changes:
                     with self.assertRaisesRegex(ValueError, "Restore ownership") as raised:
                         fixture.repair()
@@ -1070,6 +1071,19 @@ class PermissionRepairTests(unittest.TestCase):
                 self.assertEqual(target.stat().st_mode & 0o777, 0o755)
                 self.assertTrue(link.is_symlink())
                 self.assertEqual((target.stat().st_ino, target.read_bytes(), os.readlink(link)), before)
+
+    def test_inline_platform_alias_matches_release_platforms(self):
+        expected = json.loads(INSTALLER.with_name("release-platforms.json").read_text())
+        found = []
+        for node in ast.walk(ast.parse(PERMISSION_SOURCE)):
+            if not isinstance(node, ast.Assign):
+                continue
+            if not any(isinstance(target, ast.Name) and target.id == "alias" for target in node.targets):
+                continue
+            mapping = getattr(getattr(node.value, "func", None), "value", None)
+            if isinstance(mapping, ast.Dict):
+                found.append(ast.literal_eval(mapping))
+        self.assertEqual(found, [expected])
 
     def test_component_intermediate_directory_modes_and_owner(self):
         for case in ("world", "group", "foreign"):
@@ -1233,6 +1247,52 @@ class PermissionRepairTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
                         self.repair()
                     changes.assert_not_called()
+
+    def test_component_link_text_change_same_identity_is_refused_before_chmod(self):
+        # Replacing a symlink assigns a new inode on APFS, so the re-check stat
+        # is given the pre-swap identity. The link text still changes for real.
+        link, target, _ = self.component_link("*")
+        target.chmod(0o775)
+        original_stat = os.stat
+        original_open = os.open
+        link_parent = link.parent.lstat().st_ino
+        target_parent = target.parent.lstat().st_ino
+        original_inode = link.lstat().st_ino
+        state = {"metadata": None, "served": 0, "swapped": False}
+
+        def observed_stat(name, *args, **kwargs):
+            found = original_stat(name, *args, **kwargs)
+            directory = kwargs.get("dir_fd")
+            if directory is None or str(name) != link.name or os.fstat(directory).st_ino != link_parent:
+                return found
+            if state["metadata"] is None:
+                state["metadata"] = found
+                return found
+            state["served"] += 1
+            return state["metadata"]
+
+        def swap_link(name, flags, *args, **kwargs):
+            directory = kwargs.get("dir_fd")
+            if (not state["swapped"] and directory is not None and str(name) == target.name
+                    and os.fstat(directory).st_ino == target_parent):
+                state["swapped"] = True
+                link.unlink()
+                link.symlink_to(self.binary)
+            return original_open(name, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "stat", side_effect=observed_stat), \
+                mock.patch.object(os, "open", side_effect=swap_link), \
+                mock.patch.object(os, "fchmod") as changes:
+            with self.assertRaisesRegex(ValueError, "Installation path changed"):
+                self.repair()
+            changes.assert_not_called()
+        self.assertTrue(state["swapped"])
+        self.assertGreaterEqual(state["served"], 1)
+        self.assertEqual(state["metadata"].st_ino, original_inode)
+        self.assertNotEqual(link.lstat().st_ino, original_inode)
+        self.assertEqual(os.readlink(link), str(self.binary))
+        self.assertEqual(target.read_bytes(), b"component executable")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o775)
 
     def test_component_bin_link_replaced_before_repair_is_refused(self):
         link, target, _ = self.component_link("*")
