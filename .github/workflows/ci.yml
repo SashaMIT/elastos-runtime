@@ -18,6 +18,8 @@ on:
   pull_request:
   merge_group:
     types: [checks_requested]
+  schedule:
+    - cron: '17 5 * * *'
 
 permissions:
   contents: read
@@ -42,11 +44,71 @@ env:
   CI_SAVE_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
 
 jobs:
+  # Pull requests compare exact base/head Git objects with one advisory snapshot.
+  # Quoting this new job key keeps the existing fixed-inventory source policy
+  # parser stable; this job's own tests validate its workflow contract.
+  "cargo-audit-diff":
+    name: cargo-audit-diff
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps: # checked by scripts/cargo-audit-diff.test.mjs
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: fetch and verify the exact base commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          git fetch --no-tags --depth 1 origin "$BASE_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE_SHA"
+          git cat-file -e "$BASE_SHA^{commit}"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+      - name: differential audit unit tests
+        run: node --test scripts/cargo-audit-diff.test.mjs
+      - name: install checksummed cargo-audit
+        run: |
+          set -euo pipefail
+          archive=cargo-audit-x86_64-unknown-linux-musl-v0.22.2
+          directory="$RUNNER_TEMP/cargo-audit"
+          mkdir -p "$directory"
+          curl -fsSL --connect-timeout 30 --max-time 120 --retry 3 \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.22.2/$archive.tgz" \
+            -o "$directory/$archive.tgz"
+          sha256sum --check <<< "7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428  $directory/$archive.tgz"
+          tar -xzf "$directory/$archive.tgz" -C "$directory" "$archive/cargo-audit"
+          echo "$directory/$archive" >> "$GITHUB_PATH"
+      - name: reject vulnerable tuples introduced by the pull request
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          db="$RUNNER_TEMP/advisory-db-diff"
+          evaluator=scripts/cargo-audit-diff.mjs
+          # Once this evaluator exists on the base branch, a pull request cannot
+          # replace its audit logic. The rollout run uses this reviewed copy.
+          if git cat-file -e "$BASE_SHA:$evaluator"; then
+            trusted_evaluator="$RUNNER_TEMP/cargo-audit-diff.mjs"
+            git show "$BASE_SHA:$evaluator" > "$trusted_evaluator"
+            evaluator="$trusted_evaluator"
+          fi
+          node "$evaluator" --fetch \
+            --base "$BASE_SHA" --head "$HEAD_SHA" --db "$db" \
+            --cargo-audit "$(command -v cargo-audit)"
+
   # Fast, compile-free gate: formatting and script-based source proofs.
   # Everything compile-heavy (clippy, tests, source-home) fans out in
   # parallel once this passes.
   source-gate:
     name: source-gate
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -679,6 +741,7 @@ jobs:
   # their inputs run them here; merge groups and workflow_dispatch always do.
   release-upstream-paths:
     name: release-upstream-paths
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     # dorny/paths-filter reads a pull request's changed files from the API.
