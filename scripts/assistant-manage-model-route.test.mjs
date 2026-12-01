@@ -52,7 +52,7 @@ const summary = {
 
 async function diskGuard() {
   const disk = await statfs(root);
-  assert.ok(disk.bavail * disk.bsize / 1024 >= 56663253, 'Stop: free disk is below 56,663,253 KiB');
+  assert.ok(disk.bavail * disk.bsize / 1024 >= 2 * 1024 * 1024, 'Stop: free disk is below 2 GiB');
 }
 async function source(path) {
   if (!files.has(path)) files.set(path, sourceRef
