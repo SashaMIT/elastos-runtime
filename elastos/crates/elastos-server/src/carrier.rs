@@ -13962,44 +13962,70 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn carrier_endpoint_update_check_close_deadline_keeps_hung_task_running() {
-        let warning = tempfile::NamedTempFile::new().unwrap();
+        #[derive(Clone)]
+        struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = LogWriter(Arc::clone(&output));
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)
             .with_max_level(tracing::Level::WARN)
-            .with_writer(std::sync::Mutex::new(warning.reopen().unwrap()))
+            .with_writer(move || writer.clone())
             .finish();
         let _subscriber = tracing::subscriber::set_default(subscriber);
-        let (started, starting) = tokio::sync::oneshot::channel();
-        let (release, paused) = tokio::sync::oneshot::channel();
-        let (finished, completion) = tokio::sync::oneshot::channel();
-        let drain = Arc::new(CarrierEndpointDrain::new(async move {
-            let _ = started.send(());
-            let _ = paused.await;
-            let _ = finished.send(());
-        }));
-        let owner = drain.clone();
-        let close =
-            tokio::spawn(async move { owner.close_with_deadline(Duration::from_secs(5)).await });
-        starting.await.unwrap();
-        tokio::time::advance(Duration::from_millis(4999)).await;
-        assert!(!close.is_finished(), "close keeps its full deadline");
-        tokio::time::advance(Duration::from_millis(1)).await;
-        let error = tokio::time::timeout(Duration::from_millis(1), close)
-            .await
-            .expect("hung close ends at five seconds")
-            .unwrap()
-            .unwrap_err();
-        assert!(error.is::<crate::update::UpdateSourceUnavailable>());
-        assert!(
-            drain.task.lock().await.is_some(),
-            "timed-out endpoint close task must remain owned"
-        );
-        release.send(()).unwrap();
-        drain.close().await;
-        completion.await.unwrap();
-        assert!(drain.task.lock().await.is_none(), "drain task was joined");
-        let log = std::fs::read_to_string(warning.path()).unwrap();
+
+        // A parallel test without a subscriber can register the warn! callsite
+        // while this thread sets its default subscriber; rebuilding the cache
+        // after first registration settles interest deterministically.
+        let mut log = String::new();
+        for _ in 0..3 {
+            output.lock().unwrap().clear();
+            tracing::callsite::rebuild_interest_cache();
+            let (started, starting) = tokio::sync::oneshot::channel();
+            let (release, paused) = tokio::sync::oneshot::channel();
+            let (finished, completion) = tokio::sync::oneshot::channel();
+            let drain = Arc::new(CarrierEndpointDrain::new(async move {
+                let _ = started.send(());
+                let _ = paused.await;
+                let _ = finished.send(());
+            }));
+            let owner = drain.clone();
+            let close =
+                tokio::spawn(
+                    async move { owner.close_with_deadline(Duration::from_secs(5)).await },
+                );
+            starting.await.unwrap();
+            tokio::time::advance(Duration::from_millis(4999)).await;
+            assert!(!close.is_finished(), "close keeps its full deadline");
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let error = tokio::time::timeout(Duration::from_millis(1), close)
+                .await
+                .expect("hung close ends at five seconds")
+                .unwrap()
+                .unwrap_err();
+            assert!(error.is::<crate::update::UpdateSourceUnavailable>());
+            assert!(
+                drain.task.lock().await.is_some(),
+                "timed-out endpoint close task must remain owned"
+            );
+            release.send(()).unwrap();
+            drain.close().await;
+            completion.await.unwrap();
+            assert!(drain.task.lock().await.is_none(), "drain task was joined");
+            log = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+            if !log.is_empty() {
+                break;
+            }
+        }
         assert_eq!(
             log.matches("update endpoint close timed out").count(),
             1,
