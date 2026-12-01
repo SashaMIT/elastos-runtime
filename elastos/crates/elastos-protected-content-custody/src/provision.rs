@@ -495,6 +495,19 @@ mod tests {
             predecessor.manifest().encrypted_content()
         );
         assert_eq!(successor.manifest().custody_epoch(), successor_epoch);
+        assert_eq!(
+            successor.manifest().threshold(),
+            ThresholdV1::new(2, 3).unwrap()
+        );
+        assert_eq!(
+            successor
+                .manifest()
+                .nodes()
+                .iter()
+                .map(|node| node.share_coordinate().get())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
         assert!(successor
             .manifest()
             .node(crate::test_support::node_public_key(3))
@@ -520,5 +533,272 @@ mod tests {
         ])
         .unwrap();
         assert!(recovered.matches_commitment(content_key().commitment()));
+    }
+
+    fn local_share(envelope: &CustodyEnvelopeV1, node_seed: u8) -> NodeLocalStoredShareV1 {
+        NodeLocalStoredShareV1::extract_from_envelope(
+            envelope,
+            crate::test_support::node_public_key(node_seed),
+        )
+        .unwrap()
+    }
+
+    fn successor_nodes() -> [ExactCustodyEnvelopeNodeV1; 3] {
+        [
+            ExactCustodyEnvelopeNodeV1::new(
+                crate::test_support::node_public_key(1),
+                node_custody_secret(1).public_key().unwrap(),
+            ),
+            ExactCustodyEnvelopeNodeV1::new(
+                crate::test_support::node_public_key(2),
+                node_custody_secret(2).public_key().unwrap(),
+            ),
+            ExactCustodyEnvelopeNodeV1::new(
+                crate::test_support::node_public_key(4),
+                node_custody_secret(4).public_key().unwrap(),
+            ),
+        ]
+    }
+
+    fn reshare_for_test(
+        predecessor_shares: [(&NodeLocalStoredShareV1, &NodeCustodySecretKeyV1); 2],
+        successor_nodes: &[ExactCustodyEnvelopeNodeV1],
+    ) -> Result<CustodyEnvelopeV1, CustodyError> {
+        let mut hpke_rng = HpkeStdRng::from_seed([0xa1; 32]);
+        let mut shamir_rng = ShamirStdRng::from_seed([0xa2; 32]);
+        reshare_custody_envelope_for_exact_nodes_with_rng(
+            predecessor_shares,
+            predecessor_shares[0].0.manifest().custody_pool(),
+            CustodyEpochIdentityV1::new(digest(0xa3), 512).unwrap(),
+            CustodyCommitteeAuthorizationIdentityV1::new(digest(0xa4), 512).unwrap(),
+            successor_nodes,
+            &mut hpke_rng,
+            &mut shamir_rng,
+        )
+    }
+
+    #[test]
+    fn reshare_rejects_duplicate_predecessor_share() {
+        let predecessor = provisioned_envelope();
+        let share_a = local_share(&predecessor, 1);
+        let secret_a = node_custody_secret(1);
+
+        assert!(matches!(
+            reshare_for_test(
+                [(&share_a, &secret_a), (&share_a, &secret_a)],
+                &successor_nodes(),
+            ),
+            Err(CustodyError::BindingMismatch("rollover_predecessor_shares"))
+        ));
+    }
+
+    #[test]
+    fn reshare_rejects_predecessor_from_a_different_envelope() {
+        let predecessor = provisioned_envelope();
+        let share_a = local_share(&predecessor, 1);
+        let mut stored_shares = predecessor.stored_shares().to_vec();
+        let node_c = crate::test_support::node_public_key(3);
+        let index = predecessor.manifest().node_index(node_c).unwrap();
+        stored_shares[index] = stored_shares[index].tamper_envelope();
+        let different =
+            CustodyEnvelopeV1::new(predecessor.manifest().clone(), stored_shares).unwrap();
+        let share_b = local_share(&different, 2);
+        let secret_a = node_custody_secret(1);
+        let secret_b = node_custody_secret(2);
+
+        assert!(matches!(
+            reshare_for_test(
+                [(&share_a, &secret_a), (&share_b, &secret_b)],
+                &successor_nodes(),
+            ),
+            Err(CustodyError::BindingMismatch("rollover_predecessor_shares"))
+        ));
+    }
+
+    #[test]
+    fn reshare_rejects_predecessor_from_a_different_epoch_manifest() {
+        let predecessor = provisioned_envelope();
+        let share_a = local_share(&predecessor, 1);
+        let manifest = CustodyEnvelopeManifestV1::new(
+            predecessor.manifest().encrypted_content().clone(),
+            predecessor.manifest().custody_pool(),
+            CustodyEpochIdentityV1::new(digest(0xb1), 512).unwrap(),
+            predecessor.manifest().custody_committee_authorization(),
+            predecessor.manifest().threshold(),
+            predecessor.manifest().content_key_commitment(),
+            predecessor.manifest().nodes().to_vec(),
+        )
+        .unwrap();
+        let different =
+            CustodyEnvelopeV1::new(manifest, predecessor.stored_shares().to_vec()).unwrap();
+        let share_b = local_share(&different, 2);
+        let secret_a = node_custody_secret(1);
+        let secret_b = node_custody_secret(2);
+
+        assert!(matches!(
+            reshare_for_test(
+                [(&share_a, &secret_a), (&share_b, &secret_b)],
+                &successor_nodes(),
+            ),
+            Err(CustodyError::BindingMismatch("rollover_predecessor_shares"))
+        ));
+    }
+
+    #[test]
+    fn reshare_rejects_wrong_predecessor_node_secret() {
+        let predecessor = provisioned_envelope();
+        let share_a = local_share(&predecessor, 1);
+        let share_b = local_share(&predecessor, 2);
+        let wrong_secret = node_custody_secret(2);
+        let secret_b = node_custody_secret(2);
+
+        assert!(matches!(
+            reshare_for_test(
+                [(&share_a, &wrong_secret), (&share_b, &secret_b)],
+                &successor_nodes(),
+            ),
+            Err(CustodyError::BindingMismatch("node_custody_public_key"))
+        ));
+    }
+
+    #[test]
+    fn reshare_rejects_predecessor_threshold_other_than_two_of_three() {
+        let predecessor = provisioned_envelope();
+        let manifest = CustodyEnvelopeManifestV1::new(
+            predecessor.manifest().encrypted_content().clone(),
+            predecessor.manifest().custody_pool(),
+            predecessor.manifest().custody_epoch(),
+            predecessor.manifest().custody_committee_authorization(),
+            ThresholdV1::new(3, 3).unwrap(),
+            predecessor.manifest().content_key_commitment(),
+            predecessor.manifest().nodes().to_vec(),
+        )
+        .unwrap();
+        let invalid =
+            CustodyEnvelopeV1::new(manifest, predecessor.stored_shares().to_vec()).unwrap();
+        let share_a = local_share(&invalid, 1);
+        let share_b = local_share(&invalid, 2);
+        let secret_a = node_custody_secret(1);
+        let secret_b = node_custody_secret(2);
+
+        assert!(matches!(
+            reshare_for_test(
+                [(&share_a, &secret_a), (&share_b, &secret_b)],
+                &successor_nodes(),
+            ),
+            Err(CustodyError::BindingMismatch("rollover_threshold"))
+        ));
+    }
+
+    #[test]
+    fn reshare_rejects_invalid_successor_node_sets() {
+        let predecessor = provisioned_envelope();
+        let share_a = local_share(&predecessor, 1);
+        let share_b = local_share(&predecessor, 2);
+        let secret_a = node_custody_secret(1);
+        let secret_b = node_custody_secret(2);
+        let shares = [(&share_a, &secret_a), (&share_b, &secret_b)];
+        let nodes = successor_nodes();
+        assert!(matches!(
+            reshare_for_test(shares, &nodes[..2]),
+            Err(CustodyError::BindingMismatch("custody_nodes"))
+        ));
+
+        let mut duplicate_node = nodes;
+        duplicate_node[1] = ExactCustodyEnvelopeNodeV1::new(
+            duplicate_node[0].node_public_key(),
+            duplicate_node[1].node_custody_public_key(),
+        );
+        assert!(matches!(
+            reshare_for_test(shares, &duplicate_node),
+            Err(CustodyError::BindingMismatch("custody_nodes"))
+        ));
+
+        let mut duplicate_custody_key = nodes;
+        duplicate_custody_key[1] = ExactCustodyEnvelopeNodeV1::new(
+            duplicate_custody_key[1].node_public_key(),
+            duplicate_custody_key[0].node_custody_public_key(),
+        );
+        assert!(matches!(
+            reshare_for_test(shares, &duplicate_custody_key),
+            Err(CustodyError::BindingMismatch("custody_nodes"))
+        ));
+    }
+
+    #[test]
+    fn reshare_rejects_tampered_predecessor_share_ciphertext() {
+        let predecessor = provisioned_envelope();
+        let mut stored_shares = predecessor.stored_shares().to_vec();
+        let node_a = crate::test_support::node_public_key(1);
+        let index = predecessor.manifest().node_index(node_a).unwrap();
+        stored_shares[index] = stored_shares[index].tamper_envelope();
+        let tampered =
+            CustodyEnvelopeV1::new(predecessor.manifest().clone(), stored_shares).unwrap();
+        let share_a = local_share(&tampered, 1);
+        let share_b = local_share(&tampered, 2);
+        let secret_a = node_custody_secret(1);
+        let secret_b = node_custody_secret(2);
+
+        assert!(matches!(
+            reshare_for_test(
+                [(&share_a, &secret_a), (&share_b, &secret_b)],
+                &successor_nodes(),
+            ),
+            Err(CustodyError::PqHybrid(_))
+        ));
+    }
+
+    #[test]
+    fn reshare_rejects_commitment_that_does_not_match_reconstructed_key() {
+        let predecessor = provisioned_envelope();
+        let manifest = CustodyEnvelopeManifestV1::new(
+            predecessor.manifest().encrypted_content().clone(),
+            predecessor.manifest().custody_pool(),
+            predecessor.manifest().custody_epoch(),
+            predecessor.manifest().custody_committee_authorization(),
+            predecessor.manifest().threshold(),
+            digest(0xc1),
+            predecessor.manifest().nodes().to_vec(),
+        )
+        .unwrap();
+        let mut stored_shares = predecessor.stored_shares().to_vec();
+        let mut hpke_rng = HpkeStdRng::from_seed([0xc2; 32]);
+        for node_seed in [1, 2] {
+            let node_public_key = crate::test_support::node_public_key(node_seed);
+            let opened = open_share(
+                predecessor.stored_share_for_node(node_public_key).unwrap(),
+                node_custody_secret(node_seed).secret_bytes(),
+                elastos_protected_content_contracts::STORED_SHARE_HPKE_INFO_V1,
+                &predecessor
+                    .manifest()
+                    .stored_share_aad_bytes_for_node(node_public_key)
+                    .unwrap(),
+            )
+            .unwrap();
+            let index = manifest.node_index(node_public_key).unwrap();
+            stored_shares[index] = seal_share(
+                manifest.nodes()[index].custody_public_key().as_bytes(),
+                elastos_protected_content_contracts::STORED_SHARE_HPKE_INFO_V1,
+                &manifest
+                    .stored_share_aad_bytes_for_node(node_public_key)
+                    .unwrap(),
+                &opened,
+                &mut hpke_rng,
+            )
+            .unwrap();
+        }
+        let mismatched = CustodyEnvelopeV1::new(manifest, stored_shares).unwrap();
+        let share_a = local_share(&mismatched, 1);
+        let share_b = local_share(&mismatched, 2);
+        let secret_a = node_custody_secret(1);
+        let secret_b = node_custody_secret(2);
+
+        assert!(matches!(
+            reshare_for_test(
+                [(&share_a, &secret_a), (&share_b, &secret_b)],
+                &successor_nodes(),
+            ),
+            Err(CustodyError::ContentKeyCommitmentMismatch)
+        ));
     }
 }

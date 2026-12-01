@@ -215,7 +215,10 @@ fn owner_descriptor_covers_installed_epoch_and_members() {
         let roles = member.roles();
         assert!(roles.hold && roles.serve && roles.seal);
     }
-    assert_eq!(*statement.serve_policy(), ServePolicyV1::DEFAULT);
+    assert_eq!(
+        *statement.serve_policy(),
+        ServePolicyV1::recommended_for_total(3)
+    );
     assert_eq!(
         statement.mint_policy(),
         &MintPolicyV1::owner_default(own_runtime_issuer(&owner.data_dir).unwrap())
@@ -256,7 +259,7 @@ async fn policy_change_bumps_sequence() {
     let now = now();
     let first = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
     let serve = ServePolicyV1 {
-        max_servers_per_session: 2,
+        max_servers_per_session: 3,
         ..ServePolicyV1::DEFAULT
     };
     let changed = set_owner_policies(
@@ -941,7 +944,7 @@ async fn member_orders_descriptors_by_sequence_within_its_served_pool() {
         &lock_custody_writes().await,
         &owner.data_dir,
         ServePolicyV1 {
-            max_servers_per_session: 2,
+            max_servers_per_session: 3,
             ..ServePolicyV1::DEFAULT
         },
         first.statement().mint_policy().clone(),
@@ -1481,7 +1484,7 @@ async fn guard_provisioning_under_a_descriptor_older_than_the_kept_one_is_refuse
         &lock_custody_writes().await,
         &owner.data_dir,
         ServePolicyV1 {
-            max_servers_per_session: 2,
+            max_servers_per_session: 3,
             ..ServePolicyV1::DEFAULT
         },
         first.statement().mint_policy().clone(),
@@ -1515,4 +1518,30 @@ fn owner_pool_is_held_by_the_owners_own_root() {
             descriptor.statement().sequence()
         ),
     }
+}
+
+#[tokio::test]
+async fn owner_descriptor_preserves_stored_default_serve_policy() {
+    let owner = terminal_owner();
+    let now = now();
+    let first = owner_descriptor(&owner.data_dir, now).unwrap().unwrap();
+    assert_eq!(
+        *first.statement().serve_policy(),
+        ServePolicyV1::recommended_for_total(3)
+    );
+    let stored_default = set_owner_policies(
+        &lock_custody_writes().await,
+        &owner.data_dir,
+        ServePolicyV1::DEFAULT,
+        first.statement().mint_policy().clone(),
+        now + 1,
+    )
+    .unwrap();
+    assert_eq!(
+        *stored_default.statement().serve_policy(),
+        ServePolicyV1::DEFAULT
+    );
+    let reread = owner_descriptor(&owner.data_dir, now + 2).unwrap().unwrap();
+    assert_eq!(reread, stored_default);
+    assert_eq!(*reread.statement().serve_policy(), ServePolicyV1::DEFAULT);
 }
