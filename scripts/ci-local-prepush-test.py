@@ -552,11 +552,14 @@ class PrepushTests(unittest.TestCase):
         result = self.invoke(extra={"PREPUSH_SOURCE_GATE_FAIL": "1"})
         self.assert_stopped(result, "scripts/test-source-gate.sh")
         self.assertIn("✖ fixture source gate", result.stdout)
-        self.assertTrue(any(c["tool"] == "node" and "--test" in c["args"] for c in self.commands()))
+        # Source-gate runs before the longer behaviour suite and Cargo checks.
+        self.assertFalse(any(c["tool"] == "node" and "--test" in c["args"] for c in self.commands()))
         self.assertFalse(any(c["tool"] == "cargo" for c in self.commands()))
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("+ ./scripts/test-source-gate.sh", result.stdout)
+        self.assertLess(result.stdout.index("+ ./scripts/test-source-gate.sh"),
+                        result.stdout.index("+ ./scripts/test-behaviour.sh"))
 
     def test_shared_runtime_input_seeds_all_members(self):
         self.git("reset", "--hard", "HEAD~1")
