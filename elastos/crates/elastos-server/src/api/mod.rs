@@ -19,6 +19,7 @@ pub use capsule_inventory::preparation::{
 };
 pub mod gateway;
 pub(crate) mod gateway_local_control;
+pub(crate) mod gateway_public_web_viewer;
 pub mod handlers;
 #[cfg(unix)]
 mod hosted_egress_admission;
