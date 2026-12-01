@@ -255,18 +255,10 @@ export function libraryHandoffApplyPlan({ submitting, listed }) {
   return { action: "apply" };
 }
 
-/** Copy text in the browser, with a hidden-field fallback. */
+/** Copy text inside the sandboxed frame via hidden-field selection. */
 export async function copyTextToClipboard(text, doc = document) {
   const value = String(text ?? "");
   if (!value) return false;
-  try {
-    if (globalThis.navigator?.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value);
-      return true;
-    }
-  } catch {
-    // Fall through to execCommand.
-  }
   try {
     const area = doc.createElement("textarea");
     area.value = value;
