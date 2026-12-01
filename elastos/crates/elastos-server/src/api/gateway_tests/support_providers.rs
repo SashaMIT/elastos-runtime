@@ -1643,9 +1643,10 @@ impl TwoRuntimeContentProvider {
                 "cid": cid,
                 "uri": format!("elastos://{cid}"),
                 "availability": {
-                    "status": "carrier_announced",
+                    "status": "network_available",
                     "provider": "two-runtime-content-provider",
-                    "replicas": 1,
+                    "replicas": 3,
+                    "live_multi_peer_proof": true,
                 }
             }
         }))
@@ -1676,9 +1677,9 @@ impl TwoRuntimeContentProvider {
             policy: "protected-content-replication/v1".to_string(),
             // The creator's Home holds the one copy: its verified pin, announced
             // over Carrier with no other peer holding it.
-            status: "carrier_announced".to_string(),
-            replicas: 1,
-            peer_selection: json!({"live_multi_peer_proof": false}),
+            status: "network_available".to_string(),
+            replicas: 3,
+            peer_selection: json!({"live_multi_peer_proof": true}),
             quota: json!({}),
             repair_worker: json!({}),
             storage_market: json!({}),
@@ -1700,9 +1701,10 @@ impl TwoRuntimeContentProvider {
                 "cid": cid,
                 "uri": format!("elastos://{cid}"),
                 "availability": {
-                    "status": "carrier_announced",
+                    "status": "network_available",
                     "provider": "two-runtime-content-provider",
-                    "replicas": 1,
+                    "replicas": 3,
+                    "live_multi_peer_proof": true,
                 },
                 "receipt": crate::content::SignedAvailabilityReceipt {
                     payload,
