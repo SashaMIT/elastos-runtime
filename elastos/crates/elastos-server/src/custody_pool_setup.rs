@@ -3341,9 +3341,9 @@ pub(crate) mod tests {
         assert_eq!(copies.result, CheckOutcome::Pass);
         assert_eq!(copies.names, ["Alice", "Bob"]);
 
-        // Live checks start from two slots: too few members fail. The
-        // creator's Home holds the one required copy, so no remote copy is
-        // needed.
+        // Live checks start from two slots: too few members fail. With a
+        // 3-copy mint target (local publisher + two remote copies), one
+        // remote keeper receives advisory guidance rather than Pass.
         let results = check(
             dir.path(),
             &[
@@ -3359,7 +3359,7 @@ pub(crate) mod tests {
         assert_eq!(run_by.names, ["Lisbon", "Oslo"]);
         assert_eq!(run_by.detail.as_deref(), Some("Alice"));
         let copies = result(&results, "copies");
-        assert_eq!(copies.result, CheckOutcome::Pass);
+        assert_eq!(copies.result, CheckOutcome::Advice);
         assert_eq!(copies.names, ["Alice"]);
     }
 
