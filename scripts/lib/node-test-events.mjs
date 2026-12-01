@@ -18,7 +18,10 @@ if (process.env.NODE_TEST_CONTEXT === "child-v8" && process.env.NODE_TEST_GUARD_
 export default async function* events(source) {
   for await (const { type, data } of source) {
     if (["test:enqueue", "test:dequeue", "test:pass", "test:fail", "test:complete", "test:summary", "test:stdout", "test:stderr"].includes(type)) {
-      writeSync(3, `${JSON.stringify({ type, data })}\n`);
+      // An Error serializes as {}; keep the failure text the guard reports on --bail.
+      const error = type === "test:fail" ? data.details?.error : undefined;
+      const sent = error ? { ...data, details: { ...data.details, error: { message: String(error.cause?.message ?? error.message ?? error).slice(0, 2000) } } } : data;
+      writeSync(3, `${JSON.stringify({ type, data: sent })}\n`);
     }
   }
 }

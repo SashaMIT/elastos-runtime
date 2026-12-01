@@ -94,6 +94,10 @@ jobs:
           DEBUG: pw:install
         run: ./scripts/test-behaviour.sh inputs
       - name: JavaScript behavior tests
+        env:
+          # A pull request stops at its first failed file for a fast verdict.
+          # Pushes, the merge queue and dispatches run every file for evidence.
+          ELASTOS_TEST_BAIL: ${{ github.event_name == 'pull_request' && '1' || '' }}
         run: ./scripts/test-behaviour.sh
       - name: Browser startup status screenshots
         if: always()
