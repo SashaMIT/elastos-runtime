@@ -319,17 +319,41 @@ struct Pending {
 }
 
 fn read_record(path: &Path) -> anyhow::Result<Record> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("managed runtime ownership record has no name"))?;
+    read_record_file(file, name)
+}
+
+fn read_record_at(
+    directory: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+) -> anyhow::Result<Record> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
+    let file = openat(
+        directory,
+        Path::new(name),
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    )?;
+    read_record_file(std::fs::File::from(file), name)
+}
+
+fn read_record_file(file: std::fs::File, name: &std::ffi::OsStr) -> anyhow::Result<Record> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
     anyhow::ensure!(
         metadata.is_file()
-            && metadata.mode() & 0o777 == 0o600
+            && metadata.mode() & 0o7777 == 0o600
             && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.nlink() == 1
             && metadata.len() <= 64 * 1024,
         "invalid managed runtime ownership record"
     );
@@ -341,14 +365,98 @@ fn read_record(path: &Path) -> anyhow::Result<Record> {
     );
     let record: Record = serde_json::from_slice(&bytes)?;
     anyhow::ensure!(
-        path.file_name().and_then(|name| name.to_str())
-            == Some(format!("{}.json", record.pid).as_str())
+        name.to_str() == Some(format!("{}.json", record.pid).as_str())
             && !record.process_start.is_empty()
             && record.process_start.len() <= 256
             && record.coords_path.is_absolute(),
         "managed runtime ownership record is incomplete"
     );
     Ok(record)
+}
+
+fn open_directory(path: &Path) -> nix::Result<std::fs::File> {
+    use nix::fcntl::{open, OFlag};
+    use nix::sys::stat::Mode;
+    open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW,
+        Mode::empty(),
+    )
+    .map(std::fs::File::from)
+}
+
+fn open_directory_at(
+    directory: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+) -> nix::Result<std::fs::File> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
+    openat(
+        directory,
+        Path::new(name),
+        OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW,
+        Mode::empty(),
+    )
+    .map(std::fs::File::from)
+}
+
+struct DirectoryStream(*mut libc::DIR);
+
+impl Drop for DirectoryStream {
+    fn drop(&mut self) {
+        // SAFETY: fdopendir returned this unique stream and Drop runs once.
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
+fn directory_names(
+    directory: &impl std::os::fd::AsFd,
+    limit: usize,
+) -> anyhow::Result<Vec<std::ffi::OsString>> {
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::ffi::OsStringExt;
+
+    let duplicate = nix::unistd::dup(directory)?;
+    let raw = duplicate.into_raw_fd();
+    // SAFETY: raw is a valid owned directory descriptor. A successful call
+    // transfers it to the returned DIR stream.
+    let stream = unsafe { libc::fdopendir(raw) };
+    if stream.is_null() {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: fdopendir failed, so ownership of raw was not transferred.
+        unsafe {
+            libc::close(raw);
+        }
+        return Err(error.into());
+    }
+    let stream = DirectoryStream(stream);
+    let mut names = Vec::new();
+    loop {
+        nix::errno::Errno::clear();
+        // SAFETY: stream remains valid for this loop and readdir owns its
+        // internal entry buffer until the next call.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let errno = nix::errno::Errno::last_raw();
+            if errno == 0 {
+                break;
+            }
+            return Err(std::io::Error::from_raw_os_error(errno).into());
+        }
+        // SAFETY: POSIX guarantees that d_name is NUL-terminated for a
+        // successfully returned directory entry.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." {
+            anyhow::ensure!(
+                names.len() < limit,
+                "gateway ownership scan exceeded its bound"
+            );
+            names.push(std::ffi::OsString::from_vec(name.to_vec()));
+        }
+    }
+    Ok(names)
 }
 
 fn validate_record_birth(record: &Record) -> anyhow::Result<()> {
@@ -506,14 +614,7 @@ fn settle_record_with_observer(
 }
 
 fn retire_record(entry: Pending) -> anyhow::Result<()> {
-    // Preserve a record which a concurrent owner replaced during inspection.
-    let current = read_record(&entry.path)?;
-    anyhow::ensure!(
-        current.pid == entry.record.pid
-            && current.process_start == entry.record.process_start
-            && current.coords_path == entry.record.coords_path,
-        "managed runtime ownership record changed during cleanup"
-    );
+    ensure_record_unchanged(&entry)?;
     anyhow::ensure!(
         process_ownership::generation_gone(entry.record.pid, &entry.record.process_start)
             .context("confirm managed runtime generation disappearance during retirement")?,
@@ -528,22 +629,258 @@ fn retire_record(entry: Pending) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn ensure_record_unchanged(entry: &Pending) -> anyhow::Result<()> {
+    // Preserve a record which a concurrent owner replaced during inspection.
+    let current = read_record(&entry.path)?;
+    anyhow::ensure!(
+        same_record(&current, &entry.record),
+        "managed runtime ownership record changed during cleanup"
+    );
+    Ok(())
+}
+
+fn same_record(left: &Record, right: &Record) -> bool {
+    left.pid == right.pid
+        && left.process_start == right.process_start
+        && left.coords_path == right.coords_path
+}
+
+enum ProcessStart<'a> {
+    Linux { boot: Option<&'a str>, ticks: u64 },
+    Macos { seconds: u64, micros: u64 },
+}
+
+fn parse_process_start(value: &str) -> Option<ProcessStart<'_>> {
+    let fields = value.split(':').collect::<Vec<_>>();
+    match fields.as_slice() {
+        ["linux", ticks] => Some(ProcessStart::Linux {
+            boot: None,
+            ticks: ticks.parse().ok()?,
+        }),
+        ["linux", boot, ticks] if !boot.is_empty() => Some(ProcessStart::Linux {
+            boot: Some(boot),
+            ticks: ticks.parse().ok()?,
+        }),
+        ["macos", seconds, micros] => Some(ProcessStart::Macos {
+            seconds: seconds.parse().ok()?,
+            micros: micros.parse().ok()?,
+        }),
+        _ => None,
+    }
+}
+
+fn same_process_start(recorded: &str, current: &str) -> Option<bool> {
+    match (
+        parse_process_start(recorded)?,
+        parse_process_start(current)?,
+    ) {
+        (
+            ProcessStart::Linux {
+                boot: recorded_boot,
+                ticks: recorded_ticks,
+            },
+            ProcessStart::Linux {
+                boot: current_boot,
+                ticks: current_ticks,
+            },
+        ) => Some(
+            recorded_ticks == current_ticks
+                && match (recorded_boot, current_boot) {
+                    (Some(recorded), Some(current)) => recorded == current,
+                    _ => true,
+                },
+        ),
+        (
+            ProcessStart::Macos {
+                seconds: recorded_seconds,
+                micros: recorded_micros,
+            },
+            ProcessStart::Macos {
+                seconds: current_seconds,
+                micros: current_micros,
+            },
+        ) => Some(recorded_seconds == current_seconds && recorded_micros == current_micros),
+        _ => Some(false),
+    }
+}
+
+enum ReconciledGeneration {
+    Gone,
+    Live,
+    ReusedPid,
+}
+
+fn retire_reconciled_record_at(
+    directory: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+    record: &Record,
+    reconciliation: ReconciledGeneration,
+) -> anyhow::Result<()> {
+    let current = read_record_at(directory, name)?;
+    anyhow::ensure!(
+        same_record(&current, record),
+        "managed runtime ownership record changed during reconciliation"
+    );
+    match reconciliation {
+        ReconciledGeneration::Gone => {
+            anyhow::ensure!(
+                process_ownership::generation_gone(record.pid, &record.process_start).context(
+                    "confirm managed runtime generation disappearance during reconciliation"
+                )?,
+                "managed runtime generation returned during reconciliation"
+            );
+            if read_private_runtime_coords(&record.coords_path)
+                .is_some_and(|coords| coords.pid == record.pid)
+            {
+                std::fs::remove_file(&record.coords_path)?;
+            }
+        }
+        ReconciledGeneration::ReusedPid => {
+            // The live process owns this reused PID. Its coordinates cannot be
+            // matched to the old birth identity, so preserve them.
+        }
+        ReconciledGeneration::Live => {
+            anyhow::bail!("live managed runtime cannot be retired")
+        }
+    }
+    nix::unistd::unlinkat(
+        directory,
+        Path::new(name),
+        nix::unistd::UnlinkatFlags::NoRemoveDir,
+    )?;
+    Ok(())
+}
+
+fn remove_opened_directory(
+    parent: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+    opened: &std::fs::File,
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let current = open_directory_at(parent, name)?;
+    let opened_metadata = opened.metadata()?;
+    let current_metadata = current.metadata()?;
+    anyhow::ensure!(
+        opened_metadata.dev() == current_metadata.dev()
+            && opened_metadata.ino() == current_metadata.ino(),
+        "gateway ownership generation changed during reconciliation"
+    );
+    drop(current);
+    nix::unistd::unlinkat(
+        parent,
+        Path::new(name),
+        nix::unistd::UnlinkatFlags::RemoveDir,
+    )?;
+    Ok(())
+}
+
+fn reconciled_generation(record: &Record) -> anyhow::Result<ReconciledGeneration> {
+    if let Some(current) = process_ownership::process_identity(record.pid)
+        .context("inspect managed runtime birth during reconciliation")?
+    {
+        let same = same_process_start(&record.process_start, &current)
+            .ok_or_else(|| anyhow::anyhow!("managed runtime birth record is imprecise"))?;
+        if same {
+            return Ok(ReconciledGeneration::Live);
+        }
+        return Ok(ReconciledGeneration::ReusedPid);
+    }
+    if process_ownership::generation_gone(record.pid, &record.process_start)
+        .context("confirm managed runtime generation during reconciliation")?
+    {
+        Ok(ReconciledGeneration::Gone)
+    } else {
+        Ok(ReconciledGeneration::Live)
+    }
+}
+
 pub(crate) fn refuse_unreconciled_groups(data_dir: &Path) -> anyhow::Result<()> {
-    let generations = match std::fs::read_dir(data_dir.join("gateway-owned-runtimes")) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    use std::os::unix::fs::MetadataExt;
+
+    let root_path = data_dir.join("gateway-owned-runtimes");
+    let root = match open_directory(&root_path) {
+        Ok(root) => root,
+        Err(nix::errno::Errno::ENOENT) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    for (index, generation) in generations.enumerate() {
-        anyhow::ensure!(index < 4096, "gateway ownership scan exceeded its bound");
-        let generation = generation?;
-        anyhow::ensure!(
-            generation.file_type()?.is_dir(),
-            "gateway ownership entry needs reconciliation"
-        );
-        anyhow::ensure!(
-            std::fs::read_dir(generation.path())?.next().is_none(),
-            "gateway owned groups still need reconciliation"
+    let root_metadata = root.metadata()?;
+    anyhow::ensure!(
+        root_metadata.uid() == unsafe { libc::geteuid() } && root_metadata.mode() & 0o022 == 0,
+        "gateway ownership root permissions need reconciliation"
+    );
+    let generations = directory_names(&root, 4096)?;
+    let mut failures = Vec::new();
+    let mut record_count = 0usize;
+    for generation_name in generations {
+        let generation = match open_directory_at(&root, &generation_name) {
+            Ok(generation) => generation,
+            Err(error) => {
+                failures.push(format!("open gateway ownership generation: {error}"));
+                continue;
+            }
+        };
+        let metadata = generation.metadata()?;
+        if !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o7777 != 0o700
+        {
+            failures.push("gateway ownership generation permissions need reconciliation".into());
+            continue;
+        }
+        let records = match directory_names(&generation, 4096 - record_count) {
+            Ok(records) => records,
+            Err(error) => {
+                failures.push(format!("scan gateway ownership generation: {error:#}"));
+                continue;
+            }
+        };
+        record_count += records.len();
+        let mut blocked = false;
+        for record_name in records {
+            let result: anyhow::Result<bool> = (|| {
+                let record = read_record_at(&generation, &record_name)?;
+                anyhow::ensure!(
+                    record.coords_path.starts_with(data_dir)
+                        && !record
+                            .coords_path
+                            .components()
+                            .any(|part| matches!(part, std::path::Component::ParentDir)),
+                    "managed runtime coordinates are outside their owner data root"
+                );
+                let reconciled = reconciled_generation(&record)?;
+                match reconciled {
+                    ReconciledGeneration::Live => return Ok(false),
+                    stale => {
+                        retire_reconciled_record_at(&generation, &record_name, &record, stale)?;
+                    }
+                }
+                Ok(true)
+            })();
+            match result {
+                Ok(true) => {}
+                Ok(false) => {
+                    blocked = true;
+                    failures.push("gateway owned groups still need reconciliation".to_owned());
+                }
+                Err(error) => {
+                    blocked = true;
+                    failures.push(format!("{error:#}"));
+                }
+            }
+        }
+        if !blocked {
+            if let Err(error) = remove_opened_directory(&root, &generation_name, &generation) {
+                failures.push(format!(
+                    "remove empty gateway ownership generation: {error:#}"
+                ));
+            }
+        }
+    }
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "gateway owned group reconciliation incomplete: {}",
+            failures.join("; ")
         );
     }
     Ok(())
@@ -591,6 +928,22 @@ mod tests {
         let published = publish_gateway_runtime_coords(data, coords).unwrap();
         let owner = Owner::read(data).unwrap();
         (published, owner)
+    }
+
+    fn write_fixture_record(directory: &Path, record: &Record) -> PathBuf {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join(format!("{}.json", record.pid));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        serde_json::to_writer(file, record).unwrap();
+        path
     }
 
     #[test]
@@ -899,6 +1252,135 @@ mod tests {
         foreign.ready();
         shutdown(Some(owner)).await.unwrap();
         refuse_unreconciled_groups(temp.path()).unwrap();
+    }
+
+    #[test]
+    fn reconciliation_retires_a_finished_process_record_and_empty_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let generation = temp
+            .path()
+            .join("gateway-owned-runtimes")
+            .join("earlier-run");
+        let child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut child = StartingChild::new(child, None, &temp.path().join("unused.json")).unwrap();
+        let pid = child.child.id();
+        let process_start = process_start(pid).unwrap();
+        child.child.kill().unwrap();
+        child.child.wait().unwrap();
+        child.ready();
+
+        let record = write_fixture_record(
+            &generation,
+            &Record {
+                pid,
+                process_start,
+                coords_path: temp.path().join("finished-coords.json"),
+            },
+        );
+
+        refuse_unreconciled_groups(temp.path()).unwrap();
+        assert!(!record.exists());
+        assert!(!generation.exists());
+    }
+
+    #[test]
+    fn reconciliation_preserves_a_matching_live_process_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let generation = temp
+            .path()
+            .join("gateway-owned-runtimes")
+            .join("earlier-run");
+        let child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut child = StartingChild::new(child, None, &temp.path().join("unused.json")).unwrap();
+        let pid = child.child.id();
+        let record = write_fixture_record(
+            &generation,
+            &Record {
+                pid,
+                process_start: process_start(pid).unwrap(),
+                coords_path: temp.path().join("live-coords.json"),
+            },
+        );
+
+        assert!(refuse_unreconciled_groups(temp.path()).is_err());
+        assert!(record.exists());
+        child.child.kill().unwrap();
+        child.child.wait().unwrap();
+        child.ready();
+    }
+
+    #[test]
+    fn reconciliation_retires_a_reused_pid_record_without_touching_the_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let generation = temp
+            .path()
+            .join("gateway-owned-runtimes")
+            .join("earlier-run");
+        let pid = std::process::id();
+        let current = process_start(pid).unwrap();
+        let reused_start = if current.starts_with("linux:") {
+            "linux:0"
+        } else {
+            "macos:0:0"
+        };
+        assert_ne!(current, reused_start);
+        let coords_path = temp.path().join("reused-coords.json");
+        write_runtime_coords(
+            &coords_path,
+            &RuntimeCoords {
+                api_url: "http://127.0.0.1:1".into(),
+                attach_secret: "unrelated".into(),
+                pid,
+                runtime_kind: RUNTIME_KIND_MANAGED_HOME.into(),
+                binary_sha256: String::new(),
+                policy_sha256: String::new(),
+                dependency_sha256: String::new(),
+                generation: "unrelated-live-process".into(),
+                home_url: String::new(),
+            },
+        )
+        .unwrap();
+        let record = write_fixture_record(
+            &generation,
+            &Record {
+                pid,
+                process_start: reused_start.into(),
+                coords_path: coords_path.clone(),
+            },
+        );
+
+        refuse_unreconciled_groups(temp.path()).unwrap();
+        assert!(!record.exists());
+        assert!(!generation.exists());
+        assert!(pid_is_alive(pid));
+        assert!(
+            coords_path.exists(),
+            "unrelated live coordinates were removed"
+        );
+    }
+
+    #[test]
+    fn linux_process_start_comparison_tolerates_optional_boot_identity() {
+        assert_eq!(
+            same_process_start("linux:123", "linux:boot-id:123"),
+            Some(true)
+        );
+        assert_eq!(
+            same_process_start("linux:first:123", "linux:second:123"),
+            Some(false)
+        );
+        assert_eq!(
+            same_process_start("linux:boot-id:123", "linux:boot-id:124"),
+            Some(false)
+        );
     }
 
     #[tokio::test]
