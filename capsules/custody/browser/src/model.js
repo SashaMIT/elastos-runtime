@@ -9,6 +9,7 @@ const TERM_LABELS = Object.freeze({
   182: "6 months",
   365: "1 year",
   730: "2 years",
+  65535: "No expiry (evergreen)",
 });
 export const DEFAULT_TERM_DAYS = 365;
 const MAX_LABEL_BYTES = 64;
@@ -26,7 +27,10 @@ export const SLOT_UNAVAILABLE_LINE = "Custody is temporarily unavailable. Try ag
 export const HOLDS_CUSTODY_LINE = "This Home already holds a custody state, so it cannot offer custody.";
 export const OFFER_UNREAD_LINE = "This Home could not read its custody offer. Try again.";
 // #388 A1: only a WCI-operated host takes custody, pool or seal roles.
-export const HOST_TRUST_REQUIRED_LINE = "This Home is not set up as a WCI-operated host.";
+export const HOST_TRUST_REQUIRED_LINE =
+  "This Home is not set up as a WCI-operated host. Run elastos custody host init, restart Home, then try again.";
+export const STORAGE_MAX_UNSET_LINE =
+  "This Home has no storage maximum for hosted content. Set a maximum with elastos custody host init, restart Home, then try again.";
 const MESSAGES_OFF_REFUSED_LINE = "Custody messages are off on this Home. Enable custody messages, then try again.";
 const NO_PROFILE_LINE = "Save your Profile before you enable custody messages.";
 const PASSKEY_FAILED_LINE = "Passkey verification failed.";
@@ -318,7 +322,9 @@ export function installSlots(slots) {
 export function errorView(error) {
   const code = readText(error?.code);
   const detail = readText(error?.detail);
-  const reason = detail ? `Reason: ${detail}` : "";
+  const fix = readText(error?.fix);
+  const fixReason = fix ? `Fix: ${fix}` : "";
+  const reason = [detail ? `Reason: ${detail}` : "", fixReason].filter(Boolean).join(" ");
   switch (code) {
     case "already_installed":
       return { line: "This Home already has a pool. Nothing changed.", reason: "" };
@@ -344,7 +350,11 @@ export function errorView(error) {
     case "already_holds_custody":
       return { line: HOLDS_CUSTODY_LINE, reason: "" };
     case "host_trust_required":
-      return { line: HOST_TRUST_REQUIRED_LINE, reason: "" };
+      return { line: HOST_TRUST_REQUIRED_LINE, reason };
+    case "storage_max_unset":
+      return { line: STORAGE_MAX_UNSET_LINE, reason };
+    case "too_many_pools":
+      return { line: "This Home already uses as many pools as it can.", reason };
     case "messages_not_enabled":
       return { line: MESSAGES_OFF_REFUSED_LINE, reason: "" };
     case "no_profile":

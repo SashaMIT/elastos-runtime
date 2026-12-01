@@ -53,8 +53,10 @@ const PART_RESPONSE_KEYS = [
 const FORBIDDEN_FIELDS = new Set(["cek", "content_key", "iv", "share"]);
 const MAX_SCAN_NODES = 10000;
 
-const FILE_UNAVAILABLE = "This file is unavailable.";
+const FILE_UNAVAILABLE = "Could not open this item right now. Try again shortly.";
 const PART_UNAVAILABLE = "Part of this file is unavailable.";
+const HOST_RETRY_COPY = "Reconnecting to another host server...";
+const BUYER_INTERNAL_MESSAGE = /\b(runtime|custody|pool|decrypt server|eligible storage|add the pool)\b/i;
 const SESSION_UNAVAILABLE = "This file could not be closed.";
 const WRONG_KIND = "This file plays in Elacity Player.";
 const TOO_LARGE = "This file is too large for this reader to open.";
@@ -89,6 +91,22 @@ export const OPEN_PROGRESS_SCHEMA = "elastos.protected-content.open-progress/v1"
 export const POOL_SESSION_RENEWAL_REQUIRED = "pool_session_renewal_required";
 /** Runtime's typed answer for a pool read that got no part (J3-F10, D6). */
 export const POOL_READ_UNAVAILABLE = "pool_read_unavailable";
+
+/**
+ * What everyday Buyers see from a provider message: no custody or Runtime
+ * jargon, and a distinct line for transient host retries.
+ */
+export function buyerFacingReaderMessage(message, fallback, { code } = {}) {
+  const text = String(message || "").trim();
+  if (code === POOL_READ_UNAVAILABLE) {
+    return HOST_RETRY_COPY;
+  }
+  if (!text || BUYER_INTERNAL_MESSAGE.test(text)) {
+    return fallback;
+  }
+  return text;
+}
+
 // J3-F10 (D6): a read the pool dropped before the rights expire is asked
 // again on its own, this many times at this interval, before the stall holds
 // until the rights expiry. Try again stays offered the whole time.
@@ -597,7 +615,8 @@ export function createReaderController({
   }
 
   function messageOf(error, fallback) {
-    return error instanceof Error && error.message ? error.message : fallback;
+    const raw = error instanceof Error && error.message ? error.message : fallback;
+    return buyerFacingReaderMessage(raw, fallback, { code: error?.code });
   }
 
   async function postProvider(op, body, options = {}) {
@@ -656,8 +675,10 @@ export function createReaderController({
   }
 
   /** An explicit retry after a terminal failure, asked for by the person. */
+  let restartInFlight = false;
   async function restart() {
-    if (disposed) return;
+    if (disposed || restartInFlight) return;
+    restartInFlight = true;
     failed = false;
     closed = false;
     closePromise = null;
@@ -666,7 +687,11 @@ export function createReaderController({
     attempts = 0;
     resumeStage = "";
     retryButton = null;
-    await attemptOpen();
+    try {
+      await attemptOpen();
+    } finally {
+      restartInFlight = false;
+    }
   }
 
   /**
@@ -967,6 +992,8 @@ export function createReaderController({
       session = parseViewerOpenData(reply, mintId);
       const kind = kindFor(session.contentType);
       kindLabel.textContent = describeKind(kind);
+      setStatus("Downloading your file...");
+      showEmpty("Downloading your file...");
       const bytes = await assembleBytes(await readAllBlob());
       setStatus("Preparing the view...");
       view = await render(session.contentType)({

@@ -1582,7 +1582,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ${emptyState(
           "Channels need your approval",
           state.shopsAwaitingApproval
-            ? "Approve “Marketplace requests the channel and sales index” in your Inbox, then choose Check again."
+            ? "Approve “Marketplace requests the channel list” in your Inbox, then choose Check again."
             : "Marketplace can list the channels publishing protected items by reading an on-chain index. Buying and opening work without it.",
           icons.package,
         )}
@@ -1802,6 +1802,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         state.search ? "Try a different search." : "Items listed on this Home appear here.",
         icons.media,
       );
+      bindAppActions(els.storeSections);
       return;
     }
     const sorted = sortExploreListings(listings);
@@ -1823,6 +1824,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         "This shelf holds nothing in the kind you picked.",
         icons.media,
       );
+      bindAppActions(els.storeSections);
       return;
     }
     // A group opened from its own "More" link shows everything it has.
@@ -1946,7 +1948,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           <p class="store-catalog-approval-copy">
             Approve Marketplace requests the channel list in your Inbox to browse items from other Homes.
           </p>
-          <button type="button" class="btn btn-primary" data-action="open-inbox">Open Inbox</button>
+          <div class="store-empty-actions">
+            <button type="button" class="btn btn-primary" data-action="open-inbox">Open Inbox</button>
+            <button type="button" class="store-pill" data-action="retry-market">Check again</button>
+          </div>
         </section>
       `;
     }
@@ -2772,9 +2777,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return "";
   }
 
-  function availabilitySummary(availability) {
+  function availabilitySummary(availability, { detailed = false } = {}) {
     if (availability.kind === "verified_fetch") {
       return "Manifest checked";
+    }
+    if (!detailed) {
+      return "Host availability checked";
     }
     return `${availability.observedReplicas}/${availability.requiredReplicas} replicas checked`;
   }
@@ -2953,6 +2961,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     detailPreviousFocus = document.activeElement;
+    const money = formatMoney(listing);
+    const priceLine = money.unit
+      ? `${money.value} ${money.unit}`
+      : money.value;
+    const quantityLeft = uint256Decimal(listing.quantity);
     els.detailContent.innerHTML = `
       <header class="modal-header">
         <div class="modal-title-section">
@@ -2965,12 +2978,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <section class="modal-section">
           <div class="modal-section-title">What you pay</div>
           <ul class="permissions-list">
-            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(uint256Decimal(listing.price))} base units of ${escapeHtml(abbreviateAddress(listing.payToken))}</li>
-            <li><span class="permission-icon">${icons.check}</span>One copy, of ${escapeHtml(uint256Decimal(listing.quantity))} still listed</li>
-            <li><span class="permission-icon">${icons.check}</span>Sold by ${escapeHtml(abbreviateAddress(listing.sellerAddress))}</li>
+            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(priceLine)}</li>
+            <li><span class="permission-icon">${icons.check}</span>One copy, of ${escapeHtml(quantityLeft)} still listed</li>
             <li><span class="permission-icon">${icons.check}</span>${escapeHtml(availabilitySummary(listing.availability))}</li>
           </ul>
         </section>
+        <details class="modal-section store-buy-technical">
+          <summary class="modal-section-title">Technical details</summary>
+          <ul class="permissions-list">
+            <li><span class="permission-icon">${icons.check}</span>Token ID ${escapeHtml(listing.tokenId)}</li>
+            <li><span class="permission-icon">${icons.check}</span>Operative ${escapeHtml(abbreviateAddress(listing.sellerAddress))}</li>
+            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(availabilitySummary(listing.availability, { detailed: true }))}</li>
+          </ul>
+        </details>
         <section class="modal-section">
           <div class="modal-section-title">What happens next</div>
           <p class="store-inline-note">Your wallet asks you to approve the payment. The item arrives in your Library once the network confirms it.</p>
@@ -3126,7 +3146,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (code === "unavailable") {
       return MARKET_UNREACHABLE_COPY;
     }
-    return "That listing could not be loaded.";
+    return "This listing could not be opened right now.";
   }
 
   // What this page actually learned the last time it read a `ListingObject`
@@ -4480,7 +4500,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function publicError(value, fallback) {
     const message = String(value || "").trim();
-    if (!message || /\b(schema|projection|provider|adapter|capability|affordance|runtime|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(message)) {
+    if (!message || /\b(schema|projection|provider|adapter|capability|affordance|runtime|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+|\bcustody\b|\bpool\b|eligible storage|decrypt server/i.test(message)) {
       return fallback;
     }
     return message;

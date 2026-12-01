@@ -85,8 +85,11 @@ test("typed status copy names each runtime listing state", () => {
   assert.equal(runtimeListingStateCopy("pending_finality", { code: "pending_finality" }), "");
   assert.equal(
     marketListingErrorMessage()("pending_finality"),
-    "That listing could not be loaded.",
+    "This listing could not be opened right now.",
   );
+  const poolCopy = runtimeListingStateCopy("pool_read_unavailable");
+  assert.match(poolCopy, /could not be opened/i);
+  assert.doesNotMatch(poolCopy, /custody pool/i);
 });
 
 test("malformed pending_finality without ready_at uses generic load error, not wait copy", async () => {
@@ -95,7 +98,7 @@ test("malformed pending_finality without ready_at uses generic load error, not w
     () => page.requestMarketListing({ item: { ledger: "0x1", token_id: "0x1" } }),
     (error) => {
       assert.equal(error.code, "malformed");
-      assert.equal(error.message, "That listing could not be loaded.");
+      assert.equal(error.message, "This listing could not be opened right now.");
       assert.doesNotMatch(error.message, /Waiting for Base|confirm this listing/i);
       return true;
     },
@@ -276,10 +279,13 @@ test("Open link accepts base.ela.city and elastos listing URLs", () => {
     `elastos://${cid}`,
   );
   assert.equal(marketListingLinkFromInput(`elastos://${cid}`), `elastos://${cid}`);
+  assert.equal(marketListingLinkFromInput(`elastos://${cid}/`), `elastos://${cid}`);
+  assert.equal(marketListingLinkFromInput(`ELASTOS://${cid.toUpperCase()}`), `elastos://${cid.toUpperCase()}`);
   assert.equal(
     marketListingLinkFromInput(`ipfs://${cid}/listing.json`),
     `elastos://${cid}`,
   );
+  assert.equal(marketListingLinkFromInput(`elastos://${cid}/metadata.json`), `elastos://${cid}`);
   assert.equal(marketListingLinkFromInput("https://example.com/x"), "");
 });
 

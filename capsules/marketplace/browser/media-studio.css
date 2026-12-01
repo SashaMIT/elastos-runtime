@@ -300,3 +300,49 @@
 @media (max-width: 560px) {
   .media-studio .stats { gap: 18px; }
 }
+
+/* Light theme: Home sets data-el-theme="light" on the frame root. Tokens and
+   hard-coded dark fills flip so card text stays readable on card surfaces. */
+:root[data-el-theme="light"] .media-studio {
+  color-scheme: light;
+  --bg:            #eef1f6;
+  --bg-sidebar:    #e4e8f0;
+  --surface:       #ffffff;
+  --surface-2:     #f6f7fa;
+  --surface-3:     #eef0f5;
+  --field:         #ffffff;
+  --border:        rgba(29, 36, 56, 0.14);
+  --border-strong: rgba(29, 36, 56, 0.22);
+  --text:          #1d2438;
+  --text-2:        rgba(29, 36, 56, 0.86);
+  --muted:         rgba(29, 36, 56, 0.62);
+  --faint:         rgba(29, 36, 56, 0.5);
+  --accent:        #4A63F0;
+  --accent-hover:  #5B73F5;
+  --accent-text:   #3d52c4;
+  --accent-soft:   #e8ecfc;
+  --success:       #0a7a52;
+  --danger:        #b14c5a;
+  --overlay:       rgba(238, 241, 246, 0.88);
+}
+
+:root[data-el-theme="light"] .media-studio .segmented button {
+  color: var(--muted);
+}
+:root[data-el-theme="light"] .media-studio .segmented button[aria-selected="true"] {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+:root[data-el-theme="light"] .media-studio .btn-ghost {
+  color: var(--muted);
+}
+:root[data-el-theme="light"] .media-studio .chip[aria-pressed="true"] {
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--surface);
+}
+:root[data-el-theme="light"] .media-studio .toast {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  box-shadow: 0 12px 28px rgba(34, 49, 88, 0.12);
+}

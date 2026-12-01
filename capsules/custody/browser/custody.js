@@ -488,6 +488,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
       const error = new Error(code || text || UNAVAILABLE_LINE);
       error.code = code;
       error.detail = code ? readText(payload?.detail) : "";
+      error.fix = readText(payload?.fix);
       // A 5xx carries no reason worth showing; Runtime logs it.
       error.text = code || response.status >= 500 ? "" : text.trim();
       error.unavailable = !code && !error.text;
@@ -580,9 +581,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
       if (state.notice?.retry) {
         state.notice = null;
       }
-      if (state.section === "nodes") {
-        loadOffer();
-      }
+      loadOffer();
     } catch (error) {
       if (generation !== summaryGeneration) {
         return;

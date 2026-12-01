@@ -148,6 +148,6 @@ test("card_disables_buy_only_for_unresolved_route", () => {
   assert.equal(access, "elsewhere");
   const markup = catalogCardControl(item, { key: KEYS[0], access });
   assert.doesNotMatch(markup, /data-action="buy-listing"/u);
-  assert.match(markup, />Pool not reachable</u);
-  assert.match(markup, /Add the pool in Custody\./u);
+  assert.match(markup, />Host unreachable</u);
+  assert.match(markup, /host servers are temporarily unreachable/i);
 });

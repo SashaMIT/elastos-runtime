@@ -326,10 +326,10 @@ export function runtimeListingStateCopy(code, answer) {
     return "Finalized on chain. Sealing listing metadata.";
   }
   if (value === "no_eligible_server") {
-    return "No eligible storage or decrypt server is available right now.";
+    return "This item's host servers are temporarily unreachable. Try again shortly.";
   }
   if (value === "pool_read_unavailable") {
-    return "The custody pool cannot be read right now. Try again shortly.";
+    return "This listing could not be opened right now.";
   }
   return "";
 }
@@ -343,10 +343,13 @@ const MARKET_LINK_FOLDER_URI =
  * the listing read expects, or "".
  */
 export function marketListingLinkFromInput(value) {
-  const text = String(value ?? "").trim();
+  let text = String(value ?? "").trim();
   if (!text) {
     return "";
   }
+  text = text.replace(/^ELASTOS:\/\//i, "elastos://").replace(/^IPFS:\/\//i, "ipfs://");
+  text = text.replace(/^(elastos|ipfs):\/\/([^/?#]+)\/$/, "$1://$2");
+  text = text.replace(/^(elastos|ipfs):\/\/([^/?#]+)\/metadata\.json$/i, "$1://$2");
   if (text.startsWith("https://")) {
     try {
       const url = new URL(text);

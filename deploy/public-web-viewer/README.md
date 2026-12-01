@@ -23,11 +23,40 @@ returns a session. A wallet-wide session checks ownership when it reads each
 mint. Nonces work once and expire quickly. Sessions expire within five minutes
 and use an in-memory HMAC key. A gateway restart invalidates all sessions.
 
-The gateway applies the same wallet, IP, request-rate, concurrent-stream, and
-temporary-staging limits to these read paths:
+This service is a read-only API gateway for `base.ela.city`. It does not serve
+an HTML viewer UI.
 
-- `GET /media/<mint_id>` for MP4/MSE reads and one HTTP byte range;
-- `GET /object/<mint_id>/<chunk_index>` for Reader object chunks.
+## WCI read flow (rights signature required)
+
+Browser identity and mint ownership are proved with SIWE only:
+
+1. `POST /siwe/challenge` returns an EIP-4361 message and a one-time nonce.
+2. The wallet signs with `personal_sign`.
+3. `POST /siwe/verify` checks the signature and returns a short-lived bearer
+   session for the mint or wallet scope.
+
+WCI media and object reads are separate. They need a rights signature chain the
+backend verifies before it asks quorum holders for clear bytes:
+
+1. `POST /custody/prepare` — start a bounded read session for a mint the wallet
+   owns (or passes ownership checks on each read).
+2. `POST /custody/open` — complete the session open after the rights signature
+   is validated.
+3. `GET /custody/media/<mint_id>` or
+   `GET /custody/object/<mint_id>/<chunk_index>` — stream one bounded part.
+4. `POST /custody/close` — release the session.
+
+The legacy SIWE-only paths
+
+- `GET /media/<mint_id>`
+- `GET /object/<mint_id>/<chunk_index>`
+
+intentionally return `401` on the WCI backend when no rights-signed custody
+session exists. WCI reads are not SIWE session reads; the gateway refuses them
+without the prepare/open chain above.
+
+The gateway applies the same wallet, IP, request-rate, concurrent-stream, and
+temporary-staging limits on every path above.
 
 The injected backend performs the WCI ownership and 2-of-3 retrieval work. It
 returns one bounded staged part. The public module does not hold a custody

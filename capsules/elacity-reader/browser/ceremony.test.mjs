@@ -16,6 +16,7 @@ import {
   OPEN_PROGRESS_SCHEMA,
   POOL_READ_UNAVAILABLE,
   POOL_SESSION_RENEWAL_REQUIRED,
+  buyerFacingReaderMessage,
   createReaderController,
   readOpenProgress,
   singleFlight,
@@ -1118,7 +1119,14 @@ test("a pool refusal after the approval shows Try again and opens nothing on its
   const state = world.controller.getState();
   assert.equal(state.failed, true);
   assert.equal(state.retryOffered, true);
-  assert.equal(world.statusText(), POOL_CONTENT_UNAVAILABLE.payload.message);
+  assert.equal(
+    world.statusText(),
+    buyerFacingReaderMessage(
+      POOL_CONTENT_UNAVAILABLE.payload.message,
+      "Could not open this item right now. Try again shortly.",
+      { code: POOL_CONTENT_UNAVAILABLE.payload.code },
+    ),
+  );
   assert.equal(world.pendingTimers(), 0, "nothing is scheduled");
   await world.tick();
   await world.tick();

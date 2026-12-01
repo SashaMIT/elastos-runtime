@@ -71,6 +71,18 @@ apt/dpkg, no shell beyond busybox ash. See the Dockerfile and the task
 report for the full build-strategy rationale (stripped binaries, BuildKit
 cache mounts, the image-as-source-of-truth pattern for the data volume).
 
+## Host setup on a production Home (outside this harness)
+
+On a Home that will host WCI-operated content, run once from an operator shell
+with Home stopped or before first serve that needs host storage limits:
+
+```sh
+elastos custody host init --wci-operated --max-storage-bytes <BYTES>
+```
+
+Restart Home after this command. Custody in the browser reads the updated host
+trust and storage maximum from the summary.
+
 ## Env contract
 
 Three variables are required on **first boot** (the node's provisioning of
@@ -277,8 +289,12 @@ The second is `/shared/ipfs-peering.json` — see [IPFS peering](#ipfs-peering).
 
 ## IPFS peering
 
-In this release `ipfs-provider` runs Kubo offline and ignores the peering
-list, so nothing below takes effect until the pool redesign.
+In this release `ipfs-provider` runs Kubo in offline mode for nodes in this
+harness. Peering files and operator `node peer add` lines still matter for
+production Homes and for publisher gateways that pin ciphertext. In the
+simulation harness below, peering speeds up replica fan-out when Kubo peering is
+enabled in your Runtime build; treat the "ignores peering" note as harness-only
+unless your installed `ipfs-provider` documents otherwise.
 
 A `storage`-role node is a ciphertext replica, so the ciphertext has to reach
 it. Left alone, kubo would find it the slow way: the publishing client

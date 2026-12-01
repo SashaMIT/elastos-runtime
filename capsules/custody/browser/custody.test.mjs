@@ -186,6 +186,7 @@ test("termLabel names the three presets", () => {
   assert.equal(termLabel(182), "6 months");
   assert.equal(termLabel(365), "1 year");
   assert.equal(termLabel(730), "2 years");
+  assert.equal(termLabel(65535), "No expiry (evergreen)");
   assert.equal(termLabel(90), "90 days");
 });
 
@@ -914,28 +915,23 @@ test("Hosting offers custody with a switch, Run by, Location and roles", () => {
 
   // On: the switch shows it, and the labels are what contacts see.
   const on = createView(offerState(offerView({ enabled: true }))).hostingMarkup();
-  assert.match(on, />Stop pool hosting</);
+  assert.match(on, />Turn off pool hosting</);
   assert.match(switchOf(on), /aria-checked="true"/);
   assert.doesNotMatch(switchOf(on), /disabled/);
   assert.match(on, /id="offer-run-by" [^>]*disabled/);
   assert.ok(on.includes(PRIVACY_LINE));
 });
 
-test("a Home that holds a custody state can only turn the offer off", () => {
+test("a Home that holds a custody state can still manage its hosting offer", () => {
   const off = createView(offerState(offerView({ holds_custody_state: true }))).hostingMarkup();
-  assert.match(switchOf(off), /disabled/);
-  assert.ok(off.includes(HOLDS_LINE));
+  assert.doesNotMatch(switchOf(off), /disabled/);
+  assert.doesNotMatch(off, new RegExp(HOLDS_LINE));
   const on = createView(offerState(offerView({ holds_custody_state: true, enabled: true }))).hostingMarkup();
   assert.match(switchOf(on), /aria-checked="true"/);
   assert.doesNotMatch(switchOf(on), /disabled/);
-  assert.ok(!on.includes(HOLDS_LINE));
-  // A Home that cannot offer has no use for custody messages.
-  const silent = createView(offerState(offerView({ holds_custody_state: true, messages_enabled: false }))).hostingMarkup();
-  assert.ok(!silent.includes(MESSAGES_OFF_LINE));
-  assert.doesNotMatch(silent, /data-action="offer-messages"/);
-  // One already on can still be reached by contacts, so the warning stays.
-  const reachable = createView(offerState(offerView({ holds_custody_state: true, enabled: true, messages_enabled: false }))).hostingMarkup();
-  assert.ok(reachable.includes(MESSAGES_OFF_LINE));
+  const messagesOff = createView(offerState(offerView({ holds_custody_state: true, messages_enabled: false }))).hostingMarkup();
+  assert.ok(messagesOff.includes(MESSAGES_OFF_LINE));
+  assert.match(messagesOff, /data-action="offer-messages"/);
 });
 
 test("the offer card warns while custody messages are off, on or off", () => {
@@ -2557,10 +2553,12 @@ test("add_pool_refusal_codes_show_own_words", () => {
 
 // #388 A1: an everyday Home takes no Hosting role; Custody says why.
 test("host_trust_required maps to its custody copy", () => {
-  assert.equal(HOST_TRUST_REQUIRED_LINE, "This Home is not set up as a WCI-operated host.");
+  assert.match(HOST_TRUST_REQUIRED_LINE, /custody host init/);
+  assert.match(errorView({ code: "storage_max_unset", fix: "run elastos custody host init" }).reason, /Fix: run elastos custody host init/);
+  assert.match(errorView({ code: "too_many_pools" }).line, /as many pools/);
   assert.deepEqual(errorView({ code: "host_trust_required", detail: "operator setting" }), {
-    line: "This Home is not set up as a WCI-operated host.",
-    reason: "",
+    line: HOST_TRUST_REQUIRED_LINE,
+    reason: "Reason: operator setting",
   });
 });
 
