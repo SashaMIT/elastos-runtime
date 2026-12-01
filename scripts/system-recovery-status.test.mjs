@@ -178,5 +178,5 @@ test("recovery download restores status after a non-cancel failure", () => {
     source.indexOf("async function onRecoveryImport("),
   );
   assert.match(fragment, /recoveryStatusSnapshot/);
-  assert.match(fragment, /setRecoveryStatus\("Error", "error"\)/);
+  assert.match(fragment, /showRecoveryStatus\("Error", "error"\)/);
 });

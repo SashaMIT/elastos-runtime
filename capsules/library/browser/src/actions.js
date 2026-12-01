@@ -24,7 +24,7 @@ import {
 
 export const CREATOR_HANDOFF_URI_PREFIX = "localhost://";
 export const CREATOR_HANDOFF_URI_MAX_LEN = 512;
-const CREATOR_HANDOFF_CONTROL_CHARS = /[\x00-\x1F\x7F\u009F]/;
+const CREATOR_HANDOFF_CONTROL_CHARS = /[\x00-\x1F\x7F-\u009F]/;
 
 /** Total URI length including the `localhost://` prefix (max 512). */
 export function creatorHandoffUriWithinBounds(uri) {

@@ -2677,7 +2677,7 @@ function creatorHandoffUriWithinBoundsForHost(uri) {
   if (!uri.startsWith(prefix)) {
     return false;
   }
-  if (/[\x00-\x1F\x7F\u009F]/.test(uri)) {
+  if (/[\x00-\x1F\x7F-\u009F]/.test(uri)) {
     return false;
   }
   const path = uri.slice(prefix.length);

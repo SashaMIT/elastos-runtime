@@ -492,7 +492,7 @@ assert(
 assert(
   marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder"];')
     && marketListingJs.includes('export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];')
-    && marketListingJs.includes('"This item’s pool cannot be reached from this Home yet. Add the pool in Custody."')
+    && marketListingJs.includes('"This item\'s host servers are temporarily unreachable. Try again shortly."')
     && js.includes('const elsewhere = listing.custodyRoute === "unresolved";')
     && js.includes("notes.push(CUSTODY_ELSEWHERE_COPY);")
     && js.includes("owned: Boolean(ownership) || elsewhere,")

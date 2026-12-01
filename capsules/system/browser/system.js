@@ -3277,17 +3277,17 @@ async function onRecoveryDownload(options = {}) {
     const cancelled = error?.name === "NotAllowedError" || error?.name === "AbortError"
       || /cancelled|canceled|not allowed/i.test(readText(error?.message));
     if (cancelled) {
-      showRecoveryNote("Recovery Kit download was cancelled.", "muted");
       if (recoveryStatusSnapshot) {
         setRecoveryStatus(recoveryStatusSnapshot);
       }
+      showRecoveryNote("Recovery Kit download was cancelled.", "muted");
     } else {
-      showRecoveryNote(publicSystemError(error, "Recovery action could not be completed."), "error");
       if (recoveryStatusSnapshot) {
         setRecoveryStatus(recoveryStatusSnapshot);
       } else {
-        setRecoveryStatus("Error", "error");
+        showRecoveryStatus("Error", "error");
       }
+      showRecoveryNote(publicSystemError(error, "Recovery action could not be completed."), "error");
     }
     setRecoveryButton("Download Recovery Kit", false);
     return false;

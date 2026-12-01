@@ -145,7 +145,7 @@ export const RECOVERY_BUNDLE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-bundl
 const MINT_ID_HEX_RE = /^[0-9a-f]{64}$/;
 const LOCALHOST_LIBRARY_URI_PREFIX = "localhost://";
 const LOCALHOST_LIBRARY_URI_MAX_LEN = 512;
-const LOCALHOST_HANDOFF_CONTROL_CHARS = /[\x00-\x1F\x7F\u009F]/;
+const LOCALHOST_HANDOFF_CONTROL_CHARS = /[\x00-\x1F\x7F-\u009F]/;
 const LISTING_URI_RE = /^(?:elastos|ipfs):\/\//i;
 
 /** Total Library handoff URI length including the `localhost://` prefix (max 512). */
