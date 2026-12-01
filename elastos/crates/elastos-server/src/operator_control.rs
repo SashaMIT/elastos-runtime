@@ -2436,14 +2436,15 @@ pub(crate) mod tests {
             connection.closed().await;
         });
         let (started, starting) = tokio::sync::oneshot::channel();
-        let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (dropped, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let (release_close, wait_close) = tokio::sync::oneshot::channel::<()>();
         let path = dir.path().to_path_buf();
         let mut check = tokio::spawn(async move {
             crate::carrier::with_test_client_close(
                 async move {
                     let _lifetime = dropped;
                     let _ = started.send(());
-                    std::future::pending::<()>().await;
+                    let _ = wait_close.await;
                 },
                 gather_local_update_check(&path),
             )
@@ -2465,10 +2466,21 @@ pub(crate) mod tests {
             .expect("real update check must use the bounded close")
             .unwrap();
         assert!(result.is_err(), "fixture has no signed release head");
-        assert!(tokio::time::timeout(Duration::from_secs(1), stopped)
-            .await
-            .unwrap()
-            .is_err());
+        assert!(
+            matches!(
+                stopped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "timed-out close must stay running instead of aborting iroh endpoint shutdown"
+        );
+        let _ = release_close.send(());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), stopped)
+                .await
+                .unwrap()
+                .is_err(),
+            "retained close task must finish and release its endpoint handle once unblocked"
+        );
         server.close().await;
         tokio::time::timeout(Duration::from_secs(5), serving)
             .await

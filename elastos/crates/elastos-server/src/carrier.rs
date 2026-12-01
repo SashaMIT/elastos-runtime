@@ -9670,31 +9670,32 @@ impl CarrierEndpointDrain {
         }
         task.take();
     }
-    // Update cleanup owns a finite drain. Abort and join the endpoint close
-    // itself, rather than leaving its task behind when a waiter times out.
+    // Update cleanup owns a finite wait. The endpoint keeps draining after that
+    // wait because cancelling iroh's partially started close strands its socket.
     async fn close_with_deadline(&self, deadline: Duration) -> Result<()> {
         self.signal
             .lock()
             .expect("Carrier close signal poisoned")
             .take();
-        let mut task = self.task.lock().await;
-        let Some(running) = task.as_mut() else {
-            return Ok(());
+        let close = async {
+            let mut task = self.task.lock().await;
+            let Some(running) = task.as_mut() else {
+                return Ok(());
+            };
+            let result = running.await.context("drain update endpoint");
+            task.take();
+            result
         };
-        let result = match tokio::time::timeout(deadline, &mut *running).await {
-            Ok(result) => result.context("drain update endpoint"),
+        match tokio::time::timeout(deadline, close).await {
+            Ok(result) => result,
             Err(error) => {
                 warn!(
                     timeout_seconds = deadline.as_secs(),
-                    "update endpoint close timed out; cancelling drain"
+                    "update endpoint close timed out; continuing drain in background"
                 );
-                running.abort();
-                let _ = running.await;
                 Err(anyhow::Error::new(error).context(crate::update::UpdateSourceUnavailable))
             }
-        };
-        task.take();
-        result
+        }
     }
 }
 
@@ -13960,7 +13961,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn carrier_endpoint_update_check_close_deadline_joins_hung_task() {
+    async fn carrier_endpoint_update_check_close_deadline_keeps_hung_task_running() {
         let warning = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
@@ -13970,11 +13971,12 @@ pub(crate) mod tests {
             .finish();
         let _subscriber = tracing::subscriber::set_default(subscriber);
         let (started, starting) = tokio::sync::oneshot::channel();
-        let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (release, paused) = tokio::sync::oneshot::channel();
+        let (finished, completion) = tokio::sync::oneshot::channel();
         let drain = Arc::new(CarrierEndpointDrain::new(async move {
-            let _lifetime = dropped;
             let _ = started.send(());
-            std::future::pending::<()>().await;
+            let _ = paused.await;
+            let _ = finished.send(());
         }));
         let owner = drain.clone();
         let close =
@@ -13990,19 +13992,53 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(error.is::<crate::update::UpdateSourceUnavailable>());
         assert!(
-            tokio::time::timeout(Duration::from_millis(1), stopped)
-                .await
-                .expect("timed-out close must drop its future")
-                .is_err(),
-            "close future was dropped before returning"
+            drain.task.lock().await.is_some(),
+            "timed-out endpoint close task must remain owned"
         );
-        assert!(drain.task.lock().await.is_none(), "no drain task remains");
+        release.send(()).unwrap();
+        drain.close().await;
+        completion.await.unwrap();
+        assert!(drain.task.lock().await.is_none(), "drain task was joined");
         let log = std::fs::read_to_string(warning.path()).unwrap();
         assert_eq!(
             log.matches("update endpoint close timed out").count(),
             1,
             "{log}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_endpoint_update_check_close_deadline_includes_a_busy_waiter() {
+        let (started, starting) = tokio::sync::oneshot::channel();
+        let (release, paused) = tokio::sync::oneshot::channel();
+        let drain = Arc::new(CarrierEndpointDrain::new(async move {
+            let _ = started.send(());
+            let _ = paused.await;
+        }));
+        let owner = drain.clone();
+        let first = tokio::spawn(async move { owner.close().await });
+        starting.await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            drain.task.try_lock().is_err(),
+            "the first close waiter owns the task lock"
+        );
+
+        let owner = drain.clone();
+        let bounded =
+            tokio::spawn(async move { owner.close_with_deadline(Duration::from_secs(5)).await });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let error = tokio::time::timeout(Duration::from_millis(1), bounded)
+            .await
+            .expect("the second close waiter observes its deadline")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.is::<crate::update::UpdateSourceUnavailable>());
+
+        release.send(()).unwrap();
+        first.await.unwrap();
+        assert!(drain.task.lock().await.is_none(), "drain task was joined");
     }
 
     #[tokio::test(start_paused = true)]
