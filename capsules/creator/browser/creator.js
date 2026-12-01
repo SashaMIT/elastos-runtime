@@ -191,6 +191,15 @@ export function classifyProtection(mime) {
   return "object";
 }
 
+/** Read localStorage safely in sandboxed Home iframes where the getter throws SecurityError. */
+export function safeLocalStorage(win = globalThis) {
+  try {
+    return win?.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** Whether the one-time Recovery Bundle nudge should show before the first mint. */
 export function recoveryBundleNudgeVisible(storage, { listed = false } = {}) {
   if (listed) {
@@ -1604,6 +1613,7 @@ function bootCreatorApp() {
   // poll is stopped whether the publish succeeds, fails or throws.
   let progressPoll = null;
   let listed = false;
+  let recoveryBundleNudgeDismissed = false;
   let lastListingShareLink = "";
   let homeChromeReady = false;
   let activeStageName = "";
@@ -1659,7 +1669,9 @@ function bootCreatorApp() {
     if (!els.recoveryBundleNudge) {
       return;
     }
-    const show = recoveryBundleNudgeVisible(window.localStorage, { listed });
+    const show =
+      !recoveryBundleNudgeDismissed &&
+      recoveryBundleNudgeVisible(safeLocalStorage(window), { listed });
     els.recoveryBundleNudge.classList.toggle("hidden", !show);
   }
 
@@ -2027,7 +2039,8 @@ function bootCreatorApp() {
       openRecoverySettingsFromHome();
     });
     els.recoveryBundleDismiss?.addEventListener("click", () => {
-      dismissRecoveryBundleNudge(window.localStorage);
+      recoveryBundleNudgeDismissed = true;
+      dismissRecoveryBundleNudge(safeLocalStorage(window));
       refreshRecoveryBundleNudge();
     });
     els.copyListingLinkButton?.addEventListener("click", () => {

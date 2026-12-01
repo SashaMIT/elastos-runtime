@@ -29,8 +29,10 @@ import {
   creatorSystemSecurityOpenPayload,
   listingShareLink,
   protectSubmitDisabled,
+  dismissRecoveryBundleNudge,
   recoveryBundleNudgeVisible,
   RECOVERY_BUNDLE_NUDGE_STORAGE_KEY,
+  safeLocalStorage,
   resolveMime,
   scalePriceToBaseUnits,
   creatorMintFrom,
@@ -1824,4 +1826,17 @@ test("recoveryBundleNudgeVisible respects dismiss state and hides after a mint",
   api.setItem(RECOVERY_BUNDLE_NUDGE_STORAGE_KEY, "1");
   assert.equal(recoveryBundleNudgeVisible(api), false);
   assert.equal(recoveryBundleNudgeVisible(api, { listed: true }), false);
+});
+
+test("safeLocalStorage handles sandboxed iframes whose localStorage getter throws SecurityError", () => {
+  const sandboxedWin = {};
+  Object.defineProperty(sandboxedWin, "localStorage", {
+    get() {
+      throw new Error("SecurityError: Failed to read the 'localStorage' property from 'Window': The document is sandboxed.");
+    },
+  });
+  const storage = safeLocalStorage(sandboxedWin);
+  assert.equal(storage, null);
+  assert.equal(recoveryBundleNudgeVisible(storage), true);
+  assert.doesNotThrow(() => dismissRecoveryBundleNudge(storage));
 });
