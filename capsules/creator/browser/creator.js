@@ -2031,21 +2031,25 @@ function bootCreatorApp() {
       refreshRecoveryBundleNudge();
     });
     els.copyListingLinkButton?.addEventListener("click", () => {
-      void copyListingLink();
+      copyListingLink();
     });
     els.openLibraryButton.addEventListener("click", openLibrary);
     els.resetButton.addEventListener("click", resetForAnotherFile);
   }
 
-  async function copyListingLink() {
-    if (!lastListingShareLink) {
+  function copyListingLink() {
+    if (!lastListingShareLink || !els.listingUriText) {
       return;
     }
     try {
-      await navigator.clipboard.writeText(lastListingShareLink);
-      setStatus("Copied listing link.", "ok");
+      const range = document.createRange();
+      range.selectNodeContents(els.listingUriText);
+      const selection = window.getSelection?.();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      setStatus("Link selected — press the copy key to copy it.", "ok");
     } catch {
-      setStatus("Copy the listing link from the success panel.", "err");
+      setStatus("Select and copy the listing link from the success panel.", "err");
     }
   }
 
