@@ -10617,6 +10617,191 @@ async fn test_runtime_custody_creator_tail_transient_listing_error_stays_pending
     );
 }
 
+/// The finality watcher resumes through Library, just like the creator does.
+/// Hold the mint lock after the watcher has entered Library's source critical
+/// section: a foreground Resume must stay outside that section until the
+/// watcher finishes, then replay the completed publication without sending the
+/// transaction again.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_creator_finality_watcher_and_foreground_resume_share_library_source_lock() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let fx = CreatorRecoveryFixture::new().await;
+    enable_protected_content(fx.dir.path());
+    let state = fx.state.clone();
+    let wallet_provider = Arc::clone(&fx.wallet_provider);
+    let registry = fx.registry.clone();
+    reset_mock_content_publish_requests();
+    reset_mock_chain_raw_requests();
+    reset_mock_protected_content_chain_mode();
+    reset_mock_protected_content_purchase_fixture();
+    set_mock_runtime_listing_publish_failure(false);
+    registry
+        .register_sub_provider(
+            "object",
+            Arc::new(crate::library::ObjectProvider::new(
+                fx.dir.path().to_path_buf(),
+                Arc::downgrade(&registry),
+            )),
+        )
+        .await
+        .unwrap();
+    let creator_token = fx.creator_token.clone();
+    let app = gateway_router(state.clone());
+    let input = fx.input("finality-source-lock.mp4", 0xd1);
+    let uri = input.object_uri.clone();
+    let (upload_status, _, upload) =
+        put_library_upload(app.clone(), &creator_token, &uri, b"media").await;
+    assert_eq!(upload_status, StatusCode::OK, "{upload}");
+    let facts = seed_completed_runtime_custody_mint(fx.dir.path(), &input);
+    // Library Resume starts at media preparation. Model the crash window in
+    // which this completed mint still has its prepared record, so Library
+    // adopts it and reaches the creator tail without invoking a test binary.
+    let journal = crate::protected_content_runtime::runtime_mint_journal(fx.dir.path());
+    let preparation = elastos_protected_content_runtime::RuntimeMediaPreparationRecord::new(
+        &input.principal_id,
+        &input.object_uri,
+        &input.source_storage,
+        elastos_protected_content_contracts::Digest32::new(
+            <sha2::Sha256 as sha2::Digest>::digest(b"media").into(),
+        ),
+        crate::protected_content_runtime::MEDIA_PROVIDER_ID,
+        input.wallet_account_id.clone(),
+        input.wallet_account_address.clone(),
+        input.creator_mint_source_digest,
+    )
+    .unwrap();
+    journal.persist_media_preparation(&preparation).unwrap();
+    journal
+        .mark_media_preparation_effect_started(preparation.request_id())
+        .unwrap();
+    journal
+        .mark_media_preparation_prepared(
+            preparation.request_id(),
+            elastos_protected_content_contracts::Digest32::new([0xd1; 32]),
+        )
+        .unwrap();
+    let protected_root = fx.dir.path().join("protected-content");
+    let media_root = protected_root.join("media-provider");
+    let staging_root = media_root.join("staging");
+    let operation_root = staging_root.join(hex::encode(preparation.operation_id().as_bytes()));
+    use std::os::unix::fs::PermissionsExt as _;
+    for path in [&protected_root, &media_root, &staging_root, &operation_root] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(
+        fx.tail(&input, &facts).await.unwrap_err().to_string(),
+        RECOVERY_PENDING_MESSAGE
+    );
+    let mint_id = facts.mint_id;
+    let source_storage = input.source_storage.as_str();
+    wallet_provider
+        .provider
+        .complete_latest_transaction_approval()
+        .await;
+    let signed_transaction = wallet_provider
+        .provider
+        .latest_transaction_signed_transaction()
+        .await
+        .expect("the signed creator transaction");
+    reset_mock_chain_broadcast_count(&signed_transaction);
+    set_mock_runtime_listing_publish_failure(true);
+    fx.tail(&input, &facts)
+        .await
+        .expect_err("the seeded listing failure leaves final publication to Resume");
+    set_mock_runtime_listing_publish_failure(false);
+    assert_eq!(mock_chain_broadcast_count(&signed_transaction), 1);
+
+    let watch_path = fx
+        .dir
+        .path()
+        .join("protected-content/pending-finality")
+        .join(format!("{}.json", hex::encode(mint_id.as_bytes())));
+    let watch: crate::protected_content_runtime::CreatorFinalityWatchV1 =
+        serde_json::from_slice(&std::fs::read(watch_path).unwrap()).unwrap();
+    let attempt_lock = crate::protected_content_runtime::runtime_custody_creator_attempt_lock(
+        fx.dir.path(),
+        mint_id,
+    );
+    let attempt_guard = attempt_lock.lock().await;
+    let source_lock = crate::protected_content_runtime::runtime_custody_source_lock(
+        fx.dir.path(),
+        &fx.authority.principal_id,
+        &uri,
+        source_storage,
+    )
+    .unwrap();
+
+    let watcher = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            crate::api::gateway::advance_runtime_custody_creator_finality_watch(&state, &watch)
+                .await
+        })
+    };
+    let watcher_entered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Ok(guard) = source_lock.try_lock() {
+            drop(guard);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    if watcher_entered.is_err() {
+        let watcher_result = watcher.await;
+        panic!("the finality watcher did not enter the Library source lock: {watcher_result:?}");
+    }
+
+    let foreground_started = Arc::new(tokio::sync::Notify::new());
+    let foreground = {
+        let app = app.clone();
+        let creator_token = creator_token.clone();
+        let uri = uri.clone();
+        let foreground_started = Arc::clone(&foreground_started);
+        tokio::spawn(async move {
+            foreground_started.notify_one();
+            post_library(
+                app,
+                &creator_token,
+                "publish",
+                json!({
+                    "uri": uri,
+                    "protection": { "mode": "runtime_custody_resume" },
+                }),
+            )
+            .await
+        })
+    };
+    foreground_started.notified().await;
+    tokio::task::yield_now().await;
+    assert!(
+        !foreground.is_finished(),
+        "foreground Resume advanced while the watcher held the source lock"
+    );
+    assert!(
+        source_lock.try_lock().is_err(),
+        "the watcher must retain the source lock while it waits for the mint"
+    );
+
+    drop(attempt_guard);
+    assert_eq!(
+        watcher.await.unwrap().unwrap(),
+        crate::protected_content_runtime::CreatorFinalityAdvance::Completed
+    );
+    let (foreground_status, foreground) = foreground.await.unwrap();
+    assert_eq!(foreground_status, StatusCode::OK, "{foreground}");
+    assert_eq!(foreground["status"], "ok", "{foreground}");
+    assert_eq!(mock_chain_broadcast_count(&signed_transaction), 1);
+    assert!(
+        crate::library::listing_publication_recorded(
+            fx.dir.path(),
+            &fx.authority.principal_id,
+            foreground["data"]["listing_uri"].as_str().unwrap(),
+        ),
+        "the serialized foreground replay must observe the watcher's publication"
+    );
+}
+
 #[tokio::test]
 async fn test_library_provider_runtime_custody_buy_is_denied_before_purchase() {
     let dir = tempfile::tempdir().unwrap();

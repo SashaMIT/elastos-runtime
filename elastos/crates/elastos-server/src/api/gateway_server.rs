@@ -130,7 +130,7 @@ async fn start_gateway_server_with_shutdown(
         super::gateway_browser::start_browser_lifecycle_reconciler(state.clone())
             .map_err(anyhow::Error::msg)?;
     let home_url = format!("{gateway_api_url}/home/");
-    let app = gateway_router_with_api_url(state, gateway_api_url);
+    let app = gateway_router_with_api_url(state.clone(), gateway_api_url);
     // Publish one complete coordinate identity after Home setup, before children
     // capture its owner generation. A later mutation would change their owner hash.
     let gateway_local_control = match local_control_registry {
@@ -152,6 +152,12 @@ async fn start_gateway_server_with_shutdown(
         }
         None => None,
     };
+    let creator_finality_watcher = crate::protected_content_runtime::start_creator_finality_watcher(
+        state.clone(),
+        |state, watch| async move {
+            super::advance_runtime_custody_creator_finality_watch(&state, &watch).await
+        },
+    );
     // Every Home start, local or public and whoever launched it, publishes its
     // coordinates here. Cleanup then proves this Home ready before removing files.
     let backup_cleanup = gateway_local_control.as_ref().map(|_| {
@@ -209,6 +215,7 @@ async fn start_gateway_server_with_shutdown(
     while connections.connection_count() != 0 {
         tokio::task::yield_now().await;
     }
+    creator_finality_watcher.shutdown().await;
     update_notice.shutdown().await;
     browser_lifecycle_reconciler.cancel();
     let reconciliation_result = browser_lifecycle_reconciler.join().await;

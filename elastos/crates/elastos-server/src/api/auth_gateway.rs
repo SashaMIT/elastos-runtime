@@ -2229,6 +2229,12 @@ async fn full_recovery_bundle_export_inner(
     let wallet_recovery_set = export_managed_recovery_set(state, &wallet_authority).await?;
     let wallet_recovery_keys = full_bundle_wallet_recovery_keys(wallet_recovery_set)?;
     let wallet_recovery_key_count = wallet_recovery_keys.len();
+    let creator_recovery_wraps =
+        crate::protected_content_runtime::export_creator_recovery_wraps_for_principal(
+            &state.data_dir,
+            &principal.principal_id,
+        )?;
+    let creator_recovery_wrap_count = creator_recovery_wraps.len();
     let people_identity = people_identity_for_full_bundle(
         &state.data_dir,
         &principal.principal_id,
@@ -2257,9 +2263,11 @@ async fn full_recovery_bundle_export_inner(
         "localhost_root": principal.localhost_root.clone(),
         "data_kit": kit,
         "wallet_recovery_keys": wallet_recovery_keys,
+        "creator_recovery_wraps": creator_recovery_wraps,
         "included": {
             "data_kit": true,
             "wallet_recovery_key_count": wallet_recovery_key_count,
+            "creator_recovery_wrap_count": creator_recovery_wrap_count,
             "people_identity": people_identity_included
         },
         "created_at": now,
@@ -5475,8 +5483,228 @@ fn random_hex(bytes_len: usize) -> String {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    #[cfg(unix)]
+    use elastos_protected_content_contracts::{CanonicalContract, CreatorRecoveryWrapV1, Digest32};
+    #[cfg(unix)]
+    use elastos_protected_content_runtime::{RuntimeMintDraft, RuntimeMintJournal};
     use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
+    #[cfg(unix)]
+    use elastos_wallet_contract::{
+        WalletProviderRequestV2, WalletProviderResponseV2, WALLET_BUS_OPERATION,
+    };
     use std::sync::Arc;
+
+    #[cfg(unix)]
+    struct EmptyRecoveryWalletProvider;
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl Provider for EmptyRecoveryWalletProvider {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider(
+                "test Wallet provider only supports raw requests".into(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["wallet"]
+        }
+
+        fn name(&self) -> &'static str {
+            "empty-recovery-wallet-provider"
+        }
+
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, ProviderError> {
+            if request.get("op").and_then(Value::as_str) != Some(WALLET_BUS_OPERATION) {
+                return Err(ProviderError::Provider(
+                    "expected a Wallet Bus recovery request".into(),
+                ));
+            }
+            let request = request
+                .get("request")
+                .ok_or_else(|| ProviderError::Provider("missing Wallet Bus request".into()))?;
+            let request = WalletProviderRequestV2::decode_at(
+                &serde_json::to_vec(request)
+                    .map_err(|error| ProviderError::Provider(error.to_string()))?,
+                crate::auth::now_ts(),
+            )
+            .map_err(|error| ProviderError::Provider(error.to_string()))?;
+            if !matches!(
+                &request.operation,
+                WalletProviderOperationV2::ExportManagedRecoverySet {}
+            ) {
+                return Err(ProviderError::Provider(
+                    "expected managed recovery-set export".into(),
+                ));
+            }
+            Ok(json!({
+                "status": "ok",
+                "data": WalletProviderResponseV2::for_request(
+                    &request,
+                    WalletResultV2::Ok {
+                        data: json!({
+                            "schema": "elastos.wallet.managed-recovery-set/v1",
+                            "keys": [],
+                        }),
+                    },
+                ),
+            }))
+        }
+    }
+
+    #[cfg(unix)]
+    fn seed_creator_recovery_sidecar_for_export(
+        data_dir: &std::path::Path,
+        principal_id: &str,
+        localhost_root: &str,
+    ) -> (Digest32, CreatorRecoveryWrapV1) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let protection = crate::auth::store_test_principal_root_protection(data_dir, principal_id);
+        let kit = crate::auth::recovery_kit_from_archive(
+            data_dir,
+            protection.protectors[0].archive.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kit.localhost_root, localhost_root);
+        let data_key = zeroize::Zeroizing::new(crate::auth::recovery_kit_data_key(&kit).unwrap());
+        let recovery_public_key =
+            elastos_protected_content_custody::derive_creator_recovery_public_key(
+                &data_key,
+                principal_id,
+                localhost_root,
+            )
+            .unwrap();
+        let (mut sealer, framed_prefix) =
+            elastos_protected_content_custody::PayloadSealerV1::open("text/plain", 1).unwrap();
+        sealer.seal_chunk(0, b"x").unwrap();
+        let sealed = sealer.finish_unprovisioned().unwrap();
+        let commitment = Digest32::new(
+            framed_prefix[framed_prefix.len() - 32..]
+                .try_into()
+                .unwrap(),
+        );
+        let wrap = elastos_protected_content_custody::wrap_creator_backup_cek_with_os_rng(
+            sealed.content_key(),
+            commitment,
+            &recovery_public_key,
+        )
+        .unwrap();
+        let template =
+            crate::protected_content_runtime::tests::mint_draft_for_composition_journal_test();
+        let draft = RuntimeMintDraft::new_from_identity(
+            template.content_identity().clone(),
+            template.content_access_id(),
+            template.key_envelope().clone(),
+            template.policy().clone(),
+            commitment,
+            template.threshold(),
+            template.nodes().to_vec(),
+        )
+        .unwrap();
+        let mint_id = draft.mint_id();
+        RuntimeMintJournal::new(data_dir.join("protected-content/runtime-mint"))
+            .persist_bound(&draft)
+            .unwrap();
+
+        let sidecar_root = data_dir.join("protected-content/creator-recovery-wraps");
+        std::fs::create_dir_all(&sidecar_root).unwrap();
+        std::fs::set_permissions(&sidecar_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sidecar = sidecar_root.join(format!("{}.bin", hex::encode(mint_id.as_bytes())));
+        std::fs::write(&sidecar, wrap.canonical_bytes().unwrap()).unwrap();
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (mint_id, wrap)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_recovery_export_handler_includes_encrypted_creator_recovery_wrap() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = passkey_add_account(
+            temp.path(),
+            "creator-recovery-export",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let (mint_id, expected_wrap) = seed_creator_recovery_sidecar_for_export(
+            temp.path(),
+            &owner.principal_id,
+            &owner.localhost_root,
+        );
+        let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+        registry
+            .register_sub_provider("wallet", Arc::new(EmptyRecoveryWalletProvider))
+            .await
+            .unwrap();
+        let mut state = test_gateway_state(temp.path());
+        state.provider_registry = Some(registry);
+        let intent = json!({
+            "principal_id": owner.principal_id.clone(),
+            "localhost_root": owner.localhost_root.clone(),
+            "label": "Creator recovery export",
+            "download_password": null,
+        });
+        let step_up_token = super::super::gateway::issue_passkey_step_up_token_for_test(
+            temp.path(),
+            &owner.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.export",
+            &intent,
+        )
+        .unwrap();
+        let bundle = full_recovery_bundle_export_inner(
+            &state,
+            &home_token_headers(&owner.system_token),
+            FullRecoveryBundleExportRequest {
+                schema: FULL_RECOVERY_BUNDLE_EXPORT_REQUEST_SCHEMA.to_string(),
+                principal_id: owner.principal_id,
+                localhost_root: owner.localhost_root,
+                label: Some("Creator recovery export".to_string()),
+                step_up_token,
+                download_password: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let entries = bundle["creator_recovery_wraps"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(bundle["included"]["creator_recovery_wrap_count"], 1);
+        let entry = entries[0].as_object().unwrap();
+        assert_eq!(entry.len(), 2);
+        assert_eq!(entry["mint_id"], hex::encode(mint_id.as_bytes()));
+        let canonical = URL_SAFE_NO_PAD
+            .decode(entry["canonical_creator_recovery_wrap"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(canonical, expected_wrap.canonical_bytes().unwrap());
+        let exported_wrap = CreatorRecoveryWrapV1::from_canonical_bytes(&canonical).unwrap();
+        assert_eq!(exported_wrap, expected_wrap);
+        let recorded = RuntimeMintJournal::new(temp.path().join("protected-content/runtime-mint"))
+            .load(mint_id)
+            .unwrap();
+        assert_eq!(
+            exported_wrap.envelope_commitment(),
+            recorded.draft().content_key_commitment()
+        );
+        assert!(!exported_wrap.encrypted_backup_cek().is_empty());
+        let serialized = serde_json::to_string(&bundle).unwrap();
+        for plaintext_marker in [
+            "ContentEncryptionKeyV1",
+            "content_encryption_key",
+            "content_key_bytes",
+            "plaintext_cek",
+        ] {
+            assert!(!serialized.contains(plaintext_marker));
+            assert!(!canonical
+                .windows(plaintext_marker.len())
+                .any(|window| window == plaintext_marker.as_bytes()));
+        }
+    }
 
     #[test]
     fn password_recovery_package_preserves_exact_profile_inclusion() {
