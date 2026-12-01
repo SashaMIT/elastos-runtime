@@ -73,11 +73,15 @@ jobs:
       - name: release artifact source proofs
         run: ./scripts/test-source-gate.sh release
 
-  test-behaviour:
-    name: test-behaviour
+  test-behaviour-shard:
+    name: test-behaviour (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 25
     needs: source-gate
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -95,14 +99,28 @@ jobs:
           # A pull request stops at its first failed file for a fast verdict.
           # Pushes, the merge queue and dispatches run every file for evidence.
           ELASTOS_TEST_BAIL: ${{ github.event_name == 'pull_request' && '1' || '' }}
-        run: ./scripts/test-behaviour.sh
+        run: ./scripts/test-behaviour.sh --shard=${{ matrix.shard }}/4
       - name: Browser startup status screenshots
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
-          name: browser-startup-status
+          name: browser-startup-status-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/browser-status-screenshots/
           if-no-files-found: ignore
+
+  test-behaviour:
+    name: test-behaviour
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: test-behaviour-shard
+    if: always()
+    steps:
+      - name: require every behaviour shard
+        run: |
+          if [ "${{ needs.test-behaviour-shard.result }}" != "success" ]; then
+            echo "::error::test-behaviour-shard result was ${{ needs.test-behaviour-shard.result }}"
+            exit 1
+          fi
 
   # Every tracked Cargo.lock against the current RustSec database. Reviewed
   # exceptions live only in elastos/.cargo/audit.toml, which cargo-audit
@@ -319,6 +337,8 @@ jobs:
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
+        with:
+          cache-size: 350M
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: env.CI_USE_CACHE == 'true'
         with:
@@ -373,6 +393,8 @@ jobs:
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
+        with:
+          cache-size: 850M
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: env.CI_USE_CACHE == 'true'
         with:
@@ -451,7 +473,21 @@ jobs:
   test-capsules:
     name: test-capsules
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 5
+    needs: [test-capsules-rust, test-capsules-browser]
+    if: always()
+    steps:
+      - name: require capsule Rust tests and browser layout smokes
+        run: |
+          if [ "${{ needs.test-capsules-rust.result }}" != "success" ] || [ "${{ needs.test-capsules-browser.result }}" != "success" ]; then
+            echo "::error::test-capsules-rust=${{ needs.test-capsules-rust.result }} test-capsules-browser=${{ needs.test-capsules-browser.result }}"
+            exit 1
+          fi
+
+  test-capsules-rust:
+    name: test-capsules-rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     needs: source-gate
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -463,6 +499,8 @@ jobs:
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
+        with:
+          cache-size: 700M
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: env.CI_USE_CACHE == 'true'
         with:
@@ -487,40 +525,6 @@ jobs:
               (cd "$capsule" && cargo test --no-fail-fast) || failed=1
           done
           exit "$failed"
-      # Playwright 1.59.1's installer hangs extracting Chromium under Node 26;
-      # the smokes themselves run on Node 26 below.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '24'
-      - name: install browser layout smoke tools
-        timeout-minutes: 20
-        run: |
-          CI_APT_PACKAGES=just bash scripts/ci-apt-prerequisites.sh
-          npm ci --prefix elastos/tools/browser-playwright-engine
-          npx --prefix elastos/tools/browser-playwright-engine playwright install --with-deps chromium webkit
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '26'
-      # Product smokes use the engine package. BRAVE_BIN selects its Chromium;
-      # wallet sign-in and Storage parity also exercise its WebKit.
-      - name: browser layout smokes
-        timeout-minutes: 25
-        env:
-          ELASTOS_PLAYWRIGHT_MODULE: ${{ github.workspace }}/elastos/tools/browser-playwright-engine/node_modules/playwright/index.mjs
-          SIGNIN_SCREENSHOT_DIR: ${{ runner.temp }}/wallet-signin-screens
-        run: |
-          BRAVE_BIN="$(cd elastos/tools/browser-playwright-engine && node -p "require('playwright').chromium.executablePath()")"
-          export BRAVE_BIN
-          just product-ui-browser
-      - name: wallet sign-in browser evidence
-        if: always()
-        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
-        with:
-          name: wallet-signin-screens
-          path: ${{ runner.temp }}/wallet-signin-screens
-          retention-days: 7
-          if-no-files-found: error
-
       - name: list own-workspace capsule tests
         run: |
           set -euo pipefail
@@ -558,6 +562,49 @@ jobs:
             echo "::error::no readable sccache daemon environment"
             exit 1
           fi
+
+  test-capsules-browser:
+    name: test-capsules-browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: source-gate
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      # Playwright 1.59.1's installer hangs extracting Chromium under Node 26;
+      # the smokes themselves run on Node 26 below.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: install browser layout smoke tools
+        timeout-minutes: 20
+        run: |
+          CI_APT_PACKAGES=just bash scripts/ci-apt-prerequisites.sh
+          npm ci --prefix elastos/tools/browser-playwright-engine
+          npx --prefix elastos/tools/browser-playwright-engine playwright install --with-deps chromium webkit
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '26'
+      # Product smokes use the engine package. BRAVE_BIN selects its Chromium;
+      # wallet sign-in and Storage parity also exercise its WebKit.
+      - name: browser layout smokes
+        timeout-minutes: 25
+        env:
+          ELASTOS_PLAYWRIGHT_MODULE: ${{ github.workspace }}/elastos/tools/browser-playwright-engine/node_modules/playwright/index.mjs
+          SIGNIN_SCREENSHOT_DIR: ${{ runner.temp }}/wallet-signin-screens
+        run: |
+          BRAVE_BIN="$(cd elastos/tools/browser-playwright-engine && node -p "require('playwright').chromium.executablePath()")"
+          export BRAVE_BIN
+          just product-ui-browser
+      - name: wallet sign-in browser evidence
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: wallet-signin-screens
+          path: ${{ runner.temp }}/wallet-signin-screens
+          retention-days: 7
+          if-no-files-found: error
 
   # Rehearses the ELACITY-2298 dKMS ceremony (offline custody composition +
   # Carrier dial-proof preflight) against a fresh instance of the
@@ -827,6 +874,8 @@ jobs:
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
+        with:
+          cache-size: 1100M
       - name: verify compiler cache reuse and invalidation
         if: env.RUSTC_WRAPPER == 'sccache'
         run: python3 scripts/ci-rust-cache-smoke.py --output-json "$RUNNER_TEMP/source-home-cache-probe.json"
@@ -1168,6 +1217,8 @@ jobs:
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
+        with:
+          cache-size: 1100M
       - name: verify compiler cache reuse and invalidation
         if: env.RUSTC_WRAPPER == 'sccache'
         run: python3 scripts/ci-rust-cache-smoke.py --output-json "$RUNNER_TEMP/source-home-cache-probe.json"
@@ -1491,6 +1542,8 @@ jobs:
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
+        with:
+          cache-size: 900M
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: env.CI_USE_CACHE == 'true'
         with:
