@@ -19,6 +19,18 @@ import {
   decimalIntegerToHexQuantity,
   humanSize,
   effectPendingFrom,
+  libraryHandoffFromSearchParams,
+  libraryHandoffRevisionRefusal,
+  statRevisionForLibraryHandoff,
+  revisionForPublish,
+  creatorHandoffUriWithinBounds,
+  awaitHomeOpenTargetAck,
+  creatorSystemSecurityOpenMessage,
+  creatorSystemSecurityOpenPayload,
+  listingShareLink,
+  protectSubmitDisabled,
+  recoveryBundleNudgeVisible,
+  RECOVERY_BUNDLE_NUDGE_STORAGE_KEY,
   resolveMime,
   scalePriceToBaseUnits,
   creatorMintFrom,
@@ -1420,9 +1432,88 @@ test("the Home shell lets the Creator open Inbox and asks no passkey for it", ()
   const creatorTargets = host.split("\n").find((text) => text.trim().startsWith("creator: new Set("));
   assert.ok(creatorTargets, "the Creator's open targets are declared");
   assert.match(creatorTargets, /"inbox"/);
+  assert.match(creatorTargets, /"system"/);
+  assert.match(
+    host,
+    /context\.targetId === "creator" && target === "system"[\s\S]*data\.query\.settings !== "security"/,
+    "Creator may open System security settings with a tight query",
+  );
   const stepUps = host.split("\n").find((text) => text.startsWith("const PASSKEY_STEP_UP_TARGETS"));
   assert.ok(stepUps, "PASSKEY_STEP_UP_TARGETS is declared");
   assert.doesNotMatch(stepUps, /"creator"/);
+});
+
+test("creatorSystemSecurityOpenPayload targets System security settings", () => {
+  assert.deepEqual(creatorSystemSecurityOpenPayload("frame-token"), {
+    type: "home:open-target",
+    target: "system",
+    query: { settings: "security" },
+    homeToken: "frame-token",
+  });
+  assert.match(
+    creatorSystemSecurityOpenMessage("", true),
+    /Open Creator from Home to change Recovery settings/,
+  );
+  assert.equal(creatorSystemSecurityOpenMessage("https://home.test", false), "");
+});
+
+test("Creator handoff URI accepts 512 characters and rejects 513", () => {
+  const ok512 = `localhost://${"x".repeat(500)}`;
+  assert.equal(ok512.length, 512);
+  assert.equal(creatorHandoffUriWithinBounds(ok512), true);
+  const bad513 = `localhost://${"x".repeat(501)}`;
+  assert.equal(bad513.length, 513);
+  assert.equal(creatorHandoffUriWithinBounds(bad513), false);
+});
+
+test("libraryHandoffRevisionRefusal fails closed when the Library object changed", () => {
+  assert.equal(libraryHandoffRevisionRefusal("rev:1", "rev:1"), "");
+  assert.match(libraryHandoffRevisionRefusal("", "rev:2"), /no revision/i);
+  assert.throws(
+    () => statRevisionForLibraryHandoff("", "rev:2"),
+    /no revision/i,
+  );
+  assert.match(
+    libraryHandoffRevisionRefusal("rev:1", "rev:2"),
+    /changed after you opened it from Library/i,
+  );
+  assert.throws(
+    () => statRevisionForLibraryHandoff("rev:1", "rev:2"),
+    /changed after you opened it from Library/i,
+  );
+  assert.equal(statRevisionForLibraryHandoff("rev:1", "rev:1"), "rev:1");
+});
+
+test("revisionForPublish: ordinary upload uses stat revision when handoff is inactive", () => {
+  assert.equal(revisionForPublish(false, "", "rev:live"), "rev:live");
+  assert.equal(revisionForPublish(false, "", "rev:2"), "rev:2");
+  assert.equal(revisionForPublish(false, "", ""), "");
+  assert.equal(revisionForPublish(false, "stale:handoff", "rev:live"), "rev:live");
+});
+
+test("revisionForPublish: unfinished-mint resume uses stat revision without handoff binding", () => {
+  assert.equal(revisionForPublish(false, "", "rev:from-stat"), "rev:from-stat");
+  assert.equal(
+    revisionForPublish(false, "rev:recorded-on-entry", "rev:from-stat"),
+    "rev:from-stat",
+  );
+});
+
+test("revisionForPublish: Library handoff enforces non-empty matching revision", () => {
+  assert.equal(revisionForPublish(true, "rev:1", "rev:1"), "rev:1");
+  assert.throws(() => revisionForPublish(true, "", "rev:2"), /no revision/i);
+  assert.throws(
+    () => revisionForPublish(true, "rev:1", "rev:2"),
+    /changed after you opened it from Library/i,
+  );
+});
+
+test("the success panel exposes a copyable listing URI", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /id="listing-uri-text"/);
+  const source = readCreatorSource();
+  assert.match(source, /listingUriText/);
+  assert.match(source, /els\.listingUriText\.textContent = lastListingShareLink/);
 });
 
 test("waitForPublicIpfsGate opens when the store becomes ready", async (t) => {
@@ -1599,4 +1690,138 @@ test("STAB-33: a pool node's storage refusal names the pool and the host action,
   }
   assert.equal(creator.poolNodeRefusedFrom({ status: "error", message: "Runtime custody mint failed" }), null);
   assert.deepEqual(recoveryActionsFor({ message: "Runtime custody mint failed" }), []);
+});
+
+test("libraryHandoffFromSearchParams reads Library launch query fields", () => {
+  const params = new URLSearchParams(
+    "library_uri=localhost%3A%2F%2FUsers%2Ftest%2Fclip.mp4&library_revision=rev%3A1&library_name=clip.mp4",
+  );
+  assert.deepEqual(libraryHandoffFromSearchParams(params), {
+    uri: "localhost://Users/test/clip.mp4",
+    name: "clip.mp4",
+    revision: "rev:1",
+  });
+  assert.equal(libraryHandoffFromSearchParams(new URLSearchParams("library_uri=ftp://bad")), null);
+  assert.equal(
+    libraryHandoffFromSearchParams(new URLSearchParams("library_uri=localhost%3A%2F%2FUsers%2Ftest%2Fclip.mp4")),
+    null,
+    "library_revision is required",
+  );
+});
+
+test("awaitHomeOpenTargetAck waits for a Home open-target result", async () => {
+  const posts = [];
+  const listeners = new Map();
+  const topWindow = {
+    postMessage(payload, origin) {
+      posts.push({ payload, origin });
+    },
+  };
+  const selfWindow = {
+    addEventListener(type, callback) {
+      if (!listeners.has(type)) {
+        listeners.set(type, []);
+      }
+      listeners.get(type).push(callback);
+    },
+    removeEventListener(type, callback) {
+      const values = listeners.get(type) || [];
+      listeners.set(type, values.filter((entry) => entry !== callback));
+    },
+    setTimeout() {
+      return 0;
+    },
+    clearTimeout() {},
+    dispatchEvent(event) {
+      for (const callback of listeners.get(event.type) || []) {
+        callback(event);
+      }
+    },
+  };
+  const waiting = awaitHomeOpenTargetAck({
+    homeParentOrigin: "https://home.test",
+    homeToken: "creator-token",
+    target: "system",
+    query: { settings: "security" },
+    topWindow,
+    selfWindow,
+    randomUUID: () => "open-target-ack-test",
+  });
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].payload, {
+    type: "home:open-target",
+    target: "system",
+    query: { settings: "security" },
+    homeToken: "creator-token",
+    requestId: "open-target-ack-test",
+  });
+  selfWindow.dispatchEvent({
+    type: "message",
+    source: topWindow,
+    origin: "https://home.test",
+    data: {
+      type: "home:open-target-result",
+      requestId: "open-target-ack-test",
+      target: "system",
+      ok: true,
+    },
+  });
+  assert.equal(await waiting, true);
+});
+
+test("listingShareLink prefers a published listing_uri and falls back to mint id", () => {
+  assert.equal(
+    listingShareLink(
+      { mint_id: "a".repeat(64) },
+      { listing_uri: "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76" },
+    ),
+    "elastos://QmcHh9eQuLiisfxZo4m4TxaVTSYzs4AF4LaVcmkd2o2Y76",
+  );
+  assert.equal(listingShareLink({ mint_id: "a".repeat(64) }, null), `elastos://${"a".repeat(64)}`);
+  assert.equal(listingShareLink(null, null), "");
+});
+
+test("protectSubmitDisabled blocks duplicate submission while finality is pending", () => {
+  assert.equal(
+    protectSubmitDisabled({
+      finalityPending: true,
+      sourceReady: true,
+      termsValid: true,
+      resellerValid: true,
+    }),
+    true,
+  );
+  assert.equal(
+    protectSubmitDisabled({
+      listed: true,
+      sourceReady: true,
+      termsValid: true,
+      resellerValid: true,
+    }),
+    true,
+  );
+  assert.equal(
+    protectSubmitDisabled({
+      sourceReady: true,
+      termsValid: true,
+      resellerValid: true,
+    }),
+    false,
+  );
+});
+
+test("recoveryBundleNudgeVisible respects dismiss state and hides after a mint", () => {
+  const storage = new Map();
+  const api = {
+    getItem(key) {
+      return storage.get(key) ?? null;
+    },
+    setItem(key, value) {
+      storage.set(key, value);
+    },
+  };
+  assert.equal(recoveryBundleNudgeVisible(api), true);
+  api.setItem(RECOVERY_BUNDLE_NUDGE_STORAGE_KEY, "1");
+  assert.equal(recoveryBundleNudgeVisible(api), false);
+  assert.equal(recoveryBundleNudgeVisible(api, { listed: true }), false);
 });

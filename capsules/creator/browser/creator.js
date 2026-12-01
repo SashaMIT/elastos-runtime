@@ -140,6 +140,21 @@ const NATIVE_PRICE_DECIMALS = 18;
 // the list has not surfaced should not be stopped by the list.
 const MANUAL_CHANNEL_VALUE = "__manual__";
 
+export const RECOVERY_BUNDLE_NUDGE_STORAGE_KEY = "elastos.creator.recovery-bundle-nudge.dismissed/v1";
+
+const MINT_ID_HEX_RE = /^[0-9a-f]{64}$/;
+const LOCALHOST_LIBRARY_URI_RE = /^localhost:\/\/[^\s/][^\s]*$/;
+const LOCALHOST_LIBRARY_URI_MAX_LEN = 512;
+const LISTING_URI_RE = /^(?:elastos|ipfs):\/\//i;
+
+/** Total Library handoff URI length including the `localhost://` prefix (max 512). */
+export function creatorHandoffUriWithinBounds(uri) {
+  return typeof uri === "string"
+    && uri.length > "localhost://".length
+    && uri.length <= LOCALHOST_LIBRARY_URI_MAX_LEN
+    && LOCALHOST_LIBRARY_URI_RE.test(uri);
+}
+
 // ---------------------------------------------------------------------------
 // Pure helpers — exported and covered by creator.test.mjs with `node --test`.
 // ---------------------------------------------------------------------------
@@ -174,6 +189,179 @@ export function classifyProtection(mime) {
     return "media";
   }
   return "object";
+}
+
+/** Whether the one-time Recovery Bundle nudge should show before the first mint. */
+export function recoveryBundleNudgeVisible(storage, { listed = false } = {}) {
+  if (listed) {
+    return false;
+  }
+  try {
+    return storage?.getItem(RECOVERY_BUNDLE_NUDGE_STORAGE_KEY) !== "1";
+  } catch {
+    return true;
+  }
+}
+
+export function dismissRecoveryBundleNudge(storage) {
+  try {
+    storage?.setItem(RECOVERY_BUNDLE_NUDGE_STORAGE_KEY, "1");
+  } catch {
+    // localStorage may be unavailable in some frames.
+  }
+}
+
+/** Parse a Library → Creator launch handoff from URL search params. */
+export function libraryHandoffFromSearchParams(params) {
+  const source = params && typeof params.get === "function" ? params : null;
+  if (!source) {
+    return null;
+  }
+  const uri = String(source.get("library_uri") || source.get("objectUri") || "").trim();
+  if (!creatorHandoffUriWithinBounds(uri)) {
+    return null;
+  }
+  const nameRaw = String(source.get("library_name") || "").trim() || uri.split("/").pop() || "File";
+  if (nameRaw.length > 256) {
+    return null;
+  }
+  const revision = String(source.get("library_revision") || "").trim();
+  if (!revision || revision.length > 128) {
+    return null;
+  }
+  return { uri, name: nameRaw, revision };
+}
+
+/** Plain message when a Library handoff revision no longer matches the object. */
+export function libraryHandoffRevisionRefusal(handoffRevision, currentRevision) {
+  const expected = String(handoffRevision || "").trim();
+  const actual = String(currentRevision || "").trim();
+  if (!expected) {
+    return "This Library handoff has no revision. Open the file from Library again.";
+  }
+  if (expected === actual) {
+    return "";
+  }
+  return "This Library file changed after you opened it from Library. Open it from Library again, then protect and list.";
+}
+
+/** Stat revision to publish, or throws when the handoff revision drifted. */
+export function statRevisionForLibraryHandoff(handoffRevision, statRevision) {
+  const refusal = libraryHandoffRevisionRefusal(handoffRevision, statRevision);
+  if (refusal) {
+    throw new Error(refusal);
+  }
+  return statRevision;
+}
+
+/** Revision passed to publish: enforce Library handoff binding only when that flow is active. */
+export function revisionForPublish(libraryHandoffActive, handoffRevision, statRevision) {
+  if (libraryHandoffActive) {
+    return statRevisionForLibraryHandoff(handoffRevision, statRevision);
+  }
+  return statRevision;
+}
+
+export function creatorSystemSecurityOpenMessage(homeParentOrigin, topIsSelf) {
+  if (!homeParentOrigin || topIsSelf) {
+    return "Open Creator from Home to change Recovery settings.";
+  }
+  return "";
+}
+
+export function creatorSystemSecurityOpenPayload(homeToken, requestId) {
+  return {
+    type: "home:open-target",
+    target: "system",
+    query: { settings: "security" },
+    homeToken,
+    ...(typeof requestId === "string" && requestId ? { requestId } : {}),
+  };
+}
+
+const HOME_OPEN_TARGET_RESULT_TYPE = "home:open-target-result";
+const HOME_OPEN_TARGET_ACK_MS = 35_000;
+
+/** Post an open-target intent and resolve when Home acknowledges it. */
+export function awaitHomeOpenTargetAck({
+  homeParentOrigin = "",
+  homeToken = "",
+  target = "",
+  query = {},
+  topWindow = null,
+  selfWindow = null,
+  randomUUID = () => crypto.randomUUID(),
+  timeoutMs = HOME_OPEN_TARGET_ACK_MS,
+} = {}) {
+  if (!homeParentOrigin || !homeToken || !target || !topWindow || topWindow === selfWindow) {
+    return Promise.resolve(false);
+  }
+  const requestId = randomUUID();
+  return new Promise((resolve) => {
+    const hostWindow = topWindow;
+    const finish = (ok) => {
+      selfWindow?.clearTimeout?.(timer);
+      selfWindow?.removeEventListener?.("message", receive);
+      selfWindow?.removeEventListener?.("pagehide", cancel);
+      resolve(!!ok);
+    };
+    const receive = (event) => {
+      if (event.source !== hostWindow || event.origin !== homeParentOrigin) {
+        return;
+      }
+      if (event.data?.type !== HOME_OPEN_TARGET_RESULT_TYPE || event.data.requestId !== requestId) {
+        return;
+      }
+      finish(event.data.ok === true);
+    };
+    const cancel = () => finish(false);
+    const timer = selfWindow?.setTimeout?.(cancel, timeoutMs);
+    selfWindow?.addEventListener?.("message", receive);
+    selfWindow?.addEventListener?.("pagehide", cancel);
+    const payloadQuery = query && typeof query === "object" && !Array.isArray(query) ? query : {};
+    try {
+      hostWindow.postMessage(
+        { type: "home:open-target", target, query: payloadQuery, homeToken, requestId },
+        homeParentOrigin,
+      );
+    } catch {
+      cancel();
+    }
+  });
+}
+
+/** Shareable listing link once a mint is sealed (prefers published listing_uri). */
+export function listingShareLink(contentSecurity, published) {
+  const direct = String(published?.listing_uri || published?.published?.listing_uri || "").trim();
+  if (LISTING_URI_RE.test(direct)) {
+    return direct;
+  }
+  const mintId = String(contentSecurity?.mint_id || published?.content_security?.mint_id || "").trim().toLowerCase();
+  if (MINT_ID_HEX_RE.test(mintId)) {
+    return `elastos://${mintId}`;
+  }
+  return "";
+}
+
+/** Submit control while finality is still pending (wallet or chain wait included). */
+export function protectSubmitDisabled({
+  submitting = false,
+  finalityPending = false,
+  listed = false,
+  sourceReady = false,
+  termsValid = true,
+  resellerValid = true,
+  fileRefusal = false,
+} = {}) {
+  return Boolean(
+    submitting ||
+    finalityPending ||
+    listed ||
+    fileRefusal ||
+    !sourceReady ||
+    !termsValid ||
+    !resellerValid,
+  );
 }
 
 /** Verbatim copy of Library's model.js decimalIntegerToHexQuantity. */
@@ -1318,6 +1506,10 @@ function bootCreatorApp() {
     lockedShell: document.querySelector("#locked-shell"),
     shell: document.querySelector("#creator-shell"),
 
+    recoveryBundleNudge: document.querySelector("#recovery-bundle-nudge"),
+    recoveryBundleOpenSystem: document.querySelector("#recovery-bundle-open-system"),
+    recoveryBundleDismiss: document.querySelector("#recovery-bundle-dismiss"),
+
     drop: document.querySelector("#drop"),
     dropTitle: document.querySelector("#drop-title"),
     dropMetaText: document.querySelector("#drop-meta-text"),
@@ -1378,6 +1570,8 @@ function bootCreatorApp() {
     successTitle: document.querySelector("#success-title"),
     successDetail: document.querySelector("#success-detail"),
     mintIdText: document.querySelector("#mint-id-text"),
+    listingUriText: document.querySelector("#listing-uri-text"),
+    copyListingLinkButton: document.querySelector("#copy-listing-link-button"),
     openLibraryButton: document.querySelector("#open-library-button"),
     resetButton: document.querySelector("#reset-button"),
 
@@ -1404,15 +1598,20 @@ function bootCreatorApp() {
   // creates one, and buy and resell creates one that also carries a resale cut.
   let accessMethod = "buy_once";
   let submitting = false;
+  // Covers wallet approval, chain settlement, and in-flight publish work.
+  let finalityPending = false;
   // Interval id while a publish is in flight, so the side-channel progress
   // poll is stopped whether the publish succeeds, fails or throws.
   let progressPoll = null;
   let listed = false;
+  let lastListingShareLink = "";
   let homeChromeReady = false;
   let activeStageName = "";
   // The object this run is protecting, so a recovery action targets the same
   // one the failure was about.
   let lastTargetUri = "";
+  let libraryHandoffRevision = "";
+  let libraryHandoffActive = false;
   // A file already in the Library whose unfinished mint the creator chose to
   // continue: protecting it skips the upload, since its bytes are the ones
   // the mint was started from.
@@ -1452,6 +1651,48 @@ function bootCreatorApp() {
         }),
     });
     void publicIpfs.start();
+    applyLibraryHandoff(libraryHandoffFromSearchParams(query));
+    refreshRecoveryBundleNudge();
+  }
+
+  function refreshRecoveryBundleNudge() {
+    if (!els.recoveryBundleNudge) {
+      return;
+    }
+    const show = recoveryBundleNudgeVisible(window.localStorage, { listed });
+    els.recoveryBundleNudge.classList.toggle("hidden", !show);
+  }
+
+  async function openRecoverySettingsFromHome() {
+    const refusal = creatorSystemSecurityOpenMessage(homeParentOrigin, window.top === window);
+    if (refusal) {
+      setStatus(refusal, "err");
+      return;
+    }
+    setStatus("Opening Recovery settings...", "ok");
+    const opened = await awaitHomeOpenTargetAck({
+      homeParentOrigin,
+      homeToken,
+      target: "system",
+      query: { settings: "security" },
+      topWindow: window.top,
+      selfWindow: window,
+    });
+    if (!opened) {
+      setStatus("Could not open Recovery settings. Open System from Home.", "err");
+      return;
+    }
+    setStatus("Recovery settings are open in System.", "ok");
+  }
+
+  function applyLibraryHandoff(entry) {
+    if (!entry || finalityPending || listed) {
+      return;
+    }
+    libraryHandoffRevision = String(entry.revision || "").trim();
+    prepareEnterTerms({ uri: entry.uri, name: entry.name, revision: entry.revision });
+    libraryHandoffActive = true;
+    setStatus("Opened from Library. Enter listing terms, then choose Protect and list.");
   }
 
   // -- Public metadata on IPFS ------------------------------------------
@@ -1607,7 +1848,12 @@ function bootCreatorApp() {
   // file shows.
   function showResumeTarget(entry, meta) {
     selectedFile = null;
-    resumeTarget = { uri: entry.uri, name: entry.name };
+    libraryHandoffActive = false;
+    resumeTarget = {
+      uri: entry.uri,
+      name: entry.name,
+      revision: String(entry.revision || "").trim(),
+    };
     lastTargetUri = entry.uri;
     listed = false;
     clearFailureDetails();
@@ -1777,14 +2023,38 @@ function bootCreatorApp() {
         }
       });
     });
+    els.recoveryBundleOpenSystem?.addEventListener("click", () => {
+      openRecoverySettingsFromHome();
+    });
+    els.recoveryBundleDismiss?.addEventListener("click", () => {
+      dismissRecoveryBundleNudge(window.localStorage);
+      refreshRecoveryBundleNudge();
+    });
+    els.copyListingLinkButton?.addEventListener("click", () => {
+      void copyListingLink();
+    });
     els.openLibraryButton.addEventListener("click", openLibrary);
     els.resetButton.addEventListener("click", resetForAnotherFile);
+  }
+
+  async function copyListingLink() {
+    if (!lastListingShareLink) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(lastListingShareLink);
+      setStatus("Copied listing link.", "ok");
+    } catch {
+      setStatus("Copy the listing link from the success panel.", "err");
+    }
   }
 
   function onFile(file) {
     if (!file || submitting) return;
     selectedFile = file;
     resumeTarget = null;
+    libraryHandoffRevision = "";
+    libraryHandoffActive = false;
     lastTargetUri = "";
     clearFailureDetails();
     listed = false;
@@ -2293,13 +2563,15 @@ function bootCreatorApp() {
 
   function refreshSubmitEnabled() {
     const source = selectedFile || resumeTarget;
-    els.submitButton.disabled =
-      submitting ||
-      !source ||
-      !!fileTypeRefusal(source.name) ||
-      listed ||
-      !validResellerCut() ||
-      !validCopiesAndPrice();
+    els.submitButton.disabled = protectSubmitDisabled({
+      submitting,
+      finalityPending,
+      listed,
+      sourceReady: Boolean(source),
+      fileRefusal: source ? Boolean(fileTypeRefusal(source.name)) : false,
+      termsValid: Boolean(validCopiesAndPrice()),
+      resellerValid: validResellerCut(),
+    });
   }
 
   // -- Progress tracker -------------------------------------------------------
@@ -2360,11 +2632,20 @@ function bootCreatorApp() {
 
   async function protectAndList() {
     const source = selectedFile || resumeTarget;
-    if (submitting || !source || fileTypeRefusal(source.name)) return;
+    if (
+      finalityPending ||
+      submitting ||
+      !source ||
+      fileTypeRefusal(source.name)
+    ) {
+      return;
+    }
     const terms = validCopiesAndPrice();
     if (!terms) return;
+    finalityPending = true;
     submitting = true;
     refreshSubmitEnabled();
+    refreshRecoveryBundleNudge();
     setStatus("");
     clearFailureDetails();
 
@@ -2407,6 +2688,7 @@ function bootCreatorApp() {
       setStage("analyze", "done");
     } catch (error) {
       submitting = false;
+      finalityPending = false;
       refreshSubmitEnabled();
       throw error;
     }
@@ -2458,7 +2740,7 @@ function bootCreatorApp() {
 
       const mintId = published?.content_security?.mint_id || "";
       resumeTarget = null;
-      showSuccess(mintId, settledFrom(published?.content_security));
+      showSuccess(mintId, settledFrom(published?.content_security), listingShareLink(published?.content_security, published));
     } finally {
       if (progressPoll !== null) {
         window.clearInterval(progressPoll);
@@ -2535,14 +2817,24 @@ function bootCreatorApp() {
 
   async function publishWithRevisionRetry(targetUri, terms) {
     const stat = await providerApi("stat", { uri: targetUri });
+    const boundRevision = revisionForPublish(
+      libraryHandoffActive,
+      libraryHandoffRevision,
+      stat.object?.revision,
+    );
     try {
-      return await publishOnce(targetUri, stat.object?.revision, terms);
+      return await publishOnce(targetUri, boundRevision, terms);
     } catch (error) {
-      if (!/revision/i.test(String(error?.message || ""))) {
+      if (libraryHandoffActive || !/revision/i.test(String(error?.message || ""))) {
         throw error;
       }
       const freshStat = await providerApi("stat", { uri: targetUri });
-      return await publishOnce(targetUri, freshStat.object?.revision, terms);
+      const freshRevision = revisionForPublish(
+        libraryHandoffActive,
+        libraryHandoffRevision,
+        freshStat.object?.revision,
+      );
+      return await publishOnce(targetUri, freshRevision, terms);
     }
   }
 
@@ -2630,8 +2922,15 @@ function bootCreatorApp() {
   // creator has to be able to tell the two apart, especially since a mint
   // keeps the account it started with and that account may no longer be the
   // one they would choose today.
-  function showSuccess(mintId, settled) {
+  function showSuccess(mintId, settled, shareLink = "") {
     listed = true;
+    finalityPending = false;
+    refreshRecoveryBundleNudge();
+    lastListingShareLink = String(shareLink || listingShareLink({ mint_id: mintId }, null)).trim();
+    if (els.copyListingLinkButton) {
+      els.copyListingLinkButton.classList.toggle("hidden", !lastListingShareLink);
+      els.copyListingLinkButton.disabled = !lastListingShareLink;
+    }
     if (settled && settled.before) {
       setStatus("Already listed.", "ok");
       els.successTitle.textContent = "Already listed.";
@@ -2644,6 +2943,11 @@ function bootCreatorApp() {
       els.successDetail.hidden = true;
     }
     els.mintIdText.textContent = mintId ? `Listing ${mintId}` : "";
+    if (els.listingUriText) {
+      els.listingUriText.textContent = lastListingShareLink;
+      els.listingUriText.hidden = !lastListingShareLink;
+      els.listingUriText.classList.toggle("hidden", !lastListingShareLink);
+    }
     els.successPanel.classList.remove("hidden");
     refreshSubmitEnabled();
   }
@@ -2674,6 +2978,8 @@ function bootCreatorApp() {
   // protecting the same file again picks the same mint back up — the mint
   // keeps its identity across retries, which is what makes that safe.
   function showPending(pending, error) {
+    finalityPending = true;
+    refreshSubmitEnabled();
     // This page stopped asking; that is not the same as the wait still being
     // on. The last answer is as old as the moment polling stopped, and stating
     // it as current is how a creator was told to approve a transaction that had
@@ -2843,6 +3149,10 @@ function bootCreatorApp() {
   // tells the creator nothing they can act on. Everything else the server said
   // goes behind the disclosure rather than into the sentence.
   function showFailure(error) {
+    if (!error?.pending) {
+      finalityPending = false;
+    }
+    refreshSubmitEnabled();
     // Paint how far it got before blaming a stage, so the stages that did
     // finish keep saying so.
     applyServerProgress(error?.progress);
@@ -2856,11 +3166,15 @@ function bootCreatorApp() {
   }
 
   function resetForAnotherFile() {
-    if (submitting) return;
+    if (submitting || finalityPending) return;
     selectedFile = null;
     resumeTarget = null;
     retryLast = null;
+    libraryHandoffRevision = "";
+    libraryHandoffActive = false;
     listed = false;
+    lastListingShareLink = "";
+    finalityPending = false;
     els.fileInput.value = "";
     els.dropTitle.textContent = "Choose a file";
     els.dropMetaText.textContent = "Any file · click or drop";
@@ -2896,11 +3210,21 @@ function bootCreatorApp() {
     if (transcodeStage) transcodeStage.classList.add("hidden");
 
     els.successPanel.classList.add("hidden");
+    if (els.copyListingLinkButton) {
+      els.copyListingLinkButton.classList.add("hidden");
+      els.copyListingLinkButton.disabled = true;
+    }
+    if (els.listingUriText) {
+      els.listingUriText.textContent = "";
+      els.listingUriText.hidden = true;
+      els.listingUriText.classList.add("hidden");
+    }
     lastTargetUri = "";
     clearFailureDetails();
     resetStages();
     setStatus("");
     refreshSubmitEnabled();
+    refreshRecoveryBundleNudge();
   }
 
   function openLibrary() {

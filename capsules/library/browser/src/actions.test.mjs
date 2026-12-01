@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createLibraryActions } from "./actions.js";
+import { readFileSync } from "node:fs";
+
+import {
+  buildCreatorHandoffQuery,
+  createLibraryActions,
+  creatorHandoffQueryWithinHomeBounds,
+  creatorHandoffUriWithinBounds,
+} from "./actions.js";
 import { decimalIntegerToHexQuantity, isSharingBroken } from "./model.js";
 
 function makeActions(overrides = {}) {
@@ -248,8 +255,88 @@ test("Library converts positive decimal integers to canonical hex quantities", (
   );
 });
 
-test("Library protect and list sends the exact runtime custody publish shape", async () => {
+test("Creator handoff URI accepts 512 characters and rejects 513", () => {
+  const ok512 = `localhost://${"x".repeat(500)}`;
+  assert.equal(ok512.length, 512);
+  assert.equal(creatorHandoffUriWithinBounds(ok512), true);
+  const bad513 = `localhost://${"x".repeat(501)}`;
+  assert.equal(bad513.length, 513);
+  assert.equal(creatorHandoffUriWithinBounds(bad513), false);
+});
+
+test("Home libraryCreatorHandoffQuery uses the same 512-character URI bound", () => {
+  const host = readFileSync(new URL("../../../home/browser/home-shell-host.js", import.meta.url), "utf8");
+  assert.match(host, /uri\.length <= 512/);
+  assert.match(host, /libraryHandoffUriWithinBounds/);
+});
+
+test("creatorHandoffQueryWithinHomeBounds matches Home handoff limits", () => {
+  assert.deepEqual(
+    creatorHandoffQueryWithinHomeBounds({
+      library_uri: "localhost://Users/test/Videos/movie.mp4",
+      library_revision: "rev:movie",
+      library_name: "movie.mp4",
+    }),
+    {
+      library_uri: "localhost://Users/test/Videos/movie.mp4",
+      library_revision: "rev:movie",
+      library_name: "movie.mp4",
+    },
+  );
+  assert.equal(
+    creatorHandoffQueryWithinHomeBounds({
+      library_uri: "localhost://Users/test/Videos/movie.mp4",
+      library_name: "movie.mp4",
+    }),
+    null,
+    "library_revision is required",
+  );
+  const longName = "n".repeat(257);
+  assert.equal(
+    creatorHandoffQueryWithinHomeBounds({
+      library_uri: "localhost://Users/test/Videos/movie.mp4",
+      library_revision: "rev:movie",
+      library_name: longName,
+    }),
+    null,
+  );
+  const longRevision = "r".repeat(129);
+  assert.equal(
+    creatorHandoffQueryWithinHomeBounds({
+      library_uri: "localhost://Users/test/Videos/movie.mp4",
+      library_revision: longRevision,
+    }),
+    null,
+  );
+});
+
+test("Library buildCreatorHandoffQuery carries Library object context for Creator", () => {
+  assert.deepEqual(
+    buildCreatorHandoffQuery({
+      uri: "localhost://Users/test/Videos/movie.mp4",
+      revision: "rev:movie",
+      name: "movie.mp4",
+    }),
+    {
+      library_uri: "localhost://Users/test/Videos/movie.mp4",
+      library_revision: "rev:movie",
+      library_name: "movie.mp4",
+    },
+  );
+  assert.equal(buildCreatorHandoffQuery({ uri: "ftp://bad" }), null);
+  assert.equal(
+    buildCreatorHandoffQuery({
+      uri: "localhost://Users/test/Videos/movie.mp4",
+      name: "movie.mp4",
+    }),
+    null,
+    "library_revision is required",
+  );
+});
+
+test("Library protect and list opens Creator with the handoff query", async () => {
   const requests = [];
+  const opens = [];
   const statuses = [];
   const reloads = [];
   const actions = makeActions({
@@ -260,14 +347,15 @@ test("Library protect and list sends the exact runtime custody publish shape", a
       requests.push({ op, payload });
       return { object: { uri: payload.uri } };
     },
+    openTarget(target, query) {
+      opens.push({ target, query });
+      return true;
+    },
     setStatus(status) {
       statuses.push(status);
     },
     async showProtectAndListDialog() {
-      return {
-        copies: "2",
-        price: "1000000000000000000",
-      };
+      return { confirmed: true };
     },
   });
 
@@ -279,28 +367,85 @@ test("Library protect and list sends the exact runtime custody publish shape", a
     capabilities: ["publish", "protect"],
   });
 
-  assert.deepEqual(requests, [
+  assert.deepEqual(requests, []);
+  assert.deepEqual(opens, [
     {
-      op: "publish",
-      payload: {
-        uri: "localhost://Users/test/Videos/movie.mp4",
-        if_revision: "rev:movie",
-        protection: {
-          mode: "runtime_custody",
-          copies: "0x2",
-          price: "0xde0b6b3a7640000",
-        },
+      target: "creator",
+      query: {
+        library_uri: "localhost://Users/test/Videos/movie.mp4",
+        library_revision: "rev:movie",
+        library_name: "movie.mp4",
       },
     },
   ]);
   assert.deepEqual(statuses, [
-    "Protecting movie.mp4 as 2 copies at 1000000000000000000 base units...",
-    "Protected and listed movie.mp4.",
+    "Opening Creator for movie.mp4...",
+    "Creator opened for movie.mp4. Finish protect and list in Creator.",
   ]);
-  assert.deepEqual(reloads, ["reload"]);
+  assert.deepEqual(reloads, []);
 });
 
-test("Library protect and list accepts non-media files", async () => {
+test("Library protect and list does not claim Creator opened when Home rejects the open", async () => {
+  const statuses = [];
+  const actions = makeActions({
+    openTarget() {
+      return Promise.resolve(false);
+    },
+    setStatus(status) {
+      statuses.push(status);
+    },
+    async showProtectAndListDialog() {
+      return { confirmed: true };
+    },
+  });
+
+  await actions.protectAndListObject({
+    uri: "localhost://Users/test/Videos/movie.mp4",
+    revision: "rev:movie",
+    name: "movie.mp4",
+    mime: "video/mp4",
+    capabilities: ["publish", "protect"],
+  });
+
+  assert.deepEqual(statuses, [
+    "Opening Creator for movie.mp4...",
+    "Could not open Creator for movie.mp4. Open Creator from Home and protect this file there.",
+  ]);
+});
+
+test("Library protect and list does not claim Creator is open when the handoff exceeds Home bounds", async () => {
+  const statuses = [];
+  const actions = makeActions({
+    openTarget() {
+      return true;
+    },
+    setStatus(status) {
+      statuses.push(status);
+    },
+    async showProtectAndListDialog() {
+      return { confirmed: true };
+    },
+  });
+
+  await actions.protectAndListObject({
+    uri: "localhost://Users/test/Videos/movie.mp4",
+    revision: "rev:movie",
+    name: "n".repeat(257),
+    mime: "video/mp4",
+    capabilities: ["publish", "protect"],
+  });
+
+  assert.ok(
+    statuses.some((status) => /failed/i.test(status)),
+    JSON.stringify(statuses),
+  );
+  assert.ok(
+    !statuses.some((status) => /Creator is open/i.test(status)),
+    JSON.stringify(statuses),
+  );
+});
+
+test("Library protect and list handoffs non-media files the same way", async () => {
   const cases = [
     ["report.pdf", "application/pdf"],
     ["photo.png", "image/png"],
@@ -309,14 +454,14 @@ test("Library protect and list accepts non-media files", async () => {
   ];
 
   for (const [name, mime] of cases) {
-    const requests = [];
+    const opens = [];
     const actions = makeActions({
-      async providerApi(op, payload) {
-        requests.push({ op, payload });
-        return { object: { uri: payload.uri } };
+      openTarget(target, query) {
+        opens.push({ target, query });
+        return true;
       },
       async showProtectAndListDialog() {
-        return { copies: "1", price: "5" };
+        return { confirmed: true };
       },
     });
 
@@ -329,14 +474,14 @@ test("Library protect and list accepts non-media files", async () => {
     });
 
     assert.deepEqual(
-      requests,
+      opens,
       [
         {
-          op: "publish",
-          payload: {
-            uri: `localhost://Users/test/Documents/${name}`,
-            if_revision: `rev:${name}`,
-            protection: { mode: "runtime_custody", copies: "0x1", price: "0x5" },
+          target: "creator",
+          query: {
+            library_uri: `localhost://Users/test/Documents/${name}`,
+            library_revision: `rev:${name}`,
+            library_name: name,
           },
         },
       ],
@@ -522,68 +667,57 @@ test("Library protect and list ignores ineligible objects", async () => {
   assert.deepEqual(requests, []);
 });
 
-test("Library renders pending, denied, unavailable, and failed protection states", async () => {
-  const cases = [
-    ["Runtime custody creator mint is pending exact Wallet or Chain settlement", "Protection for movie.mp4 is pending approval or confirmation."],
-    ["Runtime custody creator mint was denied", "Protection for movie.mp4 was denied."],
-    ["Runtime custody composition is unavailable", "Protection for movie.mp4 is unavailable."],
-    ["unexpected failure", "Protection for movie.mp4 failed."],
-  ];
+test("Library reports when Creator cannot open from Library", async () => {
+  const statuses = [];
+  const actions = makeActions({
+    openTarget() {
+      return false;
+    },
+    setStatus(status) {
+      statuses.push(status);
+    },
+    async showProtectAndListDialog() {
+      return { confirmed: true };
+    },
+  });
 
-  for (const [message, expected] of cases) {
-    const statuses = [];
-    const reloads = [];
-    const actions = makeActions({
-      async loadCurrentFolder() {
-        reloads.push("reload");
-      },
-      async providerApi() {
-        throw new Error(message);
-      },
-      setStatus(status) {
-        statuses.push(status);
-      },
-      async showProtectAndListDialog() {
-        return { copies: "1", price: "5" };
-      },
-    });
+  await actions.protectAndListObject({
+    uri: "localhost://Users/test/Videos/movie.mp4",
+    revision: "rev:movie",
+    name: "movie.mp4",
+    mime: "video/mp4",
+    capabilities: ["publish", "protect"],
+  });
 
-    await actions.protectAndListObject({
-      uri: "localhost://Users/test/Videos/movie.mp4",
-      revision: "rev:movie",
-      name: "movie.mp4",
-      mime: "video/mp4",
-      capabilities: ["publish", "protect"],
-    });
-
-    assert.equal(statuses.at(-1), expected);
-    assert.deepEqual(reloads, []);
-  }
+  assert.equal(
+    statuses.at(-1),
+    "Could not open Creator for movie.mp4. Open Creator from Home and protect this file there.",
+  );
 });
 
 test("Library coalesces repeated protect and list clicks for one object", async () => {
   const requests = [];
   const statuses = [];
   const reloads = [];
-  let releaseRequest;
-  const requestPending = new Promise((resolve) => {
-    releaseRequest = resolve;
+  let releaseOpen;
+  const openPending = new Promise((resolve) => {
+    releaseOpen = resolve;
   });
   let dialogCalls = 0;
   const actions = makeActions({
     async loadCurrentFolder() {
       reloads.push("reload");
     },
-    async providerApi(op, payload) {
-      requests.push({ op, payload });
-      return requestPending;
+    openTarget(target, query) {
+      requests.push({ target, query });
+      return openPending;
     },
     setStatus(status) {
       statuses.push(status);
     },
     async showProtectAndListDialog() {
       dialogCalls += 1;
-      return { copies: "1", price: "5" };
+      return { confirmed: true };
     },
   });
   const object = {
@@ -603,11 +737,14 @@ test("Library coalesces repeated protect and list clicks for one object", async 
   assert.equal(requests.length, 1);
   assert(statuses.includes("Protection for movie.mp4 is already in progress."));
 
-  releaseRequest({ object: { uri: object.uri } });
+  releaseOpen(true);
   await Promise.all([first, second]);
   assert.equal(requests.length, 1);
-  assert.deepEqual(reloads, ["reload"]);
-  assert.equal(statuses.at(-1), "Protected and listed movie.mp4.");
+  assert.deepEqual(reloads, []);
+  assert.equal(
+    statuses.at(-1),
+    "Creator opened for movie.mp4. Finish protect and list in Creator.",
+  );
 });
 
 const DOCS = "localhost://Users/test/Documents";
