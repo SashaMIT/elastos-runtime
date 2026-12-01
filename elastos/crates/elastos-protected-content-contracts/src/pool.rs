@@ -47,6 +47,8 @@ pub const MAX_POOL_MEMBER_PEER_DID_BYTES_V1: usize = 256;
 pub const MAX_POOL_MEMBER_CONNECT_TICKET_BYTES_V1: usize = 2048;
 /// The sealer concurrency default of `MintPolicyV1::owner_default`.
 pub const DEFAULT_MAX_SEALS_PER_SEALER_V1: u8 = 8;
+/// The recommended session width when a committee has at least two servers.
+pub const DEFAULT_FAILOVER_SERVERS_PER_SESSION: u8 = 2;
 /// The highest DASH rendition index a viewer part may name.
 pub const MAX_VIEWER_DASH_RENDITION_V1: u8 = 1;
 /// #388 A2 (A388-F4): the reserved ceiling of one trust attestation slot
@@ -817,11 +819,27 @@ pub struct ServePolicyV1 {
 }
 
 impl ServePolicyV1 {
+    /// The historical descriptor default. New descriptors can use
+    /// [`Self::recommended_for_total`] to opt into failover when their
+    /// smallest committee has enough servers.
     pub const DEFAULT: Self = Self {
         max_servers_per_session: 1,
         allow_self_serve: false,
         bounds: SessionBoundsV1::DEFAULT,
     };
+
+    pub const fn recommended_for_total(total: u8) -> Self {
+        let max_servers_per_session = if total >= DEFAULT_FAILOVER_SERVERS_PER_SESSION {
+            DEFAULT_FAILOVER_SERVERS_PER_SESSION
+        } else {
+            1
+        };
+        Self {
+            max_servers_per_session,
+            allow_self_serve: Self::DEFAULT.allow_self_serve,
+            bounds: Self::DEFAULT.bounds,
+        }
+    }
 
     fn validate(&self) -> Result<(), ContractError> {
         if self.max_servers_per_session == 0

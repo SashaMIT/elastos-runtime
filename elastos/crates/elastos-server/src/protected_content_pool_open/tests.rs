@@ -162,6 +162,9 @@ struct FakeServers<'a> {
     refusals: HashMap<u8, PoolTransportError>,
     /// OPEN-LOOP F2: how a server answers `session.open`.
     open_refusals: HashMap<u8, PoolTransportError>,
+    /// A deterministic refusal for the next `session.open`, independent of
+    /// the randomized prepare order.
+    next_open_refusals: Mutex<VecDeque<PoolTransportError>>,
     prepares: Mutex<Vec<(u8, PoolSessionPrepareV1)>>,
     opens: Mutex<Vec<(u8, PoolSessionOpenV1)>>,
     /// T4.5: how a server answers reads, set while the test runs.
@@ -179,6 +182,7 @@ impl<'a> FakeServers<'a> {
             pool,
             refusals: HashMap::new(),
             open_refusals: HashMap::new(),
+            next_open_refusals: Mutex::default(),
             prepares: Mutex::default(),
             opens: Mutex::default(),
             read_refusals: Mutex::default(),
@@ -212,6 +216,11 @@ impl<'a> FakeServers<'a> {
 
     fn refusing_opens(mut self, seed: u8, error: PoolTransportError) -> Self {
         self.open_refusals.insert(seed, error);
+        self
+    }
+
+    fn refusing_next_open(self, error: PoolTransportError) -> Self {
+        self.next_open_refusals.lock().unwrap().push_back(error);
         self
     }
 
@@ -278,6 +287,9 @@ impl PoolSessionCalls for FakeServers<'_> {
     ) -> Result<PoolSessionOpenedV1, PoolTransportError> {
         let seed = seed_of(server.node_public_key());
         self.opens.lock().unwrap().push((seed, req.clone()));
+        if let Some(error) = self.next_open_refusals.lock().unwrap().pop_front() {
+            return Err(error);
+        }
         if let Some(error) = self.open_refusals.get(&seed) {
             return Err(error.clone());
         }
@@ -2490,6 +2502,78 @@ async fn stripe_moves_when_one_server_stops() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn open_keeps_the_server_that_opened_and_reads_only_from_it() {
+    let pool = pool(2);
+    let servers = FakeServers::new(&pool)
+        .refusing_next_open(PoolTransportError::Refused("server_not_ready".into()));
+    let ports = FakePorts::new(&pool, &[WalletMode::Sign]);
+    let keys = PoolDeliveryKeys::default();
+
+    let opened = opened(
+        open_pool_viewer(context(&pool, &[], None), &servers, &ports, &keys)
+            .await
+            .expect("one opened server keeps the viewer available"),
+    );
+    let attempts = servers.opened();
+    assert_eq!(attempts.len(), 2);
+    let failed = attempts[0].0;
+    let survivor = attempts[1].0;
+    assert_ne!(failed, survivor);
+    assert_eq!(opened.sessions.servers_hex().len(), 1);
+    assert_eq!(opened.sessions.session_ids_hex().len(), 1);
+    assert_eq!(
+        servers.closes.lock().unwrap().as_slice(),
+        &[(failed, [failed; 16])]
+    );
+
+    for part in striped_parts() {
+        read_pool_viewer(&handle(), part, &servers, &keys, NOW + 1)
+            .await
+            .unwrap();
+    }
+    assert!(servers.read_seeds().iter().all(|seed| *seed == survivor));
+}
+
+#[tokio::test]
+async fn transient_read_refusals_move_to_the_backup_without_reopening() {
+    for refusal in [
+        "decrypt_unavailable",
+        "server_not_ready",
+        "content_unavailable",
+        "pool_busy",
+        "unknown_session",
+        "session_expired",
+    ] {
+        let pool = pool(2);
+        let keys = PoolDeliveryKeys::default();
+        let (servers, ports, _) = opened_viewer(&pool, &keys).await;
+        let order = servers
+            .prepared_seeds()
+            .into_iter()
+            .take(2)
+            .collect::<Vec<_>>();
+        let part = ViewerPartIndexV1::ObjectChunk(0);
+        let failed = order[elastos_protected_content_runtime::stripe_index(&part, 2)];
+        let backup = *order.iter().find(|seed| **seed != failed).unwrap();
+        servers.refuse_reads(failed, PoolTransportError::Refused(refusal.into()));
+
+        for _ in 0..2 {
+            read_pool_viewer(&handle(), part, &servers, &keys, NOW + 1)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            servers.read_seeds(),
+            [failed, backup, backup],
+            "refusal {refusal}"
+        );
+        assert_eq!(servers.opened().len(), 2, "refusal {refusal}");
+        assert_eq!(ports.released.lock().unwrap().len(), 1, "refusal {refusal}");
+        assert_eq!(ports.wallet_calls(), 1, "refusal {refusal}");
+    }
 }
 
 /// S4B-F2: two reads fail together against both servers. The live count
