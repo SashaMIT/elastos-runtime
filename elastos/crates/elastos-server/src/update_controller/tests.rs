@@ -3985,7 +3985,7 @@ async fn real_controller_restart_failure(failure: &str, previous_delay: u64) {
     assert_eq!(projected.host_pid, Some(restored_pid));
     assert_eq!(
         projected.message,
-        "The update could not start. Your previous release is ready. Check the update again."
+        "The updated Home could not start. Your previous release is ready. Check the update again."
     );
     assert_eq!(
         fs::read(fixture.data.join("previous-starts")).unwrap(),
@@ -4190,6 +4190,46 @@ async fn stalled_apply_carrier_close_keeps_completed_update_successful() {
     assert_eq!(status.current_version, "0.7.1");
     assert_eq!(status.phase, "updated");
     assert!(!fixture.directory.join(ACTIVE_REQUEST).exists());
+}
+
+#[test]
+fn failed_carrier_cleanup_keeps_a_completed_update_successful() {
+    let fixture = PrivateFixture::new();
+    publish_retained_receipt(&fixture);
+    fixture.publish_installed_release_on_channel(
+        br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
+        json!({}),
+        "stable",
+        "0.7.1",
+    );
+    let (_, request, _) = choice_fixture();
+    let controller = Controller {
+        receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+        directory: fixture.directory.clone(),
+        child: None,
+        request: Some(request.clone()),
+        previous_binary_sha256: String::new(),
+        previous_version: request.current_version.clone(),
+        generation: "a".repeat(32),
+        host_ready: true,
+        carrier: None,
+        carrier_close: None,
+        download_meter: Default::default(),
+        test_readiness: None,
+    };
+    controller
+        .publish("restarting", "Installing the update and restarting Home.")
+        .unwrap();
+    let result = settled_apply_result(
+        Ok(()),
+        Err(anyhow::anyhow!("fixture Carrier cleanup task failed")),
+    );
+    assert!(result.is_ok());
+    controller.publish_apply_result(&result).unwrap();
+    let status = status(&fixture.data).unwrap().unwrap();
+    assert_eq!(status.phase, "updated");
+    assert_eq!(status.current_version, request.new_version);
+    assert_eq!(status.message, "Home is up to date.");
 }
 
 #[tokio::test]
