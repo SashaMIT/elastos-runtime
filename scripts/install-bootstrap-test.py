@@ -28,6 +28,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from contextlib import nullcontext
 
 
 INSTALLER = Path(__file__).with_name("install.sh")
@@ -892,7 +893,8 @@ class PermissionRepairTests(unittest.TestCase):
         original = os.stat
         def metadata(name, *args, **kwargs):
             found = original(name, *args, **kwargs)
-            if str(name) == path.name and kwargs.get("dir_fd") is not None:
+            if (str(name) == path.name and kwargs.get("dir_fd") is not None
+                    and os.fstat(kwargs["dir_fd"]).st_ino == path.parent.stat().st_ino):
                 values = list(found)
                 values[4] = 0
                 return os.stat_result(values)
@@ -1007,6 +1009,140 @@ class PermissionRepairTests(unittest.TestCase):
         for path, mode in paths.items():
             self.assertEqual(path.stat().st_mode & 0o777, mode, path)
             self.assertEqual((path.stat().st_dev, path.stat().st_ino, path.read_bytes()), before[path])
+
+    def component_link(self, key="linux-arm64"):
+        target = self.data / "tools/helper/bin/helper"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"component executable")
+        target.chmod(0o755)
+        (self.data / "bin").mkdir()
+        link = self.data / "bin/helper"
+        link.symlink_to(target)
+        row = {"install_path": "tools/helper", "binary_path": "bin/helper"}
+        manifest = {"external": {"helper": {"install_path": "wrong/fallback",
+                                            "platforms": {key: row}}}}
+        self.components.write_text(json.dumps(manifest))
+        return link, target, manifest
+
+    def test_setup_component_bin_links_pass(self):
+        for system, machine, key in (("Linux", "aarch64", "linux-arm64"),
+                                     ("Linux", "x86_64", "linux-amd64"),
+                                     ("Darwin", "arm64", "darwin-arm64"),
+                                     ("Darwin", "x86_64", "darwin-amd64"),
+                                     ("Linux", "aarch64", "aarch64-linux"),
+                                     ("Linux", "aarch64", "*")):
+            with self.subTest(key=key):
+                fixture = PermissionRepairTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                link, target, _ = fixture.component_link(key)
+                target.chmod(0o775)
+                before = (target.stat().st_ino, target.read_bytes(), os.readlink(link))
+                with mock.patch.object(os, "uname", return_value=os.uname_result((system, "", "", "", machine))):
+                    fixture.repair()
+                self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual((target.stat().st_ino, target.read_bytes(), os.readlink(link)), before)
+
+    def test_component_bin_link_replaced_before_repair_is_refused(self):
+        link, target, _ = self.component_link("*")
+        original = os.open
+        def swapped(name, flags, *args, **kwargs):
+            if name == target.name and kwargs.get("dir_fd") is not None:
+                link.unlink()
+                link.symlink_to(self.binary)
+            return original(name, flags, *args, **kwargs)
+        with mock.patch.object(os, "open", side_effect=swapped), mock.patch.object(os, "fchmod") as changes:
+            with self.assertRaisesRegex(ValueError, "Installation path changed"):
+                self.repair()
+            changes.assert_not_called()
+
+    def test_component_bin_link_refusals(self):
+        cases = ("outside", "unknown", "other-component", "world-writable", "foreign-link",
+                 "missing-manifest", "invalid-manifest", "missing-binary-path", "component-install-path",
+                 "wrong-platform", "platform-precedence", "alias-precedence", "parent-escape", "absolute-path",
+                 "dangling", "target-chain", "parent-chain", "readlink-escape", "foreign-target", "hardlink", "setuid", "setgid")
+        for case in cases:
+            with self.subTest(case=case):
+                # Each row owns its filesystem, including links and unsafe modes.
+                fixture = PermissionRepairTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                link, target, manifest = fixture.component_link()
+                row = manifest["external"]["helper"]["platforms"]["linux-arm64"]
+                if case == "outside":
+                    destination = fixture.home / "outside"
+                    destination.write_bytes(b"outside")
+                    link.unlink()
+                    link.symlink_to(destination)
+                elif case == "unknown":
+                    manifest["external"]["unknown"] = manifest["external"].pop("helper")
+                elif case == "other-component":
+                    destination = fixture.data / "tools/other"
+                    destination.write_bytes(b"other component")
+                    manifest["external"]["other"] = {"platforms": {"linux-arm64": {
+                        "install_path": "tools", "binary_path": "other"}}}
+                    link.unlink()
+                    link.symlink_to(destination)
+                elif case == "world-writable":
+                    target.chmod(0o777)
+                elif case == "missing-binary-path":
+                    del row["binary_path"]
+                elif case == "component-install-path":
+                    del row["install_path"]
+                    manifest["external"]["helper"]["install_path"] = "tools/helper"
+                elif case == "wrong-platform":
+                    manifest["external"]["helper"]["platforms"] = {"darwin-arm64": row}
+                elif case in ("platform-precedence", "alias-precedence"):
+                    platforms = manifest["external"]["helper"]["platforms"]
+                    platforms["*"] = row
+                    if case == "platform-precedence":
+                        platforms["aarch64-linux"] = row
+                        platforms["linux-arm64"] = {}
+                    else:
+                        platforms["aarch64-linux"] = {}
+                        del platforms["linux-arm64"]
+                elif case == "parent-escape":
+                    row["install_path"] = "../data/tools/helper"
+                elif case == "absolute-path":
+                    row["install_path"] = str(target.parent.parent)
+                elif case == "dangling":
+                    target.unlink()
+                elif case == "target-chain":
+                    destination = target.with_name("real")
+                    target.rename(destination)
+                    target.symlink_to(destination)
+                elif case == "parent-chain":
+                    directory = target.parent
+                    directory.rename(directory.with_name("real-bin"))
+                    directory.symlink_to(directory.with_name("real-bin"))
+                elif case == "readlink-escape":
+                    outside = fixture.home / "outside/nested"
+                    outside.mkdir(parents=True)
+                    redirect = fixture.data / "tools/redirect"
+                    redirect.symlink_to(outside)
+                    link.unlink()
+                    link.symlink_to(str(redirect) + "/../helper/bin/helper")
+                elif case == "hardlink":
+                    os.link(target, target.with_name("alias"))
+                elif case in ("setuid", "setgid"):
+                    target.chmod(0o4755 if case == "setuid" else 0o2755)
+                    if not target.stat().st_mode & 0o6000:
+                        # Some test volumes clear these bits, even after chmod.
+                        self.skipTest("test volume clears setuid/setgid mode bits")
+                fixture.components.write_text(json.dumps(manifest))
+                if case == "missing-manifest":
+                    fixture.components.unlink()
+                elif case == "invalid-manifest":
+                    fixture.components.write_text("{")
+                owned = fixture.root_owned(link if case == "foreign-link" else target)
+                with mock.patch.object(os, "uname", return_value=os.uname_result(("Linux", "", "", "", "aarch64"))), \
+                        (owned if case in ("foreign-link", "foreign-target") else nullcontext()), \
+                        mock.patch.object(os, "fchmod") as changes:
+                    message = "world-writable" if case == "world-writable" else "Unsafe installation"
+                    with self.assertRaisesRegex((ValueError, OSError), message):
+                        fixture.repair()
+                    changes.assert_not_called()
 
     def test_linked_component_or_journal_preserves_outside_file_and_all_modes(self):
         outside = self.home / "outside"

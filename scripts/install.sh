@@ -402,6 +402,7 @@ installer_repair_existing_permissions() {
 
 installer_repair_permissions() {
     python3 - "$@" <<'PY_INSTALL_PERMISSIONS'
+import json
 import os
 import pwd
 import shlex
@@ -462,8 +463,51 @@ def repair_permissions(home, data, binary):
         component_root = os.path.join(data, "bin")
         component_fd = open_path(component_root, True)
         if component_fd is not None:
+            manifest_fd = open_path(os.path.join(data, "components.json"), False)
+            components = {}
+            if manifest_fd is not None:
+                try:
+                    with os.fdopen(os.dup(manifest_fd)) as manifest:
+                        components = json.load(manifest).get("external", {})
+                except (ValueError, UnicodeError, AttributeError):
+                    pass
+            if not isinstance(components, dict):
+                components = {}
+            system, _, _, _, machine = os.uname()
+            system = {"Linux": "linux", "Darwin": "darwin"}.get(system, "unknown")
+            arch = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine, "unknown")
+            platform = system + "-" + arch
+            # setup.rs resolve_platform_info: setup key, release alias, then *.
+            alias = {"linux-amd64": "x86_64-linux", "linux-arm64": "aarch64-linux",
+                     "darwin-amd64": "x86_64-darwin", "darwin-arm64": "aarch64-darwin"}.get(platform)
             for name in sorted(os.listdir(component_fd)):
                 path = os.path.join(component_root, name)
+                before = os.stat(name, dir_fd=component_fd, follow_symlinks=False)
+                if stat.S_ISLNK(before.st_mode):
+                    component = components.get(name, {})
+                    platforms = component.get("platforms", {}) if isinstance(component, dict) else {}
+                    info = {}
+                    if isinstance(platforms, dict):
+                        info = next((platforms[key] for key in (platform, alias, "*") if key in platforms), {})
+                    install = info.get("install_path") if isinstance(info, dict) else None
+                    binary_path = info.get("binary_path") if isinstance(info, dict) else None
+                    # ensure_bundle_executable_link uses only the platform row's
+                    # paths, both relative and without parent traversal.
+                    safe = all(isinstance(value, str) and "\0" not in value
+                               and not os.path.isabs(value) and ".." not in value.split("/")
+                               for value in (install, binary_path))
+                    expected = os.path.normpath(os.path.join(data, install, binary_path)) if safe else data
+                    resolved = os.path.normpath(os.path.join(component_root, os.readlink(name, dir_fd=component_fd)))
+                    if (not safe or before.st_uid != os.geteuid()
+                            or os.path.commonpath((data, expected)) != data
+                            or resolved != expected
+                            or os.path.realpath(path) != os.path.realpath(expected)):
+                        raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
+                    bindings.append((component_fd, name, before, path))
+                    target_paths.add(expected)
+                    if open_path(expected, False) is None:
+                        raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
+                    path = expected
                 targets.append((path, False, 0o022))
                 target_paths.add(path)
         for path, directory, refused in targets:
