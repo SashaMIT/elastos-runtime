@@ -254,6 +254,14 @@ export function statRevisionForLibraryHandoff(handoffRevision, statRevision) {
   return statRevision;
 }
 
+/** Revision passed to publish: enforce Library handoff binding only when that flow is active. */
+export function revisionForPublish(libraryHandoffActive, handoffRevision, statRevision) {
+  if (libraryHandoffActive) {
+    return statRevisionForLibraryHandoff(handoffRevision, statRevision);
+  }
+  return statRevision;
+}
+
 export function creatorSystemSecurityOpenMessage(homeParentOrigin, topIsSelf) {
   if (!homeParentOrigin || topIsSelf) {
     return "Open Creator from Home to change Recovery settings.";
@@ -1603,6 +1611,7 @@ function bootCreatorApp() {
   // one the failure was about.
   let lastTargetUri = "";
   let libraryHandoffRevision = "";
+  let libraryHandoffActive = false;
   // A file already in the Library whose unfinished mint the creator chose to
   // continue: protecting it skips the upload, since its bytes are the ones
   // the mint was started from.
@@ -1682,6 +1691,7 @@ function bootCreatorApp() {
     }
     libraryHandoffRevision = String(entry.revision || "").trim();
     prepareEnterTerms({ uri: entry.uri, name: entry.name, revision: entry.revision });
+    libraryHandoffActive = true;
     setStatus("Opened from Library. Enter listing terms, then choose Protect and list.");
   }
 
@@ -1838,6 +1848,7 @@ function bootCreatorApp() {
   // file shows.
   function showResumeTarget(entry, meta) {
     selectedFile = null;
+    libraryHandoffActive = false;
     resumeTarget = {
       uri: entry.uri,
       name: entry.name,
@@ -2043,6 +2054,7 @@ function bootCreatorApp() {
     selectedFile = file;
     resumeTarget = null;
     libraryHandoffRevision = "";
+    libraryHandoffActive = false;
     lastTargetUri = "";
     clearFailureDetails();
     listed = false;
@@ -2805,15 +2817,23 @@ function bootCreatorApp() {
 
   async function publishWithRevisionRetry(targetUri, terms) {
     const stat = await providerApi("stat", { uri: targetUri });
-    const boundRevision = statRevisionForLibraryHandoff(libraryHandoffRevision, stat.object?.revision);
+    const boundRevision = revisionForPublish(
+      libraryHandoffActive,
+      libraryHandoffRevision,
+      stat.object?.revision,
+    );
     try {
       return await publishOnce(targetUri, boundRevision, terms);
     } catch (error) {
-      if (libraryHandoffRevision || !/revision/i.test(String(error?.message || ""))) {
+      if (libraryHandoffActive || !/revision/i.test(String(error?.message || ""))) {
         throw error;
       }
       const freshStat = await providerApi("stat", { uri: targetUri });
-      const freshRevision = statRevisionForLibraryHandoff(libraryHandoffRevision, freshStat.object?.revision);
+      const freshRevision = revisionForPublish(
+        libraryHandoffActive,
+        libraryHandoffRevision,
+        freshStat.object?.revision,
+      );
       return await publishOnce(targetUri, freshRevision, terms);
     }
   }
@@ -3151,6 +3171,7 @@ function bootCreatorApp() {
     resumeTarget = null;
     retryLast = null;
     libraryHandoffRevision = "";
+    libraryHandoffActive = false;
     listed = false;
     lastListingShareLink = "";
     finalityPending = false;

@@ -22,6 +22,7 @@ import {
   libraryHandoffFromSearchParams,
   libraryHandoffRevisionRefusal,
   statRevisionForLibraryHandoff,
+  revisionForPublish,
   creatorHandoffUriWithinBounds,
   awaitHomeOpenTargetAck,
   creatorSystemSecurityOpenMessage,
@@ -1481,6 +1482,30 @@ test("libraryHandoffRevisionRefusal fails closed when the Library object changed
     /changed after you opened it from Library/i,
   );
   assert.equal(statRevisionForLibraryHandoff("rev:1", "rev:1"), "rev:1");
+});
+
+test("revisionForPublish: ordinary upload uses stat revision when handoff is inactive", () => {
+  assert.equal(revisionForPublish(false, "", "rev:live"), "rev:live");
+  assert.equal(revisionForPublish(false, "", "rev:2"), "rev:2");
+  assert.equal(revisionForPublish(false, "", ""), "");
+  assert.equal(revisionForPublish(false, "stale:handoff", "rev:live"), "rev:live");
+});
+
+test("revisionForPublish: unfinished-mint resume uses stat revision without handoff binding", () => {
+  assert.equal(revisionForPublish(false, "", "rev:from-stat"), "rev:from-stat");
+  assert.equal(
+    revisionForPublish(false, "rev:recorded-on-entry", "rev:from-stat"),
+    "rev:from-stat",
+  );
+});
+
+test("revisionForPublish: Library handoff enforces non-empty matching revision", () => {
+  assert.equal(revisionForPublish(true, "rev:1", "rev:1"), "rev:1");
+  assert.throws(() => revisionForPublish(true, "", "rev:2"), /no revision/i);
+  assert.throws(
+    () => revisionForPublish(true, "rev:1", "rev:2"),
+    /changed after you opened it from Library/i,
+  );
 });
 
 test("the success panel exposes a copyable listing URI", () => {
