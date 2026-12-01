@@ -352,6 +352,7 @@ pub(super) fn garbage_collect_expired_unsealed(
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.into()),
     }
+    let active_roots = ActiveRoots::new(active_roots)?;
     let mut removed = 0;
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
@@ -364,7 +365,11 @@ pub(super) fn garbage_collect_expired_unsealed(
             entry.file_type()?.is_dir() && name.starts_with("seal-"),
             "invalid remote seal storage entry"
         );
-        if active_roots.contains(&path) || read_charge(&path.join(IMPORT_CHARGE))?.is_some() {
+        let metadata = fs::symlink_metadata(&path)?;
+        anyhow::ensure!(metadata.is_dir(), "invalid remote seal storage entry");
+        if active_roots.contains(&path, &metadata)?
+            || read_charge(&path.join(IMPORT_CHARGE))?.is_some()
+        {
             continue;
         }
         let Some(expires_at) = read_charge(&path.join(EXPIRES_AT))? else {
@@ -375,7 +380,6 @@ pub(super) fn garbage_collect_expired_unsealed(
         if now < expires_at {
             continue;
         }
-        let metadata = fs::symlink_metadata(&path)?;
         remove_tree_no_follow(&path, &metadata)?;
         removed += 1;
     }
@@ -386,10 +390,78 @@ pub(super) fn garbage_collect_expired_unsealed(
     Ok(removed)
 }
 
+struct ActiveRoots {
+    paths: BTreeSet<PathBuf>,
+    canonical: BTreeSet<PathBuf>,
+    #[cfg(unix)]
+    identities: BTreeSet<(u64, u64)>,
+}
+
+impl ActiveRoots {
+    fn new(paths: &BTreeSet<PathBuf>) -> anyhow::Result<Self> {
+        let mut canonical = BTreeSet::new();
+        #[cfg(unix)]
+        let mut identities = BTreeSet::new();
+        for path in paths {
+            let metadata = fs::symlink_metadata(path)?;
+            anyhow::ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "invalid active remote seal storage root"
+            );
+            canonical.insert(fs::canonicalize(path)?);
+            #[cfg(unix)]
+            identities.insert(file_identity(&metadata));
+        }
+        Ok(Self {
+            paths: paths.clone(),
+            canonical,
+            #[cfg(unix)]
+            identities,
+        })
+    }
+
+    fn contains(&self, path: &Path, metadata: &fs::Metadata) -> anyhow::Result<bool> {
+        if self.paths.contains(path) || self.canonical.contains(&fs::canonicalize(path)?) {
+            return Ok(true);
+        }
+        #[cfg(unix)]
+        if self.identities.contains(&file_identity(metadata)) {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(unix)]
+fn file_identity(metadata: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(unix)]
+fn remove_tree_no_follow(path: &Path, expected: &fs::Metadata) -> anyhow::Result<()> {
+    use elastos_common::owned_removal::{remove_owned, FileIdentity};
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("remote seal storage entry has no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("remote seal storage entry has no name"))?;
+    let parent = fs::canonicalize(parent)?;
+    let removed = remove_owned(&parent, Path::new(name), Some(FileIdentity::of(expected)))?;
+    anyhow::ensure!(removed, "remote seal storage entry changed");
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn remove_tree_no_follow(path: &Path, expected: &fs::Metadata) -> anyhow::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     anyhow::ensure!(
-        same_file(expected, &metadata),
+        expected.is_dir() == metadata.is_dir()
+            && expected.is_file() == metadata.is_file()
+            && expected.file_type().is_symlink() == metadata.file_type().is_symlink()
+            && expected.len() == metadata.len(),
         "remote seal storage entry changed"
     );
     if metadata.file_type().is_symlink() || metadata.is_file() {
@@ -402,27 +474,8 @@ fn remove_tree_no_follow(path: &Path, expected: &fs::Metadata) -> anyhow::Result
         let metadata = fs::symlink_metadata(&path)?;
         remove_tree_no_follow(&path, &metadata)?;
     }
-    let metadata = fs::symlink_metadata(path)?;
-    anyhow::ensure!(
-        same_file(expected, &metadata),
-        "remote seal storage entry changed"
-    );
     fs::remove_dir(path)?;
     Ok(())
-}
-
-#[cfg(unix)]
-fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    left.dev() == right.dev() && left.ino() == right.ino()
-}
-
-#[cfg(not(unix))]
-fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    left.is_dir() == right.is_dir()
-        && left.is_file() == right.is_file()
-        && left.file_type().is_symlink() == right.file_type().is_symlink()
-        && left.len() == right.len()
 }
 
 fn read_text(path: &Path, max_bytes: u64) -> anyhow::Result<Option<String>> {
@@ -593,6 +646,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn production_creator_storage_quota_accepts_the_boundary_only() {
+        let home = tempfile::tempdir().unwrap();
+        let data_dir = home.path();
+        crate::host_trust::write_host_trust(
+            data_dir,
+            crate::host_trust::HostTrustModeV1::WciOperated,
+            Some(CREATOR_STORAGE_QUOTA_BYTES * 3),
+        )
+        .unwrap();
+
+        let boundary = RemoteSealStorage::reserve_for_creator(
+            data_dir,
+            "did:key:creator-at-boundary",
+            CREATOR_STORAGE_QUOTA_BYTES,
+            100,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            RemoteSealStorage::reserve_for_creator(
+                data_dir,
+                "did:key:creator-over-boundary",
+                CREATOR_STORAGE_QUOTA_BYTES + 1,
+                100,
+            )
+            .await,
+            Err(CREATOR_QUOTA_EXCEEDED)
+        ));
+        drop(boundary);
+    }
+
+    #[tokio::test]
     async fn orphan_gc_removes_only_expired_unsealed_staging() {
         let home = tempfile::tempdir().unwrap();
         let data_dir = home.path();
@@ -623,7 +708,11 @@ mod tests {
         std::os::unix::fs::symlink(&outside, expired_root.join("outside-link")).unwrap();
         std::mem::forget((expired, active, sealed));
 
-        let active_roots = std::collections::BTreeSet::from([active_root.clone()]);
+        let storage_alias = data_dir.join("remote-seal-storage-alias");
+        std::os::unix::fs::symlink(active_root.parent().unwrap(), &storage_alias).unwrap();
+        let alternate_active_root = storage_alias.join(active_root.file_name().unwrap());
+        assert_ne!(alternate_active_root, active_root);
+        let active_roots = std::collections::BTreeSet::from([alternate_active_root]);
         assert_eq!(
             garbage_collect_expired_unsealed(data_dir, 100, &active_roots).unwrap(),
             1
@@ -632,5 +721,39 @@ mod tests {
         assert_eq!(fs::read(outside).unwrap(), b"keep");
         assert!(active_root.exists());
         assert!(sealed_root.exists());
+    }
+
+    #[tokio::test]
+    async fn orphan_gc_rejects_link_and_non_directory_active_roots() {
+        let home = tempfile::tempdir().unwrap();
+        let data_dir = home.path();
+        crate::host_trust::write_host_trust(
+            data_dir,
+            crate::host_trust::HostTrustModeV1::WciOperated,
+            Some(1_000),
+        )
+        .unwrap();
+        let active =
+            RemoteSealStorage::reserve_with_quota(data_dir, "did:key:active", 10, 100, 1_000)
+                .await
+                .unwrap();
+        let link = data_dir.join("active-link");
+        std::os::unix::fs::symlink(&active.root, &link).unwrap();
+        assert!(garbage_collect_expired_unsealed(
+            data_dir,
+            100,
+            &std::collections::BTreeSet::from([link])
+        )
+        .is_err());
+
+        let file = data_dir.join("active-file");
+        fs::write(&file, b"not a directory").unwrap();
+        assert!(garbage_collect_expired_unsealed(
+            data_dir,
+            100,
+            &std::collections::BTreeSet::from([file])
+        )
+        .is_err());
+        assert!(active.root.is_dir());
     }
 }

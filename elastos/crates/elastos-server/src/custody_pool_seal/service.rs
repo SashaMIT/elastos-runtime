@@ -132,8 +132,11 @@ impl RemoteObjectSealService {
             .values()
             .map(|upload| upload.storage_root.clone())
             .collect();
-        super::storage::garbage_collect_expired_unsealed(data_dir, now, &active_roots)
-            .map_err(|_| "host_storage_unavailable")?;
+        {
+            let _guard = crate::protected_content_runtime::lock_host_share_writes().await;
+            super::storage::garbage_collect_expired_unsealed(data_dir, now, &active_roots)
+                .map_err(|_| "host_storage_unavailable")?;
+        }
         if let Some(live) = uploads.get(&request_hash) {
             return if live.source == *source && live.descriptor_digest == descriptor_digest {
                 Ok(live.opened.clone())
@@ -320,10 +323,12 @@ impl RemoteObjectSealService {
         now: u64,
     ) -> Result<Arc<LiveUpload>, &'static str> {
         let mut uploads = self.by_request.lock().await;
-        uploads.retain(|_, upload| now < upload.expires_at);
+        uploads.retain(|_, upload| now < upload.expires_at || Arc::strong_count(upload) > 1);
         uploads
             .values()
-            .find(|upload| upload.session == id && upload.source == *source)
+            .find(|upload| {
+                now < upload.expires_at && upload.session == id && upload.source == *source
+            })
             .cloned()
             .ok_or(LOST)
     }
@@ -425,7 +430,11 @@ pub(super) async fn check_expiry_during_part(
     clear: &[u8],
 ) {
     use crate::protected_content_runtime::host_custody_storage_bytes;
-    use elastos_protected_content_contracts::{MintPieceAadV1, SignedSealSessionAttestationV1};
+    use ed25519_dalek::Signer as _;
+    use elastos_protected_content_contracts::{
+        test_fixtures::{signing_key, POOL_AUTHORITY_SEED},
+        MintPieceAadV1, SignedSealSessionAttestationV1,
+    };
     use std::time::Duration;
 
     let now = crate::auth::now_ts();
@@ -480,6 +489,37 @@ pub(super) async fn check_expiry_during_part(
     let live = service.session(id, source, now).await.unwrap();
     let guard = live.state.lock().await;
     let spool = guard.staging.directory().to_owned();
+
+    let signed_variant = |nonce, expires_at| {
+        let mut statement = request.statement().clone();
+        statement.request_nonce = [nonce; 16];
+        statement.expires_at = expires_at;
+        let signature = signing_key(POOL_AUTHORITY_SEED)
+            .sign(&statement.canonical_bytes().unwrap())
+            .to_bytes();
+        SignedMintRequestV1::new(statement, signature).unwrap()
+    };
+    let request_fields = |request: &SignedMintRequestV1| {
+        json!({
+            "descriptor": base64::engine::general_purpose::STANDARD.encode(
+                descriptor.canonical_bytes().unwrap()
+            ),
+            "mint_request": base64::engine::general_purpose::STANDARD.encode(
+                request.canonical_bytes().unwrap()
+            )
+        })
+    };
+    let second_request = signed_variant(0x29, live.expires_at + 60);
+    service
+        .open(
+            data_dir,
+            registry,
+            request_fields(&second_request),
+            source,
+            now,
+        )
+        .await
+        .unwrap();
     let charged = host_custody_storage_bytes(data_dir).unwrap();
 
     let start = || {
@@ -504,6 +544,25 @@ pub(super) async fn check_expiry_during_part(
         service.session(id, source, live.expires_at).await,
         Err(LOST)
     ));
+    assert_eq!(service.by_request.lock().await.len(), 2);
+
+    // Opening another request runs orphan GC while the part tasks retain this
+    // expired upload. Its spool and charge remain active, so the creator cap
+    // refuses a third concurrent seal.
+    let third_request = signed_variant(0x2a, live.expires_at + 60);
+    assert!(matches!(
+        service
+            .open(
+                data_dir,
+                registry,
+                request_fields(&third_request),
+                source,
+                live.expires_at,
+            )
+            .await,
+        Err("creator_busy")
+    ));
+    assert_eq!(service.by_request.lock().await.len(), 2);
     cancelled.abort();
     assert!(cancelled.await.unwrap_err().is_cancelled());
     assert!(charged > baseline);
@@ -513,6 +572,7 @@ pub(super) async fn check_expiry_during_part(
     drop(guard);
     assert_eq!(active.await.unwrap().unwrap()["last_acked"], json!(part));
     drop(live);
+    drop(service);
     assert!(!spool.exists());
     assert_eq!(host_custody_storage_bytes(data_dir).unwrap(), baseline);
 }
