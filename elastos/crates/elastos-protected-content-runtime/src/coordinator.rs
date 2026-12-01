@@ -4267,6 +4267,61 @@ mod tests {
         pool_release_with(2, 0x55)
     }
 
+    fn pool_operation_with_descriptor_window(
+        fixture: &pool_fixtures::PoolReleaseFixtureV1,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> SignedRuntimeReleaseOperationV2 {
+        let elastos_protected_content_contracts::SignedPoolDescriptorAnyV1::V3(descriptor) =
+            &fixture.descriptor
+        else {
+            panic!("fixture descriptor is not v3");
+        };
+        let current = descriptor.statement();
+        let statement = elastos_protected_content_contracts::PoolDescriptorStatementV3::new(
+            *current.pool(),
+            current.sequence(),
+            current.epochs().to_vec(),
+            current.members().to_vec(),
+            *current.serve_policy(),
+            current.mint_policy().clone(),
+            issued_at,
+            expires_at,
+            current.trust_mode(),
+        )
+        .unwrap();
+        let descriptor = elastos_protected_content_contracts::SignedPoolDescriptorV3::new(
+            statement.clone(),
+            pool_fixtures::signing_key(pool_fixtures::POOL_AUTHORITY_SEED)
+                .sign(&statement.canonical_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        let current = fixture.operation.statement();
+        let statement =
+            elastos_protected_content_contracts::RuntimeReleaseOperationStatementV2::new(
+                current.runtime_operation_issuer(),
+                current.rights_request().clone(),
+                current.recipients().to_vec(),
+                current.policy_body().clone(),
+                current.evidence_request().clone(),
+                descriptor.into(),
+                current.audit_request_id(),
+                current.issued_at(),
+                current.expires_at(),
+            )
+            .unwrap();
+        SignedRuntimeReleaseOperationV2::new(
+            statement.clone(),
+            pool_fixtures::signing_key(POOL_RUNTIME_SEED)
+                .sign(&statement.canonical_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+
     fn pool_authenticated(
         operation: &SignedRuntimeReleaseOperationV2,
     ) -> AuthenticatedRuntimeReleaseOperationV2 {
@@ -4640,6 +4695,41 @@ mod tests {
         assert_eq!(nodes.custody[0].request_count(), 1);
         assert_eq!(nodes.custody[1].request_count(), 1);
         assert_eq!(nodes.custody[2].request_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn v2_release_authenticates_and_resolves_after_descriptor_expiry() {
+        let temp = tempdir().unwrap();
+        let fixture = pool_release();
+        let operation = pool_operation_with_descriptor_window(&fixture, NOW - 5, NOW + 5);
+        assert!(operation.statement().pool_descriptor().expires_at() < NOW + 6);
+        let authenticated = operation
+            .verify(RuntimeIssuerPolicyV1::Declared, NOW + 6)
+            .unwrap();
+        let recipients = pool_recipients(&authenticated);
+        let nodes = pool_nodes(&operation, PoolCustodyMode::Honest);
+        let runtime = pool_coordinator(&owner_only_root(&temp), &nodes);
+        let operation_any = RuntimeReleaseOperationAnyV1::V2(operation.clone());
+        runtime.authenticate(&operation_any, NOW + 6).unwrap();
+        let (wallet_request, wallet_response) = pool_wallet_bytes(&operation);
+
+        let contributions = contributions_of(
+            runtime
+                .release(&wallet_request, &wallet_response, operation_any, NOW + 6)
+                .await
+                .unwrap(),
+        );
+        let (a, b) = pool_node_order(&authenticated);
+        assert_pool_pairs(
+            &authenticated,
+            &contributions,
+            &[
+                (a, recipients[0].clone()),
+                (a, recipients[1].clone()),
+                (b, recipients[0].clone()),
+                (b, recipients[1].clone()),
+            ],
+        );
     }
 
     #[tokio::test]

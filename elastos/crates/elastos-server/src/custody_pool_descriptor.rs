@@ -663,7 +663,14 @@ pub(crate) fn owner_descriptor(
     let (serve, mint) = match &stored {
         Some(stored) => (*stored.serve_policy(), stored.mint_policy().clone()),
         None => (
-            ServePolicyV1::DEFAULT,
+            ServePolicyV1::recommended_for_total(
+                composition
+                    .bundle
+                    .signed_epoch()
+                    .statement()
+                    .threshold()
+                    .total(),
+            ),
             MintPolicyV1::owner_default(own_runtime_issuer(data_dir)?),
         ),
     };

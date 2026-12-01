@@ -1068,7 +1068,9 @@ fn verify_release_operation_statement_v2(
                 "rights_request.delivery_key",
             ))?;
     let rights_request_hash = statement.rights_request.verify_unclaimed_at(now)?;
-    let descriptor = statement.pool_descriptor.verify(now)?;
+    let descriptor = statement
+        .pool_descriptor
+        .verify_for_release_continuity(now)?;
     // #388 A2: a new release needs a v3 descriptor of a trusted pool; a
     // historical v1 or v2 descriptor (trust absent) only reads.
     let trust_mode = descriptor.admits_new_release()?;
@@ -2172,6 +2174,276 @@ mod tests {
             SignedRuntimeReleaseOperationV1::from_canonical_bytes(&bytes).unwrap(),
             operation
         );
+    }
+
+    fn resigned_v3_descriptor(
+        source: &SignedPoolDescriptorAnyV1,
+        issued_at: u64,
+        expires_at: u64,
+        signer_seed: u8,
+    ) -> SignedPoolDescriptorAnyV1 {
+        let SignedPoolDescriptorAnyV1::V3(source) = source else {
+            panic!("fixture descriptor is not v3");
+        };
+        let current = source.statement();
+        let statement = crate::PoolDescriptorStatementV3::new(
+            *current.pool(),
+            current.sequence(),
+            current.epochs().to_vec(),
+            current.members().to_vec(),
+            *current.serve_policy(),
+            current.mint_policy().clone(),
+            issued_at,
+            expires_at,
+            current.trust_mode(),
+        )
+        .unwrap();
+        crate::SignedPoolDescriptorV3::new(
+            statement.clone(),
+            crate::test_fixtures::signing_key(signer_seed)
+                .sign(&statement.canonical_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap()
+        .into()
+    }
+
+    fn release_operation_with_descriptor(
+        source: &SignedRuntimeReleaseOperationV2,
+        descriptor: SignedPoolDescriptorAnyV1,
+        runtime_seed: u8,
+    ) -> SignedRuntimeReleaseOperationV2 {
+        let current = source.statement();
+        let statement = RuntimeReleaseOperationStatementV2::new(
+            current.runtime_operation_issuer(),
+            current.rights_request().clone(),
+            current.recipients().to_vec(),
+            current.policy_body().clone(),
+            current.evidence_request().clone(),
+            descriptor,
+            current.audit_request_id(),
+            current.issued_at(),
+            current.expires_at(),
+        )
+        .unwrap();
+        SignedRuntimeReleaseOperationV2::new(
+            statement.clone(),
+            crate::test_fixtures::signing_key(runtime_seed)
+                .sign(&statement.canonical_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn operation_v2_release_continuity_accepts_expired_v3_descriptor() {
+        let fixture = crate::test_fixtures::pool_release_fixture(
+            &crate::test_fixtures::PoolReleaseSpecV1::new(
+                crate::test_support::xwing_public_key_bytes,
+                policy_body(),
+                NOW,
+            ),
+        );
+        let descriptor = resigned_v3_descriptor(
+            &fixture.descriptor,
+            NOW - 5,
+            NOW + 5,
+            crate::test_fixtures::POOL_AUTHORITY_SEED,
+        );
+        assert!(descriptor.expires_at() < NOW + 6);
+        assert!(matches!(
+            descriptor.verify(NOW + 6),
+            Err(PoolContractError::Expired)
+        ));
+        descriptor.verify_for_release_continuity(NOW + 6).unwrap();
+
+        release_operation_with_descriptor(&fixture.operation, descriptor, 0x43)
+            .verify(RuntimeIssuerPolicyV1::Declared, NOW + 6)
+            .unwrap();
+    }
+
+    #[test]
+    fn operation_v2_release_continuity_preserves_non_expiry_guards() {
+        let fixture = crate::test_fixtures::pool_release_fixture(
+            &crate::test_fixtures::PoolReleaseSpecV1::new(
+                crate::test_support::xwing_public_key_bytes,
+                policy_body(),
+                NOW,
+            ),
+        );
+        let bad_signature = resigned_v3_descriptor(
+            &fixture.descriptor,
+            NOW - 5,
+            NOW + 5,
+            crate::test_fixtures::POOL_AUTHORITY_SEED + 1,
+        );
+        assert!(matches!(
+            release_operation_with_descriptor(&fixture.operation, bad_signature, 0x43)
+                .verify(RuntimeIssuerPolicyV1::Declared, NOW + 6),
+            Err(RuntimeReleaseOperationError::Pool(
+                PoolContractError::Signature
+            ))
+        ));
+
+        let not_started = resigned_v3_descriptor(
+            &fixture.descriptor,
+            NOW + 7,
+            NOW + 100,
+            crate::test_fixtures::POOL_AUTHORITY_SEED,
+        );
+        assert!(matches!(
+            release_operation_with_descriptor(&fixture.operation, not_started, 0x43)
+                .verify(RuntimeIssuerPolicyV1::Declared, NOW + 6),
+            Err(RuntimeReleaseOperationError::Pool(
+                PoolContractError::NotYetValid
+            ))
+        ));
+
+        let mut historical_spec = crate::test_fixtures::PoolReleaseSpecV1::new(
+            crate::test_support::xwing_public_key_bytes,
+            policy_body(),
+            NOW,
+        );
+        historical_spec.v2_descriptor = true;
+        let historical = crate::test_fixtures::pool_release_fixture(&historical_spec);
+        assert!(matches!(
+            historical
+                .operation
+                .verify(RuntimeIssuerPolicyV1::Declared, NOW + 6),
+            Err(RuntimeReleaseOperationError::Pool(
+                PoolContractError::TrustRequired
+            ))
+        ));
+
+        let expired_descriptor = resigned_v3_descriptor(
+            &fixture.descriptor,
+            NOW - 5,
+            NOW + 5,
+            crate::test_fixtures::POOL_AUTHORITY_SEED,
+        );
+        let expired_operation =
+            release_operation_with_descriptor(&fixture.operation, expired_descriptor, 0x43);
+        assert!(matches!(
+            expired_operation.verify(RuntimeIssuerPolicyV1::Declared, NOW + 40),
+            Err(RuntimeReleaseOperationError::Expired)
+        ));
+
+        let forged_operation = SignedRuntimeReleaseOperationV2::new(
+            expired_operation.statement().clone(),
+            crate::test_fixtures::signing_key(0x44)
+                .sign(&expired_operation.statement().canonical_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(matches!(
+            forged_operation.verify(RuntimeIssuerPolicyV1::Declared, NOW + 6),
+            Err(RuntimeReleaseOperationError::InvalidRuntimeSignature)
+        ));
+
+        let mut invalid_rights_spec = crate::test_fixtures::PoolReleaseSpecV1::new(
+            crate::test_support::xwing_public_key_bytes,
+            policy_body(),
+            NOW,
+        );
+        invalid_rights_spec.wallet_signer_seed = Some(8);
+        let invalid_rights = crate::test_fixtures::pool_release_fixture(&invalid_rights_spec);
+        let expired_descriptor = resigned_v3_descriptor(
+            &invalid_rights.descriptor,
+            NOW - 5,
+            NOW + 5,
+            crate::test_fixtures::POOL_AUTHORITY_SEED,
+        );
+        assert!(matches!(
+            release_operation_with_descriptor(&invalid_rights.operation, expired_descriptor, 0x43)
+                .verify(RuntimeIssuerPolicyV1::Declared, NOW + 6),
+            Err(RuntimeReleaseOperationError::Rights(
+                RightsError::WalletMismatch
+            ))
+        ));
+
+        let mut excessive_servers_spec = crate::test_fixtures::PoolReleaseSpecV1::new(
+            crate::test_support::xwing_public_key_bytes,
+            policy_body(),
+            NOW,
+        );
+        excessive_servers_spec.recipients = vec![(9, 1), (10, 2)];
+        let excessive_servers = crate::test_fixtures::pool_release_fixture(&excessive_servers_spec);
+        let expired_descriptor = resigned_v3_descriptor(
+            &excessive_servers.descriptor,
+            NOW - 5,
+            NOW + 5,
+            crate::test_fixtures::POOL_AUTHORITY_SEED,
+        );
+        assert!(matches!(
+            release_operation_with_descriptor(
+                &excessive_servers.operation,
+                expired_descriptor,
+                0x43,
+            )
+            .verify(RuntimeIssuerPolicyV1::Declared, NOW + 6),
+            Err(RuntimeReleaseOperationError::Pool(
+                PoolContractError::TooMany
+            ))
+        ));
+
+        let mut missing_epoch_spec = crate::test_fixtures::PoolReleaseSpecV1::new(
+            crate::test_support::xwing_public_key_bytes,
+            policy_body(),
+            NOW,
+        );
+        let other_pool = crate::test_fixtures::pool_bundle_signed_by(
+            crate::test_support::xwing_public_key_bytes,
+            NOW,
+            None,
+            None,
+            crate::test_fixtures::POOL_AUTHORITY_SEED + 1,
+        );
+        missing_epoch_spec.key_envelope = Some(crate::test_fixtures::key_envelope_for(
+            &other_pool,
+            missing_epoch_spec.policy.encrypted_content(),
+        ));
+        let missing_epoch = crate::test_fixtures::pool_release_fixture(&missing_epoch_spec);
+        let expired_descriptor = resigned_v3_descriptor(
+            &missing_epoch.descriptor,
+            NOW - 5,
+            NOW + 5,
+            crate::test_fixtures::POOL_AUTHORITY_SEED,
+        );
+        assert!(matches!(
+            release_operation_with_descriptor(&missing_epoch.operation, expired_descriptor, 0x43)
+                .verify(RuntimeIssuerPolicyV1::Declared, NOW + 6),
+            Err(RuntimeReleaseOperationError::Pool(
+                PoolContractError::EpochMismatch
+            ))
+        ));
+
+        let mut attestation_spec = crate::test_fixtures::PoolReleaseSpecV1::new(
+            crate::test_support::xwing_public_key_bytes,
+            policy_body(),
+            NOW,
+        );
+        attestation_spec.rights_expires_at = Some(NOW + 250);
+        let attestation_fixture = crate::test_fixtures::pool_release_fixture(&attestation_spec);
+        let expired_descriptor = resigned_v3_descriptor(
+            &attestation_fixture.descriptor,
+            NOW - 5,
+            NOW + 5,
+            crate::test_fixtures::POOL_AUTHORITY_SEED,
+        );
+        let operation = release_operation_with_descriptor(
+            &attestation_fixture.operation,
+            expired_descriptor,
+            0x43,
+        );
+        assert!(matches!(
+            verify_release_operation_statement_v2(operation.statement(), NOW + 201),
+            Err(RuntimeReleaseOperationError::Pool(
+                PoolContractError::Expired
+            ))
+        ));
     }
 
     /// ADV-01 V-OP, appended 2026-11-12: the `pool_release_fixture` default

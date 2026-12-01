@@ -1187,7 +1187,7 @@ impl RuntimeCustodyViewerRecord {
     /// pass the ordering check for `chunk_index == chunk_count` and only fail
     /// once the whole framed object had been fetched and re-hashed.
     pub(super) fn require_object_chunk_index(
-        &self,
+        &mut self,
         chunk_index: u32,
         chunk_count: u32,
     ) -> anyhow::Result<()> {
@@ -1203,6 +1203,7 @@ impl RuntimeCustodyViewerRecord {
             )
             .context(MESSAGE));
         }
+        self.start_at_first_read(chunk_index);
         if chunk_index != self.next_media_part_index {
             tracing::warn!(
                 requested_chunk = chunk_index,
@@ -3874,9 +3875,9 @@ pub(super) fn validate_runtime_custody_viewer_record_identity(
     if record.expires_at == 0 {
         anyhow::bail!("viewer record expiry is invalid");
     }
-    // Media parts are the init segment plus one per encrypted segment;
-    // object parts are chunks read strictly in order from 0, with no init
-    // part, so the ceiling is the chunk count itself.
+    // Media parts are the init segment plus one per encrypted segment. Object
+    // parts start at the first requested chunk and continue in order, with no
+    // init part, so the ceiling is the chunk count itself.
     let max_content_part_index = match &asset.content_identity {
         RuntimeContentIdentityV1::Media(media_identity) => {
             u32::try_from(media_identity.encrypted_segments().len())
