@@ -1,0 +1,109 @@
+# Public web viewer example. Replace every example address and certificate path.
+# Keep the Runtime upstream on a private interface. This file assumes the
+# Cloudflare address ranges are maintained by the operator in the named snippet.
+
+map $http_origin $public_viewer_origin {
+    default "";
+    "https://base.ela.city" $http_origin;
+}
+
+log_format public_viewer_safe '$remote_addr - $request_method $uri '
+                              '$status $body_bytes_sent $request_time';
+
+limit_req_zone  $binary_remote_addr zone=public_viewer_ip:10m rate=120r/m;
+limit_conn_zone $binary_remote_addr zone=public_viewer_conn:10m;
+
+upstream public_viewer_wci_pool {
+    least_conn;
+    server 10.20.0.11:21422 max_fails=2 fail_timeout=10s;
+    server 10.20.0.12:21422 max_fails=2 fail_timeout=10s;
+    server 10.20.0.13:21422 max_fails=2 fail_timeout=10s backup;
+    keepalive 32;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name viewer-origin.example;
+
+    ssl_certificate     /etc/nginx/tls/viewer-origin.fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/viewer-origin.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+
+    # Cloudflare Authenticated Origin Pulls. Use Cloudflare's current origin-pull CA.
+    ssl_client_certificate /etc/nginx/tls/cloudflare-origin-pull-ca.pem;
+    ssl_verify_client on;
+
+    # This snippet contains only current Cloudflare `set_real_ip_from` networks.
+    include /etc/nginx/snippets/cloudflare-real-ip.conf;
+    real_ip_header CF-Connecting-IP;
+    real_ip_recursive on;
+
+    # Keep health private. It reports capacity, not holder topology.
+    location = /public/viewer/health {
+        allow 10.20.0.0/16;
+        deny all;
+        proxy_pass http://public_viewer_wci_pool/health;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+    }
+
+    location ^~ /public/viewer/ {
+        if ($public_viewer_origin = "") { return 403; }
+
+        limit_req zone=public_viewer_ip burst=20 nodelay;
+        limit_conn public_viewer_conn 8;
+
+        # Remove any duplicate upstream policy headers and set one edge policy.
+        proxy_hide_header Access-Control-Allow-Origin;
+        proxy_hide_header Access-Control-Allow-Methods;
+        proxy_hide_header Access-Control-Allow-Headers;
+        proxy_hide_header Access-Control-Allow-Credentials;
+        proxy_hide_header Vary;
+        proxy_hide_header Cache-Control;
+        proxy_hide_header X-Content-Type-Options;
+
+        add_header Access-Control-Allow-Origin $public_viewer_origin always;
+        add_header Access-Control-Allow-Methods "GET, POST, OPTIONS" always;
+        add_header Access-Control-Allow-Headers "Authorization, Content-Type" always;
+        add_header Access-Control-Allow-Credentials "false" always;
+        add_header Vary "Origin" always;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+
+        if ($request_method = OPTIONS) { return 204; }
+
+        proxy_pass http://public_viewer_wci_pool/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Range $http_range;
+        proxy_set_header If-Range $http_if_range;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Connection "";
+
+        # MSE/MP4 and Reader chunks flow to the client without disk buffering.
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+        proxy_max_temp_file_size 0;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+        send_timeout 60s;
+
+        # Retry only before a response starts. A client repeats SIWE after a
+        # failover because each Runtime process owns its own ephemeral key.
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+        proxy_next_upstream_tries 3;
+        proxy_next_upstream_timeout 15s;
+
+        # Use a log format that excludes Authorization, SIWE bodies, and query data.
+        access_log /var/log/nginx/public-viewer.access.log public_viewer_safe;
+        error_log  /var/log/nginx/public-viewer.error.log warn;
+    }
+}
