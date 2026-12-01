@@ -7,7 +7,6 @@ bytes. Capture those separately with a request/hash receipt; this test never fet
 """
 
 import argparse
-import ast
 import base64
 import copy
 import fcntl
@@ -1011,37 +1010,34 @@ class PermissionRepairTests(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, mode, path)
             self.assertEqual((path.stat().st_dev, path.stat().st_ino, path.read_bytes()), before[path])
 
-    def component_link(self, key="linux-arm64"):
-        target = self.data / "tools/helper/bin/helper"
-        target.parent.mkdir(parents=True)
+    def component_link(self, name="helper", relative="libexec/helper/bin/helper"):
+        target = self.data / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"component executable")
         target.chmod(0o755)
-        (self.data / "bin").mkdir()
-        link = self.data / "bin/helper"
+        (self.data / "bin").mkdir(exist_ok=True)
+        link = self.data / "bin" / name
+        if link.is_symlink() or link.exists():
+            link.unlink()
         link.symlink_to(target)
-        row = {"install_path": "tools/helper", "binary_path": "bin/helper"}
-        manifest = {"external": {"helper": {"install_path": "wrong/fallback",
-                                            "platforms": {key: row}}}}
-        self.components.write_text(json.dumps(manifest))
-        return link, target, manifest
+        return link, target
 
     @unittest.skipIf(os.geteuid() == 0, "ownership repair requires an ordinary user")
     def test_component_link_root_owned_paths_report_recovery(self):
-        for case in ("manifest", "bundle-directory", "target", "link"):
+        for case in ("manifest", "bundle-directory", "target", "link", "root-outside-link"):
             with self.subTest(case=case):
                 fixture = PermissionRepairTests()
                 fixture.setUp()
                 self.addCleanup(fixture.doCleanups)
-                link, target, manifest = fixture.component_link("*")
-                # Use setup's libexec bundle layout for the recovery journey.
-                (fixture.data / "tools").rename(fixture.data / "libexec")
-                target = fixture.data / "libexec/helper/bin/helper"
-                link.unlink()
-                link.symlink_to(target)
-                manifest["external"]["helper"]["platforms"]["*"]["install_path"] = "libexec/helper"
-                fixture.components.write_text(json.dumps(manifest))
+                link, target = fixture.component_link()
+                if case == "root-outside-link":
+                    # Even if a previous sudo run wrote a link pointing outside libexec,
+                    # a root-owned entry under Home must report the ownership recovery hint.
+                    link.unlink()
+                    link.symlink_to(fixture.home / "outside")
                 path = {"manifest": fixture.components, "bundle-directory": target.parent.parent,
-                        "target": target, "link": link}[case]
+                        "target": target, "link": link, "root-outside-link": link}[case]
+                expected_link = str(fixture.home / "outside") if case == "root-outside-link" else str(target)
                 with fixture.root_owned(path), mock.patch.object(os, "fchmod") as changes:
                     with self.assertRaisesRegex(ValueError, "Restore ownership") as raised:
                         fixture.repair()
@@ -1049,41 +1045,82 @@ class PermissionRepairTests(unittest.TestCase):
                 self.assertEqual(shlex.split(str(raised.exception).split(": ", 1)[1]),
                                  ["sudo", "chown", "-R", getpass.getuser() + ":", str(fixture.data)])
                 self.assertNotIn("Unsafe installation path", str(raised.exception))
-                self.assertEqual(os.readlink(link), str(target))
+                self.assertEqual(os.readlink(link), expected_link)
                 self.assertEqual(target.read_bytes(), b"component executable")
 
-    def test_setup_component_bin_links_pass(self):
-        for system, machine, key in (("Linux", "aarch64", "linux-arm64"),
-                                     ("Linux", "x86_64", "linux-amd64"),
-                                     ("Darwin", "arm64", "darwin-arm64"),
-                                     ("Darwin", "x86_64", "darwin-amd64"),
-                                     ("Linux", "aarch64", "aarch64-linux"),
-                                     ("Linux", "aarch64", "*")):
-            with self.subTest(key=key):
+    def test_repo_components_bundle_links_live_under_libexec_and_pass(self):
+        manifest = json.loads((INSTALLER.parent.parent / "components.json").read_text(encoding="utf-8"))
+        bundle_rows = []
+        for name, comp in sorted(manifest.get("external", {}).items()):
+            for plat, info in sorted((comp.get("platforms") or {}).items()):
+                if isinstance(info, dict) and info.get("binary_path"):
+                    install_path = info.get("install_path") or ""
+                    self.assertTrue(
+                        install_path.startswith("libexec/"),
+                        f"component {name} ({plat}) binary_path install_path must live under libexec/: {install_path!r}",
+                    )
+                    bundle_rows.append((name, plat, f"{install_path}/{info['binary_path']}"))
+        self.assertTrue(bundle_rows, "components.json must list bundled binary_path components")
+        for name, plat, relative in bundle_rows:
+            with self.subTest(name=name, platform=plat):
                 fixture = PermissionRepairTests()
                 fixture.setUp()
                 self.addCleanup(fixture.doCleanups)
-                link, target, _ = fixture.component_link(key)
+                link, target = fixture.component_link(name=name, relative=relative)
                 target.chmod(0o775)
                 before = (target.stat().st_ino, target.read_bytes(), os.readlink(link))
-                with mock.patch.object(os, "uname", return_value=os.uname_result((system, "", "", "", machine))):
-                    fixture.repair()
+                fixture.repair()
                 self.assertEqual(target.stat().st_mode & 0o777, 0o755)
                 self.assertTrue(link.is_symlink())
                 self.assertEqual((target.stat().st_ino, target.read_bytes(), os.readlink(link)), before)
+        # setup/browser_vm_image.rs also links bin/vmlinux and bin/initrd into
+        # browser-vm/image-set/ on darwin-arm64.
+        for name in ("vmlinux", "initrd"):
+            with self.subTest(name=name, platform="darwin-arm64"):
+                fixture = PermissionRepairTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                link, target = fixture.component_link(name=name, relative=f"browser-vm/image-set/{name}")
+                target.chmod(0o664)
+                before = (target.stat().st_ino, target.read_bytes(), os.readlink(link))
+                fixture.repair()
+                self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual((target.stat().st_ino, target.read_bytes(), os.readlink(link)), before)
 
-    def test_inline_platform_alias_matches_release_platforms(self):
-        expected = json.loads(INSTALLER.with_name("release-platforms.json").read_text())
-        found = []
-        for node in ast.walk(ast.parse(PERMISSION_SOURCE)):
-            if not isinstance(node, ast.Assign):
-                continue
-            if not any(isinstance(target, ast.Name) and target.id == "alias" for target in node.targets):
-                continue
-            mapping = getattr(getattr(node.value, "func", None), "value", None)
-            if isinstance(mapping, ast.Dict):
-                found.append(ast.literal_eval(mapping))
-        self.assertEqual(found, [expected])
+    def test_component_links_survive_version_drift_or_missing_manifest(self):
+        # An upgraded or interrupted components.json may name a newer libexec version
+        # before lazy/optional components refresh their bin/ symlinks.
+        for case in ("stale-version", "missing-manifest", "invalid-manifest"):
+            with self.subTest(case=case):
+                fixture = PermissionRepairTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                link, target = fixture.component_link(
+                    name="crosvm",
+                    relative="libexec/browser/crosvm/0.1.0-old/linux-arm64/bin/crosvm",
+                )
+                target.chmod(0o775)
+                if case == "stale-version":
+                    fixture.components.write_text(json.dumps({
+                        "external": {
+                            "crosvm": {
+                                "platforms": {
+                                    "linux-arm64": {
+                                        "install_path": "libexec/browser/crosvm/0.1.0-new/linux-arm64",
+                                        "binary_path": "bin/crosvm",
+                                    }
+                                }
+                            }
+                        }
+                    }))
+                elif case == "missing-manifest":
+                    fixture.components.unlink()
+                elif case == "invalid-manifest":
+                    fixture.components.write_text("{")
+                fixture.repair()
+                self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(os.readlink(link), str(target))
 
     def test_component_intermediate_directory_modes_and_owner(self):
         for case in ("world", "group", "foreign"):
@@ -1091,7 +1128,7 @@ class PermissionRepairTests(unittest.TestCase):
                 fixture = PermissionRepairTests()
                 fixture.setUp()
                 self.addCleanup(fixture.doCleanups)
-                _, target, _ = fixture.component_link("*")
+                _, target = fixture.component_link()
                 # Cover every directory strictly between data and the file.
                 for directory in (target.parent, target.parent.parent, target.parent.parent.parent):
                     with self.subTest(directory=directory.relative_to(fixture.data)):
@@ -1117,11 +1154,12 @@ class PermissionRepairTests(unittest.TestCase):
                         directory.chmod(0o755)
 
     def test_component_link_text_is_literal_absolute_path(self):
-        link, target, _ = self.component_link("*")
+        link, target = self.component_link()
         existing = target.parent / "existing"
         existing.mkdir()
-        for raw in ("../tools/helper/bin/helper", str(existing) + "/../helper",
-                    str(target.parent) + "/./helper", str(target.parent) + "//helper"):
+        for raw in ("../libexec/helper/bin/helper", str(existing) + "/../helper",
+                    str(target.parent) + "/./helper", str(target.parent) + "//helper",
+                    str(target) + "/", str(self.data / "libexec"), str(self.data / "libexec") + "/"):
             with self.subTest(raw=raw):
                 link.unlink()
                 link.symlink_to(raw)
@@ -1131,7 +1169,7 @@ class PermissionRepairTests(unittest.TestCase):
                     changes.assert_not_called()
 
     def test_component_links_through_logical_storage_ancestor(self):
-        link, target, _ = self.component_link("*")
+        link, target = self.component_link()
         storage = self.home / "storage"
         storage.mkdir()
         self.data.rename(storage / "data")
@@ -1140,9 +1178,9 @@ class PermissionRepairTests(unittest.TestCase):
         logical = ancestor / "data"
         self.data = storage / "data"
         link = self.data / "bin/helper"
-        target = self.data / "tools/helper/bin/helper"
+        target = self.data / "libexec/helper/bin/helper"
         target.chmod(0o775)
-        for raw in (logical / "tools/helper/bin/helper", target):
+        for raw in (logical / "libexec/helper/bin/helper", target):
             with self.subTest(raw=raw):
                 link.unlink()
                 link.symlink_to(raw)
@@ -1151,6 +1189,8 @@ class PermissionRepairTests(unittest.TestCase):
                 self.assertEqual(os.readlink(link), str(raw))
         wrong = self.home / "wrong"
         wrong.mkdir()
+        link.unlink()
+        link.symlink_to(wrong / "libexec/helper/bin/helper")
         with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
             PERMISSIONS["repair_permissions"](str(self.home), str(self.data), str(self.binary), str(wrong))
 
@@ -1164,7 +1204,7 @@ class PermissionRepairTests(unittest.TestCase):
         (local / "share").symlink_to(storage, target_is_directory=True)
         self.data = local / "share/elastos"
         self.components = self.data / "components.json"
-        link, target, _ = self.component_link("*")
+        link, target = self.component_link()
         target.chmod(0o775)
         result = subprocess.run([OPTIONS.bash, "-c", HELPERS + '\ninstaller_repair_existing_permissions'],
                                 env=dict(os.environ, HOME=str(self.home), DATA_DIR=str(self.data),
@@ -1173,85 +1213,52 @@ class PermissionRepairTests(unittest.TestCase):
         self.assertEqual(target.stat().st_mode & 0o777, 0o755)
         self.assertEqual(os.readlink(link), str(target))
 
-    def test_component_manifest_paths_have_normal_segments(self):
-        link, _, manifest = self.component_link("*")
-        row = manifest["external"]["helper"]["platforms"]["*"]
-        for install, binary_path in (("", "tools/helper/bin/helper"),
-                                     (".", "tools/helper/bin/helper"),
-                                     ("tools//helper", "bin/helper"),
-                                     ("tools/./helper", "bin/helper"),
-                                     ("tools/helper/", "bin/helper"),
-                                     ("./tools/helper", "bin/helper"),
-                                     ("tools/helper/bin/helper", ""),
-                                     ("tools/helper/bin/helper", "."),
-                                     ("tools/helper", "bin//helper"),
-                                     ("tools/helper", "bin/./helper"),
-                                     ("tools/helper", "bin/helper/"),
-                                     ("tools/helper", "./bin/helper")):
-            with self.subTest(install=install, binary=binary_path):
-                row.update(install_path=install, binary_path=binary_path)
-                link.unlink()
-                link.symlink_to(os.path.normpath(os.path.join(self.data, install, binary_path)))
-                self.components.write_text(json.dumps(manifest))
-                with mock.patch.object(os, "fchmod") as changes:
-                    with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
-                        self.repair()
-                    changes.assert_not_called()
-
     def test_cached_directory_cannot_be_component_file(self):
-        link, _, manifest = self.component_link("*")
-        row = manifest["external"]["helper"]["platforms"]["*"]
-        row.update(install_path="tools", binary_path="helper/bin")
-        link.unlink()
-        link.symlink_to(self.data / "tools/helper/bin")
-        self.components.write_text(json.dumps(manifest))
+        link, target = self.component_link()
         # Cache the directory by opening another valid component first.
-        (self.data / "bin/aaa").symlink_to(self.data / "tools/helper/bin/helper")
-        manifest["external"]["aaa"] = {"platforms": {"*": {
-            "install_path": "tools/helper", "binary_path": "bin/helper"}}}
-        self.components.write_text(json.dumps(manifest))
+        (self.data / "bin/aaa").symlink_to(target)
+        link.unlink()
+        link.symlink_to(target.parent)
         with mock.patch.object(os, "fchmod") as changes:
             with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
                 self.repair()
             changes.assert_not_called()
 
-    def test_component_alias_keeps_existing_private_target_policy(self):
-        link, _, manifest = self.component_link("*")
+    def test_non_libexec_targets_inside_data_are_refused(self):
+        # Even inside <data>, bin/ symlinks must stay strictly under libexec/.
+        # Private state, manifests, and tools/ must never be targeted through bin/.
         private = self.data / "installation/release.json"
         private.parent.mkdir()
         private.write_bytes(b"private release")
         private.chmod(0o660)
-        row = manifest["external"]["helper"]["platforms"]["*"]
-        row.update(install_path="installation", binary_path="release.json")
-        link.unlink()
-        link.symlink_to(private)
-        self.components.write_text(json.dumps(manifest))
-        self.repair()
-        self.assertEqual(private.stat().st_mode & 0o777, 0o600)
-
-    def test_component_manifest_resource_and_encoding_limits(self):
-        _, _, manifest = self.component_link("*")
-        valid = json.dumps(manifest).encode("utf-8")
-        for case, raw in (("oversized", valid + b" " * (4 * 1024 * 1024)),
-                          ("deep", b'{"external":' + b"[" * 2000 + b"0" + b"]" * 2000 + b"}"),
-                          ("utf8", valid[:-1] + b', "unused": "\xff"}')):
-            with self.subTest(case=case):
-                self.components.write_bytes(raw)
-                original = os.fdopen
-                def locale_fdopen(fd, *args, **kwargs):
-                    # A locale-dependent text reader would accept this manifest.
-                    if not args and "mode" not in kwargs:
-                        kwargs["encoding"] = "latin-1"
-                    return original(fd, *args, **kwargs)
-                with mock.patch.object(os, "fdopen", side_effect=locale_fdopen), mock.patch.object(os, "fchmod") as changes:
+        tool = self.data / "tools/helper/bin/helper"
+        tool.parent.mkdir(parents=True)
+        tool.write_bytes(b"tool executable")
+        tool.chmod(0o755)
+        sibling = self.data / "bin/regular-bin"
+        sibling.parent.mkdir(exist_ok=True)
+        sibling.write_bytes(b"regular")
+        sibling.chmod(0o755)
+        outside_image_set = self.data / "browser-vm/other"
+        outside_image_set.parent.mkdir(exist_ok=True)
+        outside_image_set.write_bytes(b"other")
+        outside_image_set.chmod(0o644)
+        for destination in (private, self.components, tool, sibling, outside_image_set):
+            with self.subTest(destination=destination.relative_to(self.data)):
+                link = self.data / "bin/helper"
+                if link.is_symlink() or link.exists():
+                    link.unlink()
+                link.symlink_to(destination)
+                with mock.patch.object(os, "fchmod") as changes:
                     with self.assertRaisesRegex(ValueError, "Unsafe installation path"):
                         self.repair()
                     changes.assert_not_called()
+        self.assertEqual(private.stat().st_mode & 0o777, 0o660)
 
     def test_component_link_text_change_same_identity_is_refused_before_chmod(self):
-        # Replacing a symlink assigns a new inode on APFS, so the re-check stat
-        # is given the pre-swap identity. The link text still changes for real.
-        link, target, _ = self.component_link("*")
+        # Serve the pre-swap stat identity on re-check (matching inode reuse on ext4
+        # and proving the readlink re-check catches a link swap even when stat matches).
+        link, target = self.component_link()
         target.chmod(0o775)
         original_stat = os.stat
         original_open = os.open
@@ -1289,13 +1296,12 @@ class PermissionRepairTests(unittest.TestCase):
         self.assertTrue(state["swapped"])
         self.assertGreaterEqual(state["served"], 1)
         self.assertEqual(state["metadata"].st_ino, original_inode)
-        self.assertNotEqual(link.lstat().st_ino, original_inode)
         self.assertEqual(os.readlink(link), str(self.binary))
         self.assertEqual(target.read_bytes(), b"component executable")
         self.assertEqual(target.stat().st_mode & 0o777, 0o775)
 
     def test_component_bin_link_replaced_before_repair_is_refused(self):
-        link, target, _ = self.component_link("*")
+        link, target = self.component_link()
         original = os.open
         def swapped(name, flags, *args, **kwargs):
             if name == target.name and kwargs.get("dir_fd") is not None:
@@ -1308,54 +1314,23 @@ class PermissionRepairTests(unittest.TestCase):
             changes.assert_not_called()
 
     def test_component_bin_link_refusals(self):
-        cases = ("outside", "unknown", "other-component", "world-writable", "foreign-link",
-                 "missing-manifest", "invalid-manifest", "missing-binary-path", "component-install-path",
-                 "wrong-platform", "platform-precedence", "alias-precedence", "parent-escape", "absolute-path",
-                 "dangling", "target-chain", "parent-chain", "readlink-escape", "foreign-target", "hardlink", "setuid", "setgid")
+        cases = ("outside", "world-writable", "foreign-link", "dangling",
+                 "target-chain", "parent-chain", "readlink-escape", "foreign-target",
+                 "hardlink", "setuid", "setgid")
         for case in cases:
             with self.subTest(case=case):
                 # Each row owns its filesystem, including links and unsafe modes.
                 fixture = PermissionRepairTests()
                 fixture.setUp()
                 self.addCleanup(fixture.doCleanups)
-                link, target, manifest = fixture.component_link()
-                row = manifest["external"]["helper"]["platforms"]["linux-arm64"]
+                link, target = fixture.component_link()
                 if case == "outside":
                     destination = fixture.home / "outside"
                     destination.write_bytes(b"outside")
                     link.unlink()
                     link.symlink_to(destination)
-                elif case == "unknown":
-                    manifest["external"]["unknown"] = manifest["external"].pop("helper")
-                elif case == "other-component":
-                    destination = fixture.data / "tools/other"
-                    destination.write_bytes(b"other component")
-                    manifest["external"]["other"] = {"platforms": {"linux-arm64": {
-                        "install_path": "tools", "binary_path": "other"}}}
-                    link.unlink()
-                    link.symlink_to(destination)
                 elif case == "world-writable":
                     target.chmod(0o777)
-                elif case == "missing-binary-path":
-                    del row["binary_path"]
-                elif case == "component-install-path":
-                    del row["install_path"]
-                    manifest["external"]["helper"]["install_path"] = "tools/helper"
-                elif case == "wrong-platform":
-                    manifest["external"]["helper"]["platforms"] = {"darwin-arm64": row}
-                elif case in ("platform-precedence", "alias-precedence"):
-                    platforms = manifest["external"]["helper"]["platforms"]
-                    platforms["*"] = row
-                    if case == "platform-precedence":
-                        platforms["aarch64-linux"] = row
-                        platforms["linux-arm64"] = {}
-                    else:
-                        platforms["aarch64-linux"] = {}
-                        del platforms["linux-arm64"]
-                elif case == "parent-escape":
-                    row["install_path"] = "../data/tools/helper"
-                elif case == "absolute-path":
-                    row["install_path"] = str(target.parent.parent)
                 elif case == "dangling":
                     target.unlink()
                 elif case == "target-chain":
@@ -1369,7 +1344,7 @@ class PermissionRepairTests(unittest.TestCase):
                 elif case == "readlink-escape":
                     outside = fixture.home / "outside/nested"
                     outside.mkdir(parents=True)
-                    redirect = fixture.data / "tools/redirect"
+                    redirect = fixture.data / "libexec/redirect"
                     redirect.symlink_to(outside)
                     link.unlink()
                     link.symlink_to(str(redirect) + "/../helper/bin/helper")
@@ -1380,11 +1355,6 @@ class PermissionRepairTests(unittest.TestCase):
                     if not target.stat().st_mode & 0o6000:
                         # Some test volumes clear these bits, even after chmod.
                         self.skipTest("test volume clears setuid/setgid mode bits")
-                fixture.components.write_text(json.dumps(manifest))
-                if case == "missing-manifest":
-                    fixture.components.unlink()
-                elif case == "invalid-manifest":
-                    fixture.components.write_text("{")
                 owned = fixture.root_owned(link if case == "foreign-link" else target, os.geteuid() + 1000)
                 original_fstat = os.fstat
                 target_inode = target.stat().st_ino if case == "foreign-target" else None
@@ -1395,8 +1365,7 @@ class PermissionRepairTests(unittest.TestCase):
                         values[4] = os.geteuid() + 1000
                         return os.stat_result(values)
                     return found
-                with mock.patch.object(os, "uname", return_value=os.uname_result(("Linux", "", "", "", "aarch64"))), \
-                        (owned if case in ("foreign-link", "foreign-target") else nullcontext()), \
+                with (owned if case in ("foreign-link", "foreign-target") else nullcontext()), \
                         (mock.patch.object(os, "fstat", side_effect=foreign_fstat) if case == "foreign-target" else nullcontext()), \
                         mock.patch.object(os, "fchmod") as changes:
                     message = "world-writable" if case == "world-writable" else "Unsafe installation"
@@ -1448,6 +1417,33 @@ class InstallationTests(unittest.TestCase):
             for path in [*paths, publisher]:
                 self.assertFalse(path.stat().st_mode & 0o022, path)
                 self.assertIn("Repaired permissions: " + shlex.quote(str(path)), result.stdout)
+
+    def test_reinstall_accepts_existing_libexec_bundle_bin_symlinks(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.existing_installation(sandbox)
+            (sandbox.data / "bin").mkdir(exist_ok=True)
+            links = []
+            for name, rel in (
+                ("crosvm", "libexec/browser/crosvm/0.1.0-2ac141082d17.elastos.2/linux-arm64/bin/crosvm"),
+                ("llama-server", "libexec/llama.cpp/b10516/darwin-arm64/llama-server"),
+                ("vmlinux", "browser-vm/image-set/vmlinux"),
+                ("initrd", "browser-vm/image-set/initrd"),
+            ):
+                target = sandbox.data / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"bundle executable")
+                target.chmod(0o775)
+                link = sandbox.data / "bin" / name
+                link.symlink_to(target)
+                links.append((link, target))
+            sandbox.respond("binary", RUNTIME_STUB)
+            result, _ = sandbox.run("--install-only")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for link, target in links:
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(os.readlink(link), str(target))
+                self.assertEqual(target.stat().st_mode & 0o777, 0o755)
 
     def test_symlinked_storage_ancestors_install_and_repair(self):
         did, head, release = installable_fixture()

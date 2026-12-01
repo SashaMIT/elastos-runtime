@@ -402,7 +402,6 @@ installer_repair_existing_permissions() {
 
 installer_repair_permissions() {
     python3 - "$@" <<'PY_INSTALL_PERMISSIONS'
-import json
 import os
 import pwd
 import shlex
@@ -412,7 +411,7 @@ import sys
 
 def repair_permissions(home, data, binary, logical_data=None):
     home, data, binary = map(os.path.abspath, (home, data, binary))
-    logical_data = data if logical_data is None else logical_data
+    logical_data = data if logical_data is None else os.path.abspath(logical_data)
     targets = [(os.path.dirname(binary), True, 0), (data, True, 0),
                (binary, False, 0o022),
                (os.path.join(os.path.dirname(binary), ".elastos.install.lock"), False, 0o077),
@@ -467,61 +466,33 @@ def repair_permissions(home, data, binary, logical_data=None):
         component_root = os.path.join(data, "bin")
         component_fd = open_path(component_root, True)
         if component_fd is not None:
-            manifest_fd = open_path(os.path.join(data, "components.json"), False)
-            components = {}
-            if manifest_fd is not None:
-                try:
-                    limit = 4 * 1024 * 1024
-                    if os.fstat(manifest_fd).st_size > limit:
-                        raise ValueError("Component manifest exceeds the size limit")
-                    with os.fdopen(os.dup(manifest_fd), "rb") as manifest:
-                        raw_manifest = manifest.read(limit + 1)
-                    if len(raw_manifest) > limit:
-                        raise ValueError("Component manifest exceeds the size limit")
-                    components = json.loads(raw_manifest.decode("utf-8")).get("external", {})
-                except (ValueError, UnicodeError, AttributeError, RecursionError):
-                    pass
-            if not isinstance(components, dict):
-                components = {}
-            system, _, _, _, machine = os.uname()
-            system = {"Linux": "linux", "Darwin": "darwin"}.get(system, "unknown")
-            arch = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine, "unknown")
-            platform = system + "-" + arch
-            # setup.rs resolve_platform_info: setup key, release alias, then *.
-            alias = {"linux-amd64": "x86_64-linux", "linux-arm64": "aarch64-linux",
-                     "darwin-amd64": "x86_64-darwin", "darwin-arm64": "aarch64-darwin"}.get(platform)
+            bundle_roots = (os.path.join(data, "libexec"),
+                            os.path.join(data, "browser-vm", "image-set"))
+            logical_ok = logical_data != data and os.path.realpath(logical_data) == data
+            bundle_prefixes = []
+            for root in bundle_roots:
+                bundle_prefixes.append((root + "/", root))
+                if logical_ok:
+                    bundle_prefixes.append((os.path.join(logical_data, os.path.relpath(root, data)) + "/", root))
+
+            def bundle_target(raw):
+                if "\0" in raw or not os.path.isabs(raw):
+                    return None
+                if any(part in ("", ".", "..") for part in raw.split("/")[1:]):
+                    return None
+                for prefix, root in bundle_prefixes:
+                    if raw.startswith(prefix):
+                        rel = raw[len(prefix):]
+                        if rel:
+                            expected = os.path.join(root, rel)
+                            if os.path.commonpath((root, expected)) == root:
+                                return expected
+                return None
+
             for name in sorted(os.listdir(component_fd)):
                 path = os.path.join(component_root, name)
                 before = os.stat(name, dir_fd=component_fd, follow_symlinks=False)
                 if stat.S_ISLNK(before.st_mode):
-                    if manifest_fd is None and data in root_owned:
-                        # Ownership recovery will stop the install; this link
-                        # cannot be verified until the manifest can be opened.
-                        continue
-                    component = components.get(name, {})
-                    platforms = component.get("platforms", {}) if isinstance(component, dict) else {}
-                    info = {}
-                    if isinstance(platforms, dict):
-                        info = next((platforms[key] for key in (platform, alias, "*") if key in platforms), {})
-                    install = info.get("install_path") if isinstance(info, dict) else None
-                    binary_path = info.get("binary_path") if isinstance(info, dict) else None
-                    # ensure_bundle_executable_link uses only the platform row's
-                    # paths, both relative and without parent traversal.
-                    safe = all(isinstance(value, str) and value and "\0" not in value
-                               and not os.path.isabs(value)
-                               and all(part not in ("", ".", "..") for part in value.split("/"))
-                               for value in (install, binary_path))
-                    expected = os.path.join(data, install, binary_path) if safe else data
-                    logical_expected = os.path.join(logical_data, install, binary_path) if safe else logical_data
-                    raw = os.readlink(name, dir_fd=component_fd)
-                    if (not safe
-                            or os.path.commonpath((data, expected)) != data
-                            or not os.path.isabs(raw)
-                            or any(part in ("", ".", "..") for part in raw.split("/")[1:])
-                            or raw not in (expected, logical_expected)
-                            or os.path.realpath(logical_data) != data
-                            or os.path.realpath(path) != os.path.realpath(expected)):
-                        raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
                     if (before.st_uid == 0 and os.geteuid() != 0
                             and os.path.commonpath((home, path)) == home):
                         # Root owns this link under Home. Recover the data root
@@ -529,6 +500,10 @@ def repair_permissions(home, data, binary, logical_data=None):
                         root_owned.add(data)
                         continue
                     if before.st_uid != os.geteuid():
+                        raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
+                    raw = os.readlink(name, dir_fd=component_fd)
+                    expected = bundle_target(raw)
+                    if expected is None:
                         raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
                     bindings.append((component_fd, name, before, path, raw))
                     # Register every bundle directory before the descriptor walk
@@ -548,7 +523,7 @@ def repair_permissions(home, data, binary, logical_data=None):
                             # The root_owned report stops all permission repairs.
                             continue
                         raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
-                    path = expected
+                    continue
                 if path not in target_paths:
                     targets.append((path, False, 0o022))
                     target_paths.add(path)
