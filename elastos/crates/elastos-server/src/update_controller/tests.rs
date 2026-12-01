@@ -1059,13 +1059,14 @@ async fn stalled_apply_carrier_close_fails_and_accepts_retry() {
     controller.publish("ready", "Home is ready.").unwrap();
     queue_update(&fixture.data, request.clone()).unwrap();
     let (started, starting) = tokio::sync::oneshot::channel();
-    let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (dropped, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let (release_close, wait_close) = tokio::sync::oneshot::channel::<()>();
     let mut applying = tokio::spawn(async move {
         let result = crate::carrier::with_test_client_close(
             async move {
                 let _lifetime = dropped;
                 let _ = started.send(());
-                std::future::pending::<()>().await;
+                let _ = wait_close.await;
             },
             controller.process_request(),
         )
@@ -1092,11 +1093,19 @@ async fn stalled_apply_carrier_close_fails_and_accepts_retry() {
     assert!(result.unwrap(), "the unchanged Home must keep serving");
     assert!(controller.carrier_close.is_none());
     assert!(
+        matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "timed-out close must stay running instead of aborting iroh endpoint shutdown"
+    );
+    let _ = release_close.send(());
+    assert!(
         tokio::time::timeout(Duration::from_secs(1), stopped)
             .await
             .unwrap()
             .is_err(),
-        "the stalled drain must be aborted and joined"
+        "retained close task must finish and release its endpoint handle once unblocked"
     );
     let status = status(&fixture.data).unwrap().unwrap();
     assert_eq!(status.phase, "failed");
