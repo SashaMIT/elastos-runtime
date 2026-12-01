@@ -1,5 +1,133 @@
 use super::*;
 
+static MARKETPLACE_CATALOG_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct MarketplaceCatalogEnvRestore {
+    previous: Option<String>,
+}
+
+impl MarketplaceCatalogEnvRestore {
+    fn set(value: &str) -> Self {
+        let key = crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV;
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { previous }
+    }
+}
+
+impl Drop for MarketplaceCatalogEnvRestore {
+    fn drop(&mut self) {
+        let key = crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV;
+        match &self.previous {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+}
+
+async fn request_marketplace_catalog_payload(data_dir: &std::path::Path) -> serde_json::Value {
+    let app = gateway_router(test_state(data_dir));
+    let token = issue_home_launch_token(data_dir, MARKETPLACE_CAPSULE_ID).unwrap();
+    let response = app
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/marketplace/catalog")
+                .header("x-elastos-home-token", token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_marketplace_catalog_is_read_only_and_reports_custody_degradation() {
+    use elastos_protected_content_contracts::test_fixtures::pool_did;
+    use elastos_protected_content_contracts::{PoolAddressV2, PoolMemberRouteV2};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _env_lock = MARKETPLACE_CATALOG_ENV_LOCK.lock().await;
+    let valid_address = crate::custody_pool_descriptor::encode_pool_address(
+        &PoolAddressV2::new(
+            pool_did(),
+            PoolMemberRouteV2::new("did:key:z6MkPoolNode01".to_string()).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let env = MarketplaceCatalogEnvRestore::set(&valid_address);
+
+    let unpinned = tempfile::tempdir().unwrap();
+    std::fs::write(
+        unpinned.path().join("config.toml"),
+        "protected_content = true\n",
+    )
+    .unwrap();
+    let known_pools = unpinned
+        .path()
+        .join("protected-content/custody-known-pools.json");
+    let payload = request_marketplace_catalog_payload(unpinned.path()).await;
+    assert_eq!(payload["schema"], "elastos.capsules.catalog/v1");
+    assert!(payload["capsules"].is_array());
+    assert_eq!(payload["degraded"], true);
+    assert!(payload["degradedReason"]
+        .as_str()
+        .unwrap()
+        .contains("not pinned"));
+    assert!(payload["remediation"].as_str().unwrap().contains("Custody"));
+    assert!(!known_pools.exists(), "a catalog read must not pin a pool");
+
+    std::env::set_var(
+        crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV,
+        "elastos-pool:not-a-valid-address",
+    );
+    let invalid = tempfile::tempdir().unwrap();
+    std::fs::write(
+        invalid.path().join("config.toml"),
+        "protected_content = true\n",
+    )
+    .unwrap();
+    let payload = request_marketplace_catalog_payload(invalid.path()).await;
+    assert_eq!(payload["degraded"], true);
+    assert!(payload["degradedReason"]
+        .as_str()
+        .unwrap()
+        .contains("invalid"));
+
+    std::env::set_var(
+        crate::protected_content_config::DEFAULT_CUSTODY_POOL_ADDRESS_ENV,
+        &valid_address,
+    );
+    let unreadable = tempfile::tempdir().unwrap();
+    std::fs::write(
+        unreadable.path().join("config.toml"),
+        "protected_content = true\n",
+    )
+    .unwrap();
+    let protected = unreadable.path().join("protected-content");
+    std::fs::create_dir(&protected).unwrap();
+    std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let served = protected.join(crate::custody_consent::SERVED_POOLS_FILE);
+    std::fs::write(&served, b"{not-json").unwrap();
+    std::fs::set_permissions(&served, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let before = std::fs::read(&served).unwrap();
+    let payload = request_marketplace_catalog_payload(unreadable.path()).await;
+    assert_eq!(payload["degraded"], true);
+    assert!(payload["degradedReason"]
+        .as_str()
+        .unwrap()
+        .contains("cannot be read"));
+    assert_eq!(std::fs::read(&served).unwrap(), before);
+
+    drop(env);
+}
+
 /// Shops asks a different question from the Creator's picker, and the
 /// difference matters: `access: "mint:0x…"` is the set THIS account may
 /// publish into, which as a shop window would show a person their own
@@ -897,6 +1025,17 @@ async fn test_directory_does_not_retry_an_http_error_status() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
+}
+
+#[test]
+fn test_directory_truncates_and_sanitizes_http_error_bodies() {
+    let body = format!("first line\n{}\u{7}hidden-tail", "é".repeat(400));
+    let detail = bounded_http_error_body(&body);
+    assert_eq!(detail.chars().count(), 256);
+    assert!(detail.starts_with("first line "));
+    assert!(detail.ends_with('…'));
+    assert!(!detail.contains(char::is_control));
+    assert!(!detail.contains("hidden-tail"));
 }
 
 /// R49: each request is bounded by a connect timeout of its own, apart from

@@ -226,7 +226,7 @@ impl OnchainDirectory {
                 "{} returned {}: {}",
                 self.subject,
                 status,
-                body.trim()
+                bounded_http_error_body(&body)
             )));
         }
         response
@@ -548,6 +548,31 @@ impl OnchainDirectoryTimeouts {
 /// How many requests one directory question may take: the first, and one
 /// more after a transport failure.
 const ONCHAIN_DIRECTORY_ATTEMPTS: u32 = 2;
+const ONCHAIN_DIRECTORY_ERROR_BODY_MAX_CHARS: usize = 256;
+
+pub(super) fn bounded_http_error_body(body: &str) -> String {
+    let sanitized = body
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let normalized = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let mut bounded = chars
+        .by_ref()
+        .take(ONCHAIN_DIRECTORY_ERROR_BODY_MAX_CHARS)
+        .collect::<String>();
+    if chars.next().is_some() {
+        bounded.pop();
+        bounded.push('…');
+    }
+    bounded
+}
 
 /// Why one directory request failed: in transport -- it never connected, or
 /// ran out of time -- or anything else, an HTTP error status included.

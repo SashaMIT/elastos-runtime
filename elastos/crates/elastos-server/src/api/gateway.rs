@@ -301,10 +301,27 @@ fn capsule_visibility_policy(data_dir: &std::path::Path, name: &str) -> bool {
         return true;
     }
     let wci_operated = crate::host_trust::host_trusted(data_dir);
-    let pool_installed = crate::custody_pool_setup::pool_installed(data_dir).unwrap_or(false);
-    let pool_served = crate::custody_consent::served_pools(data_dir)
-        .map(|pools| !pools.entries.is_empty())
-        .unwrap_or(false);
+    let pool_installed = match crate::custody_pool_setup::pool_installed(data_dir) {
+        Ok(installed) => installed,
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "Custody installation state is unreadable; keeping Custody visible"
+            );
+            return true;
+        }
+    };
+    let pool_served =
+        match crate::protected_content_config::served_custody_pool_configured_read_only(data_dir) {
+            Ok(served) => served,
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "Custody served-pool state is unreadable; keeping Custody visible"
+                );
+                return true;
+            }
+        };
     let operator_enabled = std::env::var("ELASTOS_CUSTODY_UI")
         .ok()
         .is_some_and(|value| {
@@ -1953,8 +1970,28 @@ fn home_error_response(err: anyhow::Error) -> Response {
 mod buyer_gateway_policy_tests {
     use super::*;
 
+    struct CustodyUiEnvRestore(Option<std::ffi::OsString>);
+
+    impl CustodyUiEnvRestore {
+        fn clear() -> Self {
+            let previous = std::env::var_os("ELASTOS_CUSTODY_UI");
+            std::env::remove_var("ELASTOS_CUSTODY_UI");
+            Self(previous)
+        }
+    }
+
+    impl Drop for CustodyUiEnvRestore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                std::env::set_var("ELASTOS_CUSTODY_UI", previous);
+            }
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn custody_capsule_visibility_matches_home_ownership() {
+        let _custody_ui = CustodyUiEnvRestore::clear();
         assert!(!custody_capsule_visible(false, false, false, false));
         assert!(custody_capsule_visible(true, false, false, false));
         assert!(custody_capsule_visible(false, true, false, false));
@@ -1962,9 +1999,50 @@ mod buyer_gateway_policy_tests {
         assert!(custody_capsule_visible(false, false, false, true));
 
         let data_dir = tempfile::tempdir().unwrap();
+        assert!(!capsule_is_offered(data_dir.path(), "custody"));
         for capsule in ["creator", "elacity-player", "elacity-reader"] {
-            assert!(capsule_visibility_policy(data_dir.path(), capsule));
+            assert!(capsule_is_offered(data_dir.path(), capsule));
         }
+
+        let corrupt = tempfile::tempdir().unwrap();
+        let protected = corrupt.path().join("protected-content");
+        std::fs::create_dir(&protected).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let served = protected.join(crate::custody_consent::SERVED_POOLS_FILE);
+        std::fs::write(&served, b"{not-json").unwrap();
+        std::fs::set_permissions(&served, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            capsule_is_offered(corrupt.path(), "custody"),
+            "corrupt custody state must keep Custody visible for repair"
+        );
+
+        let legacy_grants = tempfile::tempdir().unwrap();
+        let protected = legacy_grants.path().join("protected-content");
+        std::fs::create_dir(&protected).unwrap();
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let served = protected.join(crate::custody_consent::SERVED_POOLS_FILE);
+        std::fs::write(
+            &served,
+            br#"{"schema":"elastos.protected-content.custody-served-pools/v2","entries":{},"replica_grant_owners":["did:example:legacy-owner"]}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&served, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = std::fs::read(&served).unwrap();
+        assert!(!capsule_is_offered(legacy_grants.path(), "custody"));
+        assert_eq!(
+            std::fs::read(&served).unwrap(),
+            before,
+            "a visibility read must not migrate legacy replica grants"
+        );
+
+        let unreadable = tempfile::tempdir().unwrap();
+        let data_file = unreadable.path().join("data-file");
+        std::fs::write(&data_file, b"not a data directory").unwrap();
+        assert!(
+            capsule_is_offered(&data_file, "custody"),
+            "unreadable installation state must keep Custody visible for repair"
+        );
     }
 }
 
