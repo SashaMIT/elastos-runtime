@@ -889,14 +889,14 @@ class PermissionRepairTests(unittest.TestCase):
     def repair(self):
         PERMISSIONS["repair_permissions"](str(self.home), str(self.data), str(self.binary))
 
-    def root_owned(self, path):
+    def root_owned(self, path, uid=0):
         original = os.stat
         def metadata(name, *args, **kwargs):
             found = original(name, *args, **kwargs)
             if (str(name) == path.name and kwargs.get("dir_fd") is not None
                     and os.fstat(kwargs["dir_fd"]).st_ino == path.parent.stat().st_ino):
                 values = list(found)
-                values[4] = 0
+                values[4] = uid
                 return os.stat_result(values)
             return found
         return mock.patch.object(os, "stat", side_effect=metadata)
@@ -1024,6 +1024,33 @@ class PermissionRepairTests(unittest.TestCase):
         self.components.write_text(json.dumps(manifest))
         return link, target, manifest
 
+    @unittest.skipIf(os.geteuid() == 0, "ownership repair requires an ordinary user")
+    def test_component_link_root_owned_paths_report_recovery(self):
+        for case in ("manifest", "bundle-directory", "target"):
+            with self.subTest(case=case):
+                fixture = PermissionRepairTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                link, target, manifest = fixture.component_link("*")
+                # Use setup's libexec bundle layout for the recovery journey.
+                (fixture.data / "tools").rename(fixture.data / "libexec")
+                target = fixture.data / "libexec/helper/bin/helper"
+                link.unlink()
+                link.symlink_to(target)
+                manifest["external"]["helper"]["platforms"]["*"]["install_path"] = "libexec/helper"
+                fixture.components.write_text(json.dumps(manifest))
+                path = {"manifest": fixture.components, "bundle-directory": target.parent.parent,
+                        "target": target}[case]
+                with fixture.root_owned(path), mock.patch.object(os, "fchmod") as changes:
+                    with self.assertRaisesRegex(ValueError, "Restore ownership") as raised:
+                        fixture.repair()
+                    changes.assert_not_called()
+                self.assertEqual(shlex.split(str(raised.exception).split(": ", 1)[1]),
+                                 ["sudo", "chown", "-R", getpass.getuser() + ":", str(fixture.data)])
+                self.assertNotIn("Unsafe installation path", str(raised.exception))
+                self.assertEqual(os.readlink(link), str(target))
+                self.assertEqual(target.read_bytes(), b"component executable")
+
     def test_setup_component_bin_links_pass(self):
         for system, machine, key in (("Linux", "aarch64", "linux-arm64"),
                                      ("Linux", "x86_64", "linux-amd64"),
@@ -1125,7 +1152,7 @@ class PermissionRepairTests(unittest.TestCase):
         self.components = self.data / "components.json"
         link, target, _ = self.component_link("*")
         target.chmod(0o775)
-        result = subprocess.run(["/bin/bash", "-c", HELPERS + '\ninstaller_repair_existing_permissions'],
+        result = subprocess.run([OPTIONS.bash, "-c", HELPERS + '\ninstaller_repair_existing_permissions'],
                                 env=dict(os.environ, HOME=str(self.home), DATA_DIR=str(self.data),
                                          INSTALL_DIR=str(self.binary.parent)), capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1298,9 +1325,19 @@ class PermissionRepairTests(unittest.TestCase):
                     fixture.components.unlink()
                 elif case == "invalid-manifest":
                     fixture.components.write_text("{")
-                owned = fixture.root_owned(link if case == "foreign-link" else target)
+                owned = fixture.root_owned(link if case == "foreign-link" else target, os.geteuid() + 1000)
+                original_fstat = os.fstat
+                target_inode = target.stat().st_ino if case == "foreign-target" else None
+                def foreign_fstat(descriptor):
+                    found = original_fstat(descriptor)
+                    if found.st_ino == target_inode:
+                        values = list(found)
+                        values[4] = os.geteuid() + 1000
+                        return os.stat_result(values)
+                    return found
                 with mock.patch.object(os, "uname", return_value=os.uname_result(("Linux", "", "", "", "aarch64"))), \
                         (owned if case in ("foreign-link", "foreign-target") else nullcontext()), \
+                        (mock.patch.object(os, "fstat", side_effect=foreign_fstat) if case == "foreign-target" else nullcontext()), \
                         mock.patch.object(os, "fchmod") as changes:
                     message = "world-writable" if case == "world-writable" else "Unsafe installation"
                     with self.assertRaisesRegex((ValueError, OSError), message):

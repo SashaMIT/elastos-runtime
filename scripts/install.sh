@@ -494,6 +494,10 @@ def repair_permissions(home, data, binary, logical_data=None):
                 path = os.path.join(component_root, name)
                 before = os.stat(name, dir_fd=component_fd, follow_symlinks=False)
                 if stat.S_ISLNK(before.st_mode):
+                    if manifest_fd is None and data in root_owned:
+                        # Ownership recovery will stop the install; this link
+                        # cannot be verified until the manifest can be opened.
+                        continue
                     component = components.get(name, {})
                     platforms = component.get("platforms", {}) if isinstance(component, dict) else {}
                     info = {}
@@ -531,6 +535,10 @@ def repair_permissions(home, data, binary, logical_data=None):
                         targets.append((expected, False, 0o022))
                         target_paths.add(expected)
                     if open_path(expected, False) is None:
+                        if data in root_owned:
+                            # Keep the existing Home ownership recovery message.
+                            # The root_owned report stops all permission repairs.
+                            continue
                         raise ValueError("Unsafe installation path: " + shlex.quote(path) + "; use a regular file or directory without symlinks")
                     path = expected
                 if path not in target_paths:
