@@ -247,22 +247,49 @@ test("malformed bootstrap JSON fails closed before comparisons", (t) => {
   assert(!result.calls[0].args.includes("--no-fetch"));
 });
 
-test("the workflow has an isolated required PR audit and a daily full-audit alarm", () => {
+test("base audit policy strips non-advisories tables such as database url", (t) => {
+  const ignored = advisory("RUSTSEC-2026-0005", "base-exception", "4.0.0");
+  const result = runDiff(t,
+    {
+      "elastos/Cargo.lock": lock(ignored),
+      "elastos/.cargo/audit.toml": [
+        "[database]",
+        'url = "https://evil.example/advisory-db"',
+        "",
+        "[advisories]",
+        'ignore = ["RUSTSEC-2026-0005"]',
+        "",
+      ].join("\n"),
+    },
+    { "elastos/Cargo.lock": lock(ignored) });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(result.calls.length, 3);
+  assert(result.calls.every(call => call.policy.includes("RUSTSEC-2026-0005")));
+  assert(result.calls.every(call => !call.policy.includes("[database]") && !call.policy.includes("evil.example")));
+});
+
+test("the workflow has an isolated required PR and merge_group audit and a daily full-audit alarm", () => {
   const source = readFileSync(workflow, "utf8");
   assert.match(source, /\n  schedule:\n    - cron: '[^']+'\n/);
-  const start = source.indexOf('  "cargo-audit-diff":\n');
-  const end = source.indexOf("\n  source-gate:\n", start);
-  assert(start >= 0 && end > start, "missing cargo-audit-diff job before source-gate");
+  const start = source.indexOf("\n  cargo-audit-diff:\n");
+  const end = source.indexOf("\n  # Every tracked Cargo.lock", start);
+  assert(start >= 0 && end > start, "missing unquoted cargo-audit-diff job before cargo-audit");
   const job = source.slice(start, end);
   assert.match(job, /name: cargo-audit-diff/);
-  assert.match(job, /if: github\.event_name == 'pull_request'/);
-  assert.match(job, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+  assert.match(job, /if: github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'/);
+  assert.match(job, /ref: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.ref \|\| github\.sha \}\}/);
   assert.match(job, /persist-credentials: false/);
+  assert.match(job, /BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \|\| github\.event\.merge_group\.base_sha \}\}/);
+  assert.match(job, /HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \|\| github\.event\.merge_group\.head_sha \}\}/);
   assert.match(job, /git fetch --no-tags --depth 1 origin "\$BASE_SHA"/);
   assert.match(job, /git show "\$BASE_SHA:\$evaluator" > "\$trusted_evaluator"/);
-  assert.match(job, /node "\$evaluator"/);
-  assert.match(job, /--fetch/);
+  assert.match(job, /node "\$evaluator" --fetch/);
   assert.match(job, /--base "\$BASE_SHA" --head "\$HEAD_SHA" --db "\$db"/);
+  const installPos = job.indexOf("name: install checksummed cargo-audit");
+  const auditPos = job.indexOf("name: reject vulnerable tuples introduced by the pull request");
+  const testsPos = job.indexOf("name: differential audit unit tests");
+  assert(installPos >= 0 && auditPos > installPos && testsPos > auditPos,
+    "checksummed cargo-audit install and trusted audit must precede PR unit tests");
   const fullAuditStart = source.indexOf("\n  cargo-audit:\n");
   const fullAuditEnd = source.indexOf("\n  engine-llama-amd64:\n", fullAuditStart);
   const fullAudit = source.slice(fullAuditStart, fullAuditEnd);

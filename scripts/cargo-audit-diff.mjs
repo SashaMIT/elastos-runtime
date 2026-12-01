@@ -85,6 +85,94 @@ function gitFile(repo, commit, path) {
   return git(repo, ["show", `${commit}:${path}`], `reading ${path} from ${commit}`);
 }
 
+const advisoryIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
+
+function stripTomlComments(source) {
+  let out = "";
+  let quote = null;
+  let escape = false;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quote) {
+      out += ch;
+      if (quote === '"' && escape) {
+        escape = false;
+      } else if (quote === '"' && ch === "\\") {
+        escape = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "#") {
+      while (i < source.length && source[i] !== "\n") i += 1;
+      if (i < source.length) out += "\n";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function sanitizeBaseAuditPolicy(contents) {
+  const text = Buffer.isBuffer(contents) ? contents.toString("utf8") : String(contents);
+  const stripped = stripTomlComments(text);
+  // Extract only the [advisories] section so base [database] or other tables
+  // cannot retarget --fetch when cargo-audit reads .cargo/audit.toml.
+  const lines = stripped.split(/\r?\n/);
+  let inAdvisories = false;
+  const advisoryLines = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const header = trimmed.match(/^\[([^\]]+)\]$/);
+    if (header) {
+      inAdvisories = header[1].trim() === "advisories";
+      continue;
+    }
+    if (inAdvisories) advisoryLines.push(line);
+  }
+  const block = advisoryLines.join("\n");
+  const match = block.match(/(?:^|\n)\s*ignore\s*=\s*\[([\s\S]*?)\]/);
+  if (!match) {
+    if (/(?:^|\n)\s*ignore\s*=/.test(block)) {
+      throw new Error("base audit policy [advisories].ignore is malformed");
+    }
+    return "[advisories]\nignore = []\n";
+  }
+  const body = match[1].trim();
+  const ids = [];
+  if (body) {
+    const itemPattern = /"([^"\\]+)"|'([^']+)'/g;
+    let lastIndex = 0;
+    let token;
+    while ((token = itemPattern.exec(body)) !== null) {
+      const gap = body.slice(lastIndex, token.index).trim();
+      if (gap && gap !== ",") {
+        throw new Error("base audit policy [advisories].ignore contains unexpected syntax");
+      }
+      const id = token[1] ?? token[2];
+      if (!advisoryIdPattern.test(id)) {
+        throw new Error(`base audit policy contains invalid advisory id: ${JSON.stringify(id)}`);
+      }
+      ids.push(id);
+      lastIndex = itemPattern.lastIndex;
+    }
+    const trailing = body.slice(lastIndex).trim();
+    if (trailing && trailing !== ",") {
+      throw new Error("base audit policy [advisories].ignore contains trailing non-string tokens");
+    }
+  }
+  return ids.length === 0
+    ? "[advisories]\nignore = []\n"
+    : `[advisories]\nignore = [\n${ids.map(id => `  ${JSON.stringify(id)},`).join("\n")}\n]\n`;
+}
+
 function writeSnapshotFile(root, path, contents) {
   if (!safePath(path)) throw new Error(`unsafe repository path: ${JSON.stringify(path)}`);
   const target = join(root, ...path.split("/"));
@@ -175,7 +263,7 @@ function main() {
     mkdirSync(isolatedHome);
     mkdirSync(isolatedCargoHome);
     if (basePathSet.has(policyPath)) {
-      writeSnapshotFile(policyRoot, policyPath, gitFile(options.repo, options.base, policyPath));
+      writeSnapshotFile(policyRoot, policyPath, sanitizeBaseAuditPolicy(gitFile(options.repo, options.base, policyPath)));
     }
 
     const runner = {
