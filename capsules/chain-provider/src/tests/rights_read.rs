@@ -201,9 +201,11 @@ fn negative_rights_observations_are_not_cached() {
 #[test]
 fn non_corroborated_rights_observations_are_not_cached() {
     let operation = protected_content_signed_operation();
-    let (only, counter) =
+    let (first, first_counter) =
         spawn_scripted_rpc_server(twice(rights_script(&operation, Duration::ZERO)));
-    let mut provider = rights_provider(vec![only]);
+    let (second, second_counter) =
+        spawn_scripted_rpc_server(vec![ScriptedReply::Status(400), ScriptedReply::Status(400)]);
+    let mut provider = rights_provider(vec![first, second]);
     provider.now_unix_seconds = rights_evidence_now;
 
     for _ in 0..2 {
@@ -212,27 +214,29 @@ fn non_corroborated_rights_observations_are_not_cached() {
             "insufficient_rights_observations"
         );
     }
-    assert_eq!(requests(&counter), 6);
+    assert_eq!(requests(&first_counter), 6);
+    assert_eq!(requests(&second_counter), 2);
 }
 
 #[test]
 fn errored_rights_reads_are_not_cached() {
     let operation = protected_content_signed_operation();
-    let mut script = vec![ScriptedReply::Status(400)];
-    script.extend(rights_script(&operation, Duration::ZERO));
-    let (only, counter) = spawn_scripted_rpc_server(script);
-    let mut provider = rights_provider(vec![only]);
+    let mut first_script = vec![ScriptedReply::Status(400)];
+    first_script.extend(rights_script(&operation, Duration::ZERO));
+    let mut second_script = vec![ScriptedReply::Status(400)];
+    second_script.extend(rights_script(&operation, Duration::ZERO));
+    let (first, first_counter) = spawn_scripted_rpc_server(first_script);
+    let (second, second_counter) = spawn_scripted_rpc_server(second_script);
+    let mut provider = rights_provider(vec![first, second]);
     provider.now_unix_seconds = rights_evidence_now;
 
     assert_eq!(
         error_code(read_rights_evidence(&mut provider, &operation)),
         "insufficient_rights_observations"
     );
-    assert_eq!(
-        error_code(read_rights_evidence(&mut provider, &operation)),
-        "insufficient_rights_observations"
-    );
-    assert_eq!(requests(&counter), 4);
+    assert!(evidence_of(&ok_data(read_rights_evidence(&mut provider, &operation))).has_access());
+    assert_eq!(requests(&first_counter), 4);
+    assert_eq!(requests(&second_counter), 4);
 }
 
 fn evidence_of(data: &Value) -> RightsEvaluationEvidenceV1 {

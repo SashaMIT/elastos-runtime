@@ -361,6 +361,7 @@ fn market_provider(evidence_rpc_urls: Vec<String>) -> ChainProvider {
         protected_content_market_source(evidence_rpc_urls),
     );
     provider.sleep = record_sleep;
+    provider.retry_jitter = |_, _| Duration::ZERO;
     provider
 }
 
