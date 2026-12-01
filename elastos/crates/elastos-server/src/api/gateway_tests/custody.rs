@@ -380,6 +380,7 @@ async fn custody_install_requires_step_up() {
 #[tokio::test]
 async fn custody_include_requires_step_up() {
     let fixture = custody_fixture();
+    crate::host_trust::seed_wci_host_for_test(&fixture.data_dir);
     let request = json!({ "run_by": "Owner", "location": "Lisbon" });
     let wrong_operation = step_up_token_for_app_context(
         &fixture.data_dir,

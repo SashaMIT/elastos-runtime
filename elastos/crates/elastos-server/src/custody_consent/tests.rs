@@ -1121,6 +1121,7 @@ async fn serve_on_an_including_home_uses_a_pools_root() {
 
     let own_issuer = crate::protected_content_config::runtime_issuer_hex(&node.data_dir).unwrap();
     node.installs_provider_for(&own_issuer, 0x44);
+    crate::host_trust::seed_wci_host_for_test(&node.data_dir);
     crate::custody_pool_setup::include_local_node(
         &lock_custody_writes().await,
         &node.data_dir,
@@ -1648,6 +1649,7 @@ async fn include_on_a_serving_home_uses_a_pools_root() {
     node.installs_provider_for(&own_issuer, 0x4d);
     // Plan B T2.2 (S2-Q5): Include takes a `pools/<hex>` root named by this
     // Home's own pool key; the served root is never provisioned over.
+    crate::host_trust::seed_wci_host_for_test(&node.data_dir);
     crate::custody_pool_setup::include_local_node(
         &lock_custody_writes().await,
         &node.data_dir,
@@ -1685,6 +1687,7 @@ async fn include_on_a_serving_home_uses_a_pools_root() {
     }
     let bare_issuer = crate::protected_content_config::runtime_issuer_hex(&bare.data_dir).unwrap();
     bare.installs_provider_for(&bare_issuer, 0x62);
+    crate::host_trust::seed_wci_host_for_test(&bare.data_dir);
     crate::custody_pool_setup::include_local_node(
         &lock_custody_writes().await,
         &bare.data_dir,
@@ -3466,6 +3469,7 @@ async fn remove_on_a_serving_home_keeps_the_served_pools() {
     let node = serving(&olivia, now, 0x81).await;
     let own_issuer = crate::protected_content_config::runtime_issuer_hex(&node.data_dir).unwrap();
     node.installs_provider_for(&own_issuer, 0x88);
+    crate::host_trust::seed_wci_host_for_test(&node.data_dir);
     let write = lock_custody_writes().await;
     crate::custody_pool_setup::include_local_node(&write, &node.data_dir, None, "Home", "Paris")
         .await
