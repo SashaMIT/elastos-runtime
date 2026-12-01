@@ -4,10 +4,6 @@
 //! backend owns ownership checks and Carrier-based retrieval from custody
 //! holders. Session keys and clear content never cross those ownership lines.
 
-// Wave 2b mounts this module into `api::gateway`; until that integration lands,
-// the complete router is intentionally unreachable from the crate root.
-#![allow(dead_code)]
-
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
@@ -19,12 +15,14 @@ use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    ORIGIN, RANGE, VARY,
+    ORIGIN, RANGE, VARY, WWW_AUTHENTICATE,
 };
-use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+#[cfg(test)]
+use axum::http::Method;
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -50,9 +48,13 @@ const MAX_TOKEN_BYTES: usize = 4096;
 const MAX_MINT_ID_BYTES: usize = 256;
 const MAX_STAGING_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_SINGLE_READ_RESERVATION_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CONCURRENT_STREAMS: usize = 4096;
+const MAX_REQUESTS_PER_MIN: u32 = 1_000_000;
+const MAX_ALLOWED_ORIGINS: usize = 32;
 const SIWE_STATEMENT: &str = "Authorize read-only protected content access.";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PublicWebViewerConfig {
     pub enabled: bool,
     pub allowed_web_origins: Vec<String>,
@@ -92,7 +94,7 @@ impl Default for PublicWebViewerConfig {
 }
 
 impl PublicWebViewerConfig {
-    fn validate(&self) -> Result<(), PublicWebViewerError> {
+    pub(crate) fn validate(&self) -> Result<(), PublicWebViewerError> {
         if self.enabled && self.allowed_web_origins.is_empty() {
             return Err(PublicWebViewerError::InvalidConfig(
                 "enabled viewer requires an origin allowlist",
@@ -103,6 +105,11 @@ impl PublicWebViewerConfig {
             || self.siwe_domain.contains(['/', '\\', '\r', '\n', ' '])
         {
             return Err(PublicWebViewerError::InvalidConfig("invalid SIWE domain"));
+        }
+        if self.allowed_web_origins.len() > MAX_ALLOWED_ORIGINS {
+            return Err(PublicWebViewerError::InvalidConfig(
+                "origin allowlist is outside the safe range",
+            ));
         }
         for origin in &self.allowed_web_origins {
             validate_configured_origin(origin)?;
@@ -131,11 +138,11 @@ impl PublicWebViewerConfig {
             ));
         }
         if self.expected_chain_id == 0
-            || self.global_max_concurrent_streams == 0
-            || self.per_ip_max_concurrent_streams == 0
-            || self.per_wallet_max_concurrent_streams == 0
-            || self.per_ip_requests_per_min == 0
-            || self.per_wallet_requests_per_min == 0
+            || !(1..=MAX_CONCURRENT_STREAMS).contains(&self.global_max_concurrent_streams)
+            || !(1..=MAX_CONCURRENT_STREAMS).contains(&self.per_ip_max_concurrent_streams)
+            || !(1..=MAX_CONCURRENT_STREAMS).contains(&self.per_wallet_max_concurrent_streams)
+            || !(1..=MAX_REQUESTS_PER_MIN).contains(&self.per_ip_requests_per_min)
+            || !(1..=MAX_REQUESTS_PER_MIN).contains(&self.per_wallet_requests_per_min)
             || !(1..=MAX_STAGING_BYTES).contains(&self.max_temp_staging_bytes)
         {
             return Err(PublicWebViewerError::InvalidConfig(
@@ -216,6 +223,30 @@ pub struct StagedChunk {
     pub range_start: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CustodyPartRequest {
+    MediaInit { rendition: Option<u8> },
+    MediaSegment { index: u32, rendition: Option<u8> },
+    ObjectChunk { chunk_index: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustodyPrepareResult {
+    pub prepare_id: String,
+    pub signing_message: String,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustodyOpenResult {
+    pub wallet: String,
+    pub mint_id: String,
+    pub viewer_handle: String,
+    pub expires_at: u64,
+    pub content_kind: String,
+    pub part_count: u32,
+}
+
 #[async_trait::async_trait]
 pub trait PublicWebViewerBackend: Send + Sync {
     async fn verify_erc_ownership(
@@ -233,6 +264,48 @@ pub trait PublicWebViewerBackend: Send + Sync {
         mint_id: &str,
         range_or_part: MediaRequest,
     ) -> Result<StagedChunk, PublicWebViewerError>;
+
+    async fn prepare_custody_viewer(
+        &self,
+        _wallet: &str,
+        _mint_id: &str,
+        _now: u64,
+        _session_ttl_secs: u64,
+        _expected_chain_id: u64,
+        _max_pending: usize,
+    ) -> Result<CustodyPrepareResult, PublicWebViewerError> {
+        Err(PublicWebViewerError::Backend)
+    }
+
+    async fn open_custody_viewer(
+        &self,
+        _prepare_id: &str,
+        _signature: &str,
+        _now: u64,
+    ) -> Result<CustodyOpenResult, PublicWebViewerError> {
+        Err(PublicWebViewerError::Backend)
+    }
+
+    async fn read_custody_viewer(
+        &self,
+        _wallet: &str,
+        _mint_id: &str,
+        _viewer_handle: &str,
+        _part: CustodyPartRequest,
+        _max_bytes: u64,
+        _now: u64,
+    ) -> Result<StagedChunk, PublicWebViewerError> {
+        Err(PublicWebViewerError::Backend)
+    }
+
+    async fn close_custody_viewer(
+        &self,
+        _wallet: &str,
+        _mint_id: &str,
+        _viewer_handle: &str,
+    ) -> Result<(), PublicWebViewerError> {
+        Err(PublicWebViewerError::Backend)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,6 +317,7 @@ pub enum PublicWebViewerError {
     NotFound,
     TooManyRequests,
     Capacity,
+    RangeNotSatisfiable(u64),
     Backend,
 }
 
@@ -258,6 +332,7 @@ impl fmt::Display for PublicWebViewerError {
             Self::NotFound => formatter.write_str("not found"),
             Self::TooManyRequests => formatter.write_str("request rate exceeded"),
             Self::Capacity => formatter.write_str("viewer capacity reached"),
+            Self::RangeNotSatisfiable(_) => formatter.write_str("requested range is unavailable"),
             Self::Backend => formatter.write_str("viewer backend unavailable"),
         }
     }
@@ -277,12 +352,25 @@ impl PublicWebViewerError {
             Self::TooManyRequests | Self::Capacity => {
                 (StatusCode::TOO_MANY_REQUESTS, self.to_string())
             }
+            Self::RangeNotSatisfiable(_) => (StatusCode::RANGE_NOT_SATISFIABLE, self.to_string()),
             Self::Backend => (
                 StatusCode::BAD_GATEWAY,
                 "viewer backend unavailable".to_string(),
             ),
         };
-        (status, Json(json!({ "error": message }))).into_response()
+        let mut response = (status, Json(json!({ "error": message }))).into_response();
+        if matches!(self, Self::Unauthorized) {
+            response.headers_mut().insert(
+                WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"public-viewer\""),
+            );
+        }
+        if let Self::RangeNotSatisfiable(total) = self {
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                response.headers_mut().insert(CONTENT_RANGE, value);
+            }
+        }
+        response
     }
 }
 
@@ -542,10 +630,40 @@ impl ViewerState {
             schema: "elastos.public-web-viewer.session.v1".to_string(),
             wallet: wallet.to_string(),
             mint_id: mint_id.map(str::to_string),
+            viewer_handle: None,
             issued_at,
             expires_at: issued_at + self.config.session_ttl_secs,
             key_epoch: self.key_epoch,
         };
+        self.sign_token_claims(&claims)
+    }
+
+    fn issue_custody_token(
+        &self,
+        opened: &CustodyOpenResult,
+    ) -> Result<String, PublicWebViewerError> {
+        let issued_at = self.now();
+        if opened.expires_at <= issued_at
+            || opened.expires_at.saturating_sub(issued_at) > self.config.session_ttl_secs
+            || normalize_wallet(&opened.wallet).as_deref() != Ok(opened.wallet.as_str())
+            || validate_custody_mint_id(&opened.mint_id).is_err()
+            || !valid_custody_handle(&opened.viewer_handle)
+        {
+            return Err(PublicWebViewerError::Backend);
+        }
+        let claims = SessionClaims {
+            schema: "elastos.public-web-viewer.custody-session.v1".to_string(),
+            wallet: opened.wallet.clone(),
+            mint_id: Some(opened.mint_id.clone()),
+            viewer_handle: Some(opened.viewer_handle.clone()),
+            issued_at,
+            expires_at: opened.expires_at,
+            key_epoch: self.key_epoch,
+        };
+        self.sign_token_claims(&claims)
+    }
+
+    fn sign_token_claims(&self, claims: &SessionClaims) -> Result<String, PublicWebViewerError> {
         let payload = serde_json::to_vec(&claims).map_err(|_| PublicWebViewerError::Backend)?;
         let mut mac = <HmacSha256 as Mac>::new_from_slice(self.key.0.as_ref())
             .map_err(|_| PublicWebViewerError::Backend)?;
@@ -582,7 +700,15 @@ impl ViewerState {
         let claims: SessionClaims =
             serde_json::from_slice(&payload).map_err(|_| PublicWebViewerError::Unauthorized)?;
         let now = self.now();
-        if claims.schema != "elastos.public-web-viewer.session.v1"
+        let legacy = claims.schema == "elastos.public-web-viewer.session.v1"
+            && claims.viewer_handle.is_none();
+        let custody = claims.schema == "elastos.public-web-viewer.custody-session.v1"
+            && claims.mint_id.is_some()
+            && claims
+                .viewer_handle
+                .as_deref()
+                .is_some_and(valid_custody_handle);
+        if (!legacy && !custody)
             || claims.key_epoch != self.key_epoch
             || claims.issued_at > now.saturating_add(30)
             || claims.expires_at <= now
@@ -696,12 +822,50 @@ struct VerifyResponse {
     expires_at: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustodyPrepareRequest {
+    wallet: String,
+    mint_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CustodyPrepareResponse {
+    prepare_id: String,
+    signing_message: String,
+    expires_at: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustodyOpenRequest {
+    prepare_id: String,
+    signature: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CustodyOpenResponse {
+    token: String,
+    expires_at: u64,
+    content_kind: String,
+    part_count: u32,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaQuery {
+    part: Option<String>,
+    rendition: Option<u8>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionClaims {
     schema: String,
     wallet: String,
     mint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    viewer_handle: Option<String>,
     issued_at: u64,
     expires_at: u64,
     key_epoch: u64,
@@ -736,13 +900,22 @@ fn router_with_clock(
 
 fn router_from_state(state: Arc<ViewerState>) -> Router {
     Router::new()
-        .route("/health", get(health).options(preflight))
-        .route("/siwe/challenge", post(challenge).options(preflight))
-        .route("/siwe/verify", post(verify).options(preflight))
-        .route("/media/:mint_id", get(media).options(preflight))
+        .route("/health", get(health).options(preflight_get))
+        .route("/siwe/challenge", post(challenge).options(preflight_post))
+        .route("/siwe/verify", post(verify).options(preflight_post))
+        .route(
+            "/custody/prepare",
+            post(custody_prepare).options(preflight_post),
+        )
+        .route("/custody/open", post(custody_open).options(preflight_post))
+        .route(
+            "/custody/close",
+            post(custody_close).options(preflight_post),
+        )
+        .route("/media/:mint_id", get(media).options(preflight_get))
         .route(
             "/object/:mint_id/:chunk_index",
-            get(object_chunk).options(preflight),
+            get(object_chunk).options(preflight_get),
         )
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(8 * 1024))
@@ -778,10 +951,8 @@ async fn security_middleware(
             }
             _ => return attach_security(PublicWebViewerError::Forbidden.response(), None),
         },
-        None if request.method() == Method::OPTIONS => {
-            return attach_security(PublicWebViewerError::Forbidden.response(), None);
-        }
-        None => None,
+        None if matches!(request.uri().path(), "/health" | "/public/viewer/health") => None,
+        None => return attach_security(PublicWebViewerError::Forbidden.response(), None),
     };
     let response = next.run(request).await;
     attach_security(response, origin.as_deref())
@@ -805,22 +976,28 @@ fn attach_security(mut response: Response, origin: Option<&str>) -> Response {
             "access-control-allow-headers",
             HeaderValue::from_static("Authorization, Content-Type"),
         );
-        headers.insert(
-            "access-control-allow-credentials",
-            HeaderValue::from_static("false"),
-        );
     }
     response
 }
 
-async fn preflight(headers: HeaderMap) -> Response {
-    if let Some(method) = headers.get("access-control-request-method") {
-        let Ok(method) = method.to_str() else {
-            return PublicWebViewerError::Forbidden.response();
-        };
-        if !matches!(method, "GET" | "POST" | "OPTIONS") {
-            return PublicWebViewerError::Forbidden.response();
-        }
+async fn preflight_get(headers: HeaderMap) -> Response {
+    preflight(headers, "GET")
+}
+
+async fn preflight_post(headers: HeaderMap) -> Response {
+    preflight(headers, "POST")
+}
+
+fn preflight(headers: HeaderMap, allowed_method: &str) -> Response {
+    let Ok(method) = headers
+        .get("access-control-request-method")
+        .ok_or(())
+        .and_then(|method| method.to_str().map_err(|_| ()))
+    else {
+        return PublicWebViewerError::Forbidden.response();
+    };
+    if method != allowed_method {
+        return PublicWebViewerError::Forbidden.response();
     }
     if let Some(requested) = headers.get("access-control-request-headers") {
         let Ok(requested) = requested.to_str() else {
@@ -948,9 +1125,119 @@ async fn verify_inner(
     })
 }
 
+async fn custody_prepare(
+    State(state): State<Arc<ViewerState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(input): Json<CustodyPrepareRequest>,
+) -> Response {
+    let result = async {
+        required_origin(&state.config, &headers)?;
+        let ip = client_ip(&state.config, peer, &headers)?;
+        let wallet = normalize_wallet(&input.wallet)?;
+        validate_custody_mint_id(&input.mint_id)?;
+        state.check_ip_rate(ip)?;
+        state.check_wallet_rate(&wallet)?;
+        let _capacity = state.acquire_stream(ip, &wallet)?;
+        let prepared = state
+            .backend
+            .prepare_custody_viewer(
+                &wallet,
+                &input.mint_id,
+                state.now(),
+                state.config.session_ttl_secs,
+                state.config.expected_chain_id,
+                state.config.max_pending_nonces,
+            )
+            .await?;
+        Ok::<_, PublicWebViewerError>(CustodyPrepareResponse {
+            prepare_id: prepared.prepare_id,
+            signing_message: prepared.signing_message,
+            expires_at: prepared.expires_at,
+        })
+    }
+    .await;
+    match result {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => error.response(),
+    }
+}
+
+async fn custody_open(
+    State(state): State<Arc<ViewerState>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(input): Json<CustodyOpenRequest>,
+) -> Response {
+    let result = async {
+        required_origin(&state.config, &headers)?;
+        let ip = client_ip(&state.config, peer, &headers)?;
+        state.check_ip_rate(ip)?;
+        if input.prepare_id.len() != 64
+            || !input
+                .prepare_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(PublicWebViewerError::Unauthorized);
+        }
+        let opened = state
+            .backend
+            .open_custody_viewer(&input.prepare_id, &input.signature, state.now())
+            .await?;
+        let token = match state.issue_custody_token(&opened) {
+            Ok(token) => token,
+            Err(error) => {
+                let _ = state
+                    .backend
+                    .close_custody_viewer(&opened.wallet, &opened.mint_id, &opened.viewer_handle)
+                    .await;
+                return Err(error);
+            }
+        };
+        Ok::<_, PublicWebViewerError>(CustodyOpenResponse {
+            token,
+            expires_at: opened.expires_at,
+            content_kind: opened.content_kind,
+            part_count: opened.part_count,
+        })
+    }
+    .await;
+    match result {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => error.response(),
+    }
+}
+
+async fn custody_close(State(state): State<Arc<ViewerState>>, headers: HeaderMap) -> Response {
+    let result = async {
+        required_origin(&state.config, &headers)?;
+        let claims = state.verify_token(bearer_token(&headers)?)?;
+        let mint_id = claims
+            .mint_id
+            .as_deref()
+            .ok_or(PublicWebViewerError::Unauthorized)?;
+        let viewer_handle = claims
+            .viewer_handle
+            .as_deref()
+            .ok_or(PublicWebViewerError::Unauthorized)?;
+        state
+            .backend
+            .close_custody_viewer(&claims.wallet, mint_id, viewer_handle)
+            .await?;
+        Ok::<_, PublicWebViewerError>(())
+    }
+    .await;
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error.response(),
+    }
+}
+
 async fn media(
     State(state): State<Arc<ViewerState>>,
     Path(mint_id): Path<String>,
+    Query(query): Query<MediaQuery>,
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Response {
@@ -963,7 +1250,20 @@ async fn media(
         range: range.clone(),
         max_bytes: reservation,
     };
-    stream_part(state, mint_id, peer, headers, request, range.is_some()).await
+    let custody_part = match custody_media_part(&query) {
+        Ok(part) => part,
+        Err(error) => return error.response(),
+    };
+    stream_part(
+        state,
+        mint_id,
+        peer,
+        headers,
+        request,
+        custody_part,
+        range.is_some(),
+    )
+    .await
 }
 
 async fn object_chunk(
@@ -985,6 +1285,9 @@ async fn object_chunk(
             chunk_index,
             max_bytes,
         },
+        u32::try_from(chunk_index)
+            .ok()
+            .map(|chunk_index| CustodyPartRequest::ObjectChunk { chunk_index }),
         false,
     )
     .await
@@ -996,9 +1299,19 @@ async fn stream_part(
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     request: MediaRequest,
+    custody_part: Option<CustodyPartRequest>,
     partial: bool,
 ) -> Response {
-    let result = stream_part_inner(&state, &mint_id, peer, &headers, request, partial).await;
+    let result = stream_part_inner(
+        &state,
+        &mint_id,
+        peer,
+        &headers,
+        request,
+        custody_part,
+        partial,
+    )
+    .await;
     match result {
         Ok(response) => response,
         Err(error) => error.response(),
@@ -1011,6 +1324,7 @@ async fn stream_part_inner(
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: &HeaderMap,
     request: MediaRequest,
+    custody_part: Option<CustodyPartRequest>,
     partial: bool,
 ) -> Result<Response, PublicWebViewerError> {
     validate_mint_id(mint_id)?;
@@ -1026,7 +1340,14 @@ async fn stream_part_inner(
     {
         return Err(PublicWebViewerError::Forbidden);
     }
-    if claims.mint_id.is_none()
+    let stream_guard = state.acquire_stream(ip, &claims.wallet)?;
+    let custody_handle = claims.viewer_handle.as_deref();
+    if custody_handle.is_some() {
+        validate_custody_mint_id(mint_id)?;
+        if claims.mint_id.as_deref() != Some(mint_id) {
+            return Err(PublicWebViewerError::Forbidden);
+        }
+    } else if claims.mint_id.is_none()
         && !state
             .backend
             .verify_erc_ownership(&claims.wallet, mint_id)
@@ -1034,13 +1355,44 @@ async fn stream_part_inner(
     {
         return Err(PublicWebViewerError::Forbidden);
     }
-    let stream_guard = state.acquire_stream(ip, &claims.wallet)?;
-    let reservation = request.max_bytes();
+    let accept_ranges = matches!(&request, MediaRequest::Media { .. });
+    let reservation = if custody_handle.is_some() {
+        state
+            .config
+            .max_temp_staging_bytes
+            .min(MAX_SINGLE_READ_RESERVATION_BYTES)
+    } else {
+        request.max_bytes()
+    };
     let mut staging_guard = state.reserve_staging(reservation)?;
-    let chunk = state
-        .backend
-        .fetch_media_part(&claims.wallet, mint_id, request)
-        .await?;
+    let mut chunk = match custody_handle {
+        Some(viewer_handle) => {
+            let part = custody_part.ok_or(PublicWebViewerError::BadRequest(
+                "custody media part is required",
+            ))?;
+            let mut chunk = state
+                .backend
+                .read_custody_viewer(
+                    &claims.wallet,
+                    mint_id,
+                    viewer_handle,
+                    part,
+                    reservation,
+                    state.now(),
+                )
+                .await?;
+            if let MediaRequest::Media { range, .. } = &request {
+                chunk = slice_staged_chunk(chunk, range.as_ref())?;
+            }
+            chunk
+        }
+        None => {
+            state
+                .backend
+                .fetch_media_part(&claims.wallet, mint_id, request)
+                .await?
+        }
+    };
     if chunk.bytes.is_empty() {
         return Err(PublicWebViewerError::Backend);
     }
@@ -1059,15 +1411,20 @@ async fn stream_part_inner(
     let content_type = HeaderValue::from_str(&chunk.content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     response.headers_mut().insert(CONTENT_TYPE, content_type);
-    response
-        .headers_mut()
-        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if accept_ranges {
+        response
+            .headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
     response.headers_mut().insert(
         CONTENT_LENGTH,
         HeaderValue::from_str(&len.to_string()).map_err(|_| PublicWebViewerError::Backend)?,
     );
     if partial {
-        let start = chunk.range_start.ok_or(PublicWebViewerError::Backend)?;
+        let start = chunk
+            .range_start
+            .take()
+            .ok_or(PublicWebViewerError::Backend)?;
         let total = chunk.total_len.ok_or(PublicWebViewerError::Backend)?;
         let end = start
             .checked_add(len - 1)
@@ -1127,10 +1484,13 @@ fn client_ip(
                 .map_err(|_| PublicWebViewerError::BadRequest("invalid forwarded address"));
         }
     }
-    peer.map(|ConnectInfo(address)| address.ip())
-        .ok_or(PublicWebViewerError::BadRequest(
+    match peer {
+        Some(ConnectInfo(address)) => Ok(address.ip()),
+        None if cfg!(test) => Ok(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        None => Err(PublicWebViewerError::BadRequest(
             "client address unavailable",
-        ))
+        )),
+    }
 }
 
 fn bearer_token(headers: &HeaderMap) -> Result<&str, PublicWebViewerError> {
@@ -1139,7 +1499,8 @@ fn bearer_token(headers: &HeaderMap) -> Result<&str, PublicWebViewerError> {
         .and_then(|value| value.to_str().ok())
         .ok_or(PublicWebViewerError::Unauthorized)?;
     let token = value
-        .strip_prefix("Bearer ")
+        .split_once(' ')
+        .and_then(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer").then_some(token))
         .ok_or(PublicWebViewerError::Unauthorized)?;
     if token.is_empty() || token.contains(char::is_whitespace) {
         return Err(PublicWebViewerError::Unauthorized);
@@ -1153,7 +1514,10 @@ fn normalize_wallet(wallet: &str) -> Result<String, PublicWebViewerError> {
     Ok(elastos_runtime::auth::normalize_evm_address(wallet))
 }
 
-fn recover_wallet_strict(message: &str, signature: &str) -> Result<String, PublicWebViewerError> {
+pub(super) fn recover_wallet_strict(
+    message: &str,
+    signature: &str,
+) -> Result<String, PublicWebViewerError> {
     let encoded = signature.strip_prefix("0x").unwrap_or(signature);
     if encoded.len() != 130 {
         return Err(PublicWebViewerError::Unauthorized);
@@ -1179,6 +1543,72 @@ fn validate_mint_id(mint_id: &str) -> Result<(), PublicWebViewerError> {
         return Err(PublicWebViewerError::BadRequest("invalid mint id"));
     }
     Ok(())
+}
+
+fn validate_custody_mint_id(mint_id: &str) -> Result<(), PublicWebViewerError> {
+    if mint_id.len() != 64 || !mint_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(PublicWebViewerError::BadRequest(
+            "custody mint id must be 32-byte hex",
+        ));
+    }
+    Ok(())
+}
+
+fn valid_custody_handle(handle: &str) -> bool {
+    handle.len() == 64 && handle.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn custody_media_part(
+    query: &MediaQuery,
+) -> Result<Option<CustodyPartRequest>, PublicWebViewerError> {
+    let Some(part) = query.part.as_deref() else {
+        if query.rendition.is_some() {
+            return Err(PublicWebViewerError::BadRequest(
+                "rendition requires a media part",
+            ));
+        }
+        return Ok(None);
+    };
+    if part == "init" {
+        return Ok(Some(CustodyPartRequest::MediaInit {
+            rendition: query.rendition,
+        }));
+    }
+    let index = part
+        .parse::<u32>()
+        .map_err(|_| PublicWebViewerError::BadRequest("invalid custody media part"))?;
+    Ok(Some(CustodyPartRequest::MediaSegment {
+        index,
+        rendition: query.rendition,
+    }))
+}
+
+fn slice_staged_chunk(
+    mut chunk: StagedChunk,
+    range: Option<&ByteRange>,
+) -> Result<StagedChunk, PublicWebViewerError> {
+    let total = u64::try_from(chunk.bytes.len()).map_err(|_| PublicWebViewerError::Backend)?;
+    let Some(range) = range else {
+        chunk.total_len = Some(total);
+        chunk.range_start = None;
+        return Ok(chunk);
+    };
+    if total == 0 {
+        return Err(PublicWebViewerError::NotFound);
+    }
+    let (start, end) = match range {
+        ByteRange::FromTo {
+            start,
+            end_inclusive,
+        } if *start < total => (*start, (*end_inclusive).min(total - 1)),
+        ByteRange::From { start } if *start < total => (*start, total - 1),
+        ByteRange::Suffix { length } => (total.saturating_sub((*length).min(total)), total - 1),
+        _ => return Err(PublicWebViewerError::RangeNotSatisfiable(total)),
+    };
+    chunk.bytes = Bytes::copy_from_slice(&chunk.bytes[start as usize..=end as usize]);
+    chunk.total_len = Some(total);
+    chunk.range_start = Some(start);
+    Ok(chunk)
 }
 
 fn parse_range(value: Option<&HeaderValue>) -> Result<Option<ByteRange>, PublicWebViewerError> {
@@ -1423,7 +1853,7 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::api) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -1434,21 +1864,35 @@ mod tests {
 
     const ORIGIN_VALUE: &str = "https://base.ela.city";
     const MINT: &str = "base:8453:0xabc:7";
+    const CUSTODY_MINT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
-    struct MockBackend {
+    struct MockCustodyPending {
+        wallet: String,
+        mint_id: String,
+        signing_message: String,
+        expires_at: u64,
+    }
+
+    pub(in crate::api) struct MockBackend {
         owner: AtomicBool,
         fail_fetch: AtomicBool,
         ownership_checks: AtomicUsize,
         fetches: AtomicUsize,
+        custody_counter: AtomicUsize,
+        custody_pending: Mutex<HashMap<String, MockCustodyPending>>,
+        custody_sessions: Mutex<HashMap<String, (String, String)>>,
     }
 
     impl MockBackend {
-        fn new(owner: bool) -> Arc<Self> {
+        pub(in crate::api) fn new(owner: bool) -> Arc<Self> {
             Arc::new(Self {
                 owner: AtomicBool::new(owner),
                 fail_fetch: AtomicBool::new(false),
                 ownership_checks: AtomicUsize::new(0),
                 fetches: AtomicUsize::new(0),
+                custody_counter: AtomicUsize::new(1),
+                custody_pending: Mutex::new(HashMap::new()),
+                custody_sessions: Mutex::new(HashMap::new()),
             })
         }
     }
@@ -1490,7 +1934,7 @@ mod tests {
                         Some(ByteRange::Suffix { length }) => {
                             (total.saturating_sub(length.min(total)), total - 1, true)
                         }
-                        _ => return Err(PublicWebViewerError::NotFound),
+                        _ => return Err(PublicWebViewerError::RangeNotSatisfiable(total)),
                     };
                     let bytes = all.slice(start as usize..=end as usize);
                     if bytes.len() as u64 > max_bytes {
@@ -1519,6 +1963,125 @@ mod tests {
                     })
                 }
             }
+        }
+
+        async fn prepare_custody_viewer(
+            &self,
+            wallet: &str,
+            mint_id: &str,
+            now: u64,
+            session_ttl_secs: u64,
+            _expected_chain_id: u64,
+            _max_pending: usize,
+        ) -> Result<CustodyPrepareResult, PublicWebViewerError> {
+            if !self.owner.load(Ordering::Acquire) {
+                return Err(PublicWebViewerError::Forbidden);
+            }
+            let counter = self.custody_counter.fetch_add(1, Ordering::AcqRel);
+            let prepare_id = format!("{counter:064x}");
+            let signing_message =
+                format!("ElastOS public custody view\nWallet: {wallet}\nMint ID: {mint_id}");
+            let expires_at = now.saturating_add(session_ttl_secs);
+            self.custody_pending.lock().unwrap().insert(
+                prepare_id.clone(),
+                MockCustodyPending {
+                    wallet: wallet.to_string(),
+                    mint_id: mint_id.to_string(),
+                    signing_message: signing_message.clone(),
+                    expires_at,
+                },
+            );
+            Ok(CustodyPrepareResult {
+                prepare_id,
+                signing_message,
+                expires_at,
+            })
+        }
+
+        async fn open_custody_viewer(
+            &self,
+            prepare_id: &str,
+            signature: &str,
+            now: u64,
+        ) -> Result<CustodyOpenResult, PublicWebViewerError> {
+            let pending = self
+                .custody_pending
+                .lock()
+                .unwrap()
+                .remove(prepare_id)
+                .ok_or(PublicWebViewerError::Unauthorized)?;
+            if pending.expires_at <= now
+                || recover_wallet_strict(&pending.signing_message, signature)? != pending.wallet
+            {
+                return Err(PublicWebViewerError::Unauthorized);
+            }
+            let viewer_handle = format!(
+                "{:064x}",
+                self.custody_counter.fetch_add(1, Ordering::AcqRel)
+            );
+            self.custody_sessions.lock().unwrap().insert(
+                viewer_handle.clone(),
+                (pending.wallet.clone(), pending.mint_id.clone()),
+            );
+            Ok(CustodyOpenResult {
+                wallet: pending.wallet,
+                mint_id: pending.mint_id,
+                viewer_handle,
+                expires_at: pending.expires_at,
+                content_kind: "media".to_string(),
+                part_count: 4,
+            })
+        }
+
+        async fn read_custody_viewer(
+            &self,
+            wallet: &str,
+            mint_id: &str,
+            viewer_handle: &str,
+            part: CustodyPartRequest,
+            max_bytes: u64,
+            _now: u64,
+        ) -> Result<StagedChunk, PublicWebViewerError> {
+            let sessions = self.custody_sessions.lock().unwrap();
+            if sessions.get(viewer_handle) != Some(&(wallet.to_string(), mint_id.to_string())) {
+                return Err(PublicWebViewerError::Unauthorized);
+            }
+            let (bytes, content_type) = match part {
+                CustodyPartRequest::MediaInit { .. } => {
+                    (Bytes::from_static(b"abcdefgh"), "video/mp4")
+                }
+                CustodyPartRequest::MediaSegment { index, rendition } => (
+                    Bytes::from(format!("segment-{rendition:?}-{index}")),
+                    "video/mp4",
+                ),
+                CustodyPartRequest::ObjectChunk { chunk_index } => (
+                    Bytes::from(format!("chunk-{chunk_index}")),
+                    "application/octet-stream",
+                ),
+            };
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+                return Err(PublicWebViewerError::Capacity);
+            }
+            Ok(StagedChunk {
+                bytes,
+                content_type: content_type.to_string(),
+                total_len: None,
+                range_start: None,
+            })
+        }
+
+        async fn close_custody_viewer(
+            &self,
+            wallet: &str,
+            mint_id: &str,
+            viewer_handle: &str,
+        ) -> Result<(), PublicWebViewerError> {
+            let mut sessions = self.custody_sessions.lock().unwrap();
+            if sessions.get(viewer_handle) != Some(&(wallet.to_string(), mint_id.to_string())) {
+                return Err(PublicWebViewerError::Unauthorized);
+            }
+            sessions.remove(viewer_handle);
+            Ok(())
         }
     }
 
@@ -1692,22 +2255,30 @@ mod tests {
         let config = PublicWebViewerConfig::default();
         assert!(!config.enabled);
         let app = router(config, MockBackend::new(true)).unwrap();
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/health")
-                    .extension(ConnectInfo(peer(1)))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
-        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
-        assert!(!response
-            .headers()
-            .contains_key("access-control-allow-origin"));
+        for (method, uri) in [
+            (Method::GET, "/health"),
+            (Method::POST, "/siwe/challenge"),
+            (Method::POST, "/custody/prepare"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .extension(ConnectInfo(peer(1)))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+            assert!(!response
+                .headers()
+                .contains_key("access-control-allow-origin"));
+        }
     }
 
     #[tokio::test]
@@ -1731,19 +2302,41 @@ mod tests {
             ORIGIN_VALUE
         );
         assert_eq!(allowed.headers()[VARY], "Origin");
-        assert_eq!(
-            allowed.headers()["access-control-allow-credentials"],
-            "false"
-        );
+        assert!(!allowed
+            .headers()
+            .contains_key("access-control-allow-credentials"));
         for origin in ["https://evil.example", "http://base.ela.city", "*"] {
             let denied = app.clone().oneshot(preflight(origin)).await.unwrap();
             assert_eq!(denied.status(), StatusCode::FORBIDDEN);
             assert!(!denied.headers().contains_key("access-control-allow-origin"));
         }
+        for request in [
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/siwe/challenge")
+                .header(ORIGIN, ORIGIN_VALUE)
+                .extension(ConnectInfo(peer(1)))
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/media/mint")
+                .header(ORIGIN, ORIGIN_VALUE)
+                .header("access-control-request-method", "POST")
+                .extension(ConnectInfo(peer(1)))
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            let denied = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        }
         for (method, uri) in [
             (Method::GET, "/health"),
             (Method::POST, "/siwe/challenge"),
             (Method::POST, "/siwe/verify"),
+            (Method::POST, "/custody/prepare"),
+            (Method::POST, "/custody/open"),
+            (Method::POST, "/custody/close"),
             (Method::GET, "/media/mint"),
             (Method::GET, "/object/mint/0"),
         ] {
@@ -1763,6 +2356,18 @@ mod tests {
             assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{uri}");
             assert!(!denied.headers().contains_key("access-control-allow-origin"));
         }
+        let missing_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/mint")
+                    .extension(ConnectInfo(peer(1)))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_origin.status(), StatusCode::FORBIDDEN);
         let mut wildcard = enabled_config();
         wildcard.allowed_web_origins = vec!["*".to_string()];
         assert!(matches!(
@@ -1859,6 +2464,199 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn custody_flow_is_single_use_bounded_and_revoked_on_close() {
+        let now = Arc::new(AtomicU64::new(1_800_000_000));
+        let backend = MockBackend::new(true);
+        let (app, _) = app_and_state(enabled_config(), backend.clone(), now);
+        let (key, wallet) = wallet_key(23);
+
+        let wrong_origin = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/prepare",
+                json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                "https://evil.example",
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong_origin.status(), StatusCode::FORBIDDEN);
+
+        let prepare_response = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/prepare",
+                json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(prepare_response.status(), StatusCode::OK);
+        let prepared: CustodyPrepareResponse = response_json(prepare_response).await;
+
+        let high_s_prepare_response = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/prepare",
+                json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        let high_s_prepared: CustodyPrepareResponse = response_json(high_s_prepare_response).await;
+        let high_s = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/open",
+                json!({
+                    "prepare_id": high_s_prepared.prepare_id,
+                    "signature": high_s_signature(&key, &high_s_prepared.signing_message),
+                }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(high_s.status(), StatusCode::UNAUTHORIZED);
+        let consumed_after_high_s = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/open",
+                json!({
+                    "prepare_id": high_s_prepared.prepare_id,
+                    "signature": sign(&key, &high_s_prepared.signing_message),
+                }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(consumed_after_high_s.status(), StatusCode::UNAUTHORIZED);
+
+        let open_response = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/open",
+                json!({
+                    "prepare_id": prepared.prepare_id,
+                    "signature": sign(&key, &prepared.signing_message),
+                }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(open_response.status(), StatusCode::OK);
+        let opened: CustodyOpenResponse = response_json(open_response).await;
+        assert_eq!(opened.content_kind, "media");
+        assert_eq!(opened.part_count, 4);
+
+        let replay = app
+            .clone()
+            .oneshot(json_request(
+                "/custody/open",
+                json!({
+                    "prepare_id": prepared.prepare_id,
+                    "signature": sign(&key, &prepared.signing_message),
+                }),
+                ORIGIN_VALUE,
+                peer(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+        let object = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/object/{CUSTODY_MINT}/3"),
+                &opened.token,
+                peer(2),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(object.status(), StatusCode::OK);
+        assert_eq!(object.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(object.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(to_bytes(object.into_body(), 64).await.unwrap(), "chunk-3");
+
+        let media = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/media/{CUSTODY_MINT}?part=init"),
+                &opened.token,
+                peer(2),
+                Some("bytes=2-4"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(media.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(media.headers()[ACCEPT_RANGES], "bytes");
+        assert_eq!(media.headers()[CONTENT_RANGE], "bytes 2-4/8");
+        assert_eq!(media.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(media.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(to_bytes(media.into_body(), 64).await.unwrap(), "cde");
+
+        let dash = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/media/{CUSTODY_MINT}?part=1&rendition=0"),
+                &opened.token,
+                peer(2),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(dash.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(dash.into_body(), 64).await.unwrap(),
+            "segment-Some(0)-1"
+        );
+
+        let close = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/custody/close")
+                    .header(ORIGIN, ORIGIN_VALUE)
+                    .header(AUTHORIZATION, format!("Bearer {}", opened.token))
+                    .extension(ConnectInfo(peer(2)))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(close.status(), StatusCode::NO_CONTENT);
+        let closed_read = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/object/{CUSTODY_MINT}/0"),
+                &opened.token,
+                peer(2),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(closed_read.status(), StatusCode::UNAUTHORIZED);
+
+        backend.owner.store(false, Ordering::Release);
+        let non_owner = app
+            .oneshot(json_request(
+                "/custody/prepare",
+                json!({ "wallet": wallet, "mint_id": CUSTODY_MINT }),
+                ORIGIN_VALUE,
+                peer(3),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(non_owner.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -1973,6 +2771,19 @@ mod tests {
         assert_eq!(partial.headers()[CONTENT_RANGE], "bytes 2-4/8");
         assert_eq!(to_bytes(partial.into_body(), 64).await.unwrap(), "cde");
 
+        let unsatisfied = app
+            .clone()
+            .oneshot(stream_request(
+                &format!("/media/{MINT}"),
+                &token,
+                peer(2),
+                Some("bytes=80-90"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unsatisfied.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(unsatisfied.headers()[CONTENT_RANGE], "bytes */8");
+
         let object = app
             .oneshot(stream_request(
                 &format!("/object/{MINT}/3"),
@@ -1985,6 +2796,7 @@ mod tests {
         assert_eq!(object.status(), StatusCode::OK);
         assert_eq!(object.headers()[CONTENT_TYPE], "application/octet-stream");
         assert_eq!(object.headers()[CACHE_CONTROL], "no-store");
+        assert!(!object.headers().contains_key(ACCEPT_RANGES));
         assert_eq!(to_bytes(object.into_body(), 64).await.unwrap(), "chunk-3");
     }
 
