@@ -957,6 +957,160 @@ pub fn ensure_default_chain_provider_config(data_dir: &Path) -> anyhow::Result<b
     Ok(true)
 }
 
+/// Optional deployment default for Homes that have no custody pool of their
+/// own and have not pinned one. The value is a generic `elastos-pool:`
+/// address; deployments may point it at any pool.
+pub(crate) const DEFAULT_CUSTODY_POOL_ADDRESS_ENV: &str = "ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS";
+
+fn custody_pool_auto_pin_candidate(
+    custom_configured: bool,
+    discovered_default: Option<&str>,
+) -> Option<&str> {
+    (!custom_configured)
+        .then_some(discovered_default?)
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+}
+
+const MAX_READ_ONLY_SERVED_POOLS_BYTES: usize = 1024 * 1024;
+const MAX_READ_ONLY_SERVED_CONSENT_BYTES: usize = 1024;
+const MAX_READ_ONLY_SERVED_POOL_BYTES: usize = 16 * 1024;
+const SERVED_POOLS_SCHEMA_V2: &str = "elastos.protected-content.custody-served-pools/v2";
+const SERVED_CONSENT_SCHEMA_V1: &str = "elastos.protected-content.custody-served-consent/v1";
+const SERVED_POOL_SCHEMA_V1: &str = "elastos.protected-content.custody-served-pool/v1";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadOnlyServedPoolsFileV2 {
+    schema: String,
+    entries: std::collections::BTreeMap<String, crate::custody_consent::ServedPoolEntryV2>,
+    #[serde(default)]
+    v1_needs_attention: Vec<String>,
+    #[serde(default, rename = "own_root_admin_profile_did")]
+    _own_root_admin_profile_did: Option<String>,
+    #[serde(default, rename = "replica_grant_owners")]
+    _replica_grant_owners: std::collections::BTreeSet<String>,
+}
+
+fn path_present_read_only(path: &Path, label: &str) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(anyhow::Error::new(error).context(format!("{label} is unavailable"))),
+    }
+}
+
+fn legacy_served_pool_file_present(
+    data_dir: &Path,
+    file_name: &str,
+    schema: &str,
+    max_bytes: usize,
+    label: &str,
+) -> anyhow::Result<bool> {
+    let path = protected_content_root(data_dir).join(file_name);
+    if !path_present_read_only(&path, label)? {
+        return Ok(false);
+    }
+    let bytes = read_owner_only_file(&path, max_bytes, label)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).with_context(|| format!("{label} is invalid"))?;
+    anyhow::ensure!(value["schema"] == schema, "{label} has an unknown schema");
+    Ok(true)
+}
+
+/// Whether this Home has served-pool state, without migrating legacy grants
+/// or changing any custody file. Read surfaces use this instead of
+/// `served_pools`, whose compatibility loader may finish a legacy migration.
+pub(crate) fn served_custody_pool_configured_read_only(data_dir: &Path) -> anyhow::Result<bool> {
+    let path = protected_content_root(data_dir).join(crate::custody_consent::SERVED_POOLS_FILE);
+    if path_present_read_only(&path, "custody served pools")? {
+        let bytes = read_owner_only_file(
+            &path,
+            MAX_READ_ONLY_SERVED_POOLS_BYTES,
+            "custody served pools",
+        )?;
+        let file: ReadOnlyServedPoolsFileV2 =
+            serde_json::from_slice(&bytes).context("custody served pools are invalid")?;
+        anyhow::ensure!(
+            file.schema == SERVED_POOLS_SCHEMA_V2,
+            "custody served pools have an unknown schema"
+        );
+        anyhow::ensure!(
+            file.entries.len() <= crate::custody_release_limits::CUSTODY_NODE_SETTINGS.max_pools,
+            "custody served pools exceed their entry limit"
+        );
+        anyhow::ensure!(
+            file.entries
+                .values()
+                .all(|entry| custody_provider::is_custody_root_path(&entry.root_path)),
+            "custody served pools contain an invalid root"
+        );
+        return Ok(!file.entries.is_empty() || !file.v1_needs_attention.is_empty());
+    }
+
+    let consent = legacy_served_pool_file_present(
+        data_dir,
+        "custody-served-consent.json",
+        SERVED_CONSENT_SCHEMA_V1,
+        MAX_READ_ONLY_SERVED_CONSENT_BYTES,
+        "custody served consent",
+    )?;
+    let pool = legacy_served_pool_file_present(
+        data_dir,
+        "custody-served-pool.json",
+        SERVED_POOL_SCHEMA_V1,
+        MAX_READ_ONLY_SERVED_POOL_BYTES,
+        "custody served pool",
+    )?;
+    Ok(consent || pool)
+}
+
+pub(crate) fn custom_custody_pool_configured(data_dir: &Path) -> anyhow::Result<bool> {
+    let installed = crate::custody_pool_setup::pool_installed(data_dir)?;
+    let served = served_custody_pool_configured_read_only(data_dir)?;
+    let known = crate::custody_pool_resolver::known_pools(data_dir)?;
+    Ok(installed || served || !known.is_empty())
+}
+
+/// Pin a deployment's default pool only for a Home with no custom pool.
+///
+/// `add_known_pool` resolves the address's `pool_did`, fetches the pool's
+/// signed descriptor, verifies that the descriptor names the same pool, and
+/// retains its signed member routes. This function supplies no WCI-specific
+/// identity or endpoint; a custom pool and a future deployment use the same
+/// path.
+#[allow(
+    dead_code,
+    reason = "reserved for an authenticated admin setup flow; catalog reads cannot call it"
+)]
+pub(crate) async fn ensure_default_custody_pool(
+    _write: &crate::custody_consent::CustodyWriteGuard,
+    data_dir: &Path,
+    registry: std::sync::Arc<elastos_runtime::provider::ProviderRegistry>,
+    discovered_default: Option<&str>,
+    now: u64,
+) -> anyhow::Result<bool> {
+    if !crate::protected_content_runtime::protected_content_enabled(data_dir) {
+        return Ok(false);
+    }
+    let Some(address) = custody_pool_auto_pin_candidate(
+        custom_custody_pool_configured(data_dir)?,
+        discovered_default,
+    ) else {
+        return Ok(false);
+    };
+    crate::custody_pool_descriptor::parse_pool_address(address)
+        .context("the default custody pool address is invalid")?;
+
+    // Recheck while the caller's authorized custody write stays serialized
+    // with every other pool change.
+    if custom_custody_pool_configured(data_dir)? {
+        return Ok(false);
+    }
+    crate::custody_pool_resolver::add_known_pool(_write, data_dir, registry, address, now).await?;
+    Ok(true)
+}
+
 /// Doc-backed shape rule for private chain endpoints (see the chain-provider
 /// capsule's admission checks): https, or http against loopback only, and no
 /// credentials in the URL.
@@ -2750,6 +2904,20 @@ pub(crate) mod tests {
 
         assert!(!ensure_default_chain_provider_config(&data_dir).unwrap());
         assert!(!data_dir.join("protected-content").exists());
+    }
+
+    #[test]
+    fn default_pool_auto_pin_is_generic_and_yields_to_custom_configuration() {
+        assert_eq!(
+            custody_pool_auto_pin_candidate(true, Some("elastos-pool:custom-default")),
+            None
+        );
+        assert_eq!(
+            custody_pool_auto_pin_candidate(false, Some("elastos-pool:discovered-default")),
+            Some("elastos-pool:discovered-default")
+        );
+        assert_eq!(custody_pool_auto_pin_candidate(false, None), None);
+        assert_eq!(custody_pool_auto_pin_candidate(false, Some("  ")), None);
     }
 
     #[cfg(unix)]

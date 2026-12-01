@@ -282,14 +282,64 @@ pub(crate) async fn blocking_capsule_inventory<T: Send + 'static>(
 }
 
 pub(crate) async fn capsule_is_offered_async(data_dir: &std::path::Path, name: &str) -> bool {
-    name != SERVICES_CAPSULE_ID
+    capsule_visibility_policy(data_dir, name)
         && ensure_wallet_connector_configured_async(data_dir, name)
             .await
             .is_ok()
 }
 
 pub(crate) fn capsule_is_offered(data_dir: &std::path::Path, name: &str) -> bool {
-    name != SERVICES_CAPSULE_ID && ensure_wallet_connector_configured(data_dir, name).is_ok()
+    capsule_visibility_policy(data_dir, name)
+        && ensure_wallet_connector_configured(data_dir, name).is_ok()
+}
+
+fn capsule_visibility_policy(data_dir: &std::path::Path, name: &str) -> bool {
+    if name == SERVICES_CAPSULE_ID {
+        return false;
+    }
+    if name != CUSTODY_CAPSULE_ID {
+        return true;
+    }
+    let wci_operated = crate::host_trust::host_trusted(data_dir);
+    let pool_installed = match crate::custody_pool_setup::pool_installed(data_dir) {
+        Ok(installed) => installed,
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "Custody installation state is unreadable; keeping Custody visible"
+            );
+            return true;
+        }
+    };
+    let pool_served =
+        match crate::protected_content_config::served_custody_pool_configured_read_only(data_dir) {
+            Ok(served) => served,
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "Custody served-pool state is unreadable; keeping Custody visible"
+                );
+                return true;
+            }
+        };
+    let operator_enabled = std::env::var("ELASTOS_CUSTODY_UI")
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "enabled"
+            )
+        });
+    custody_capsule_visible(wci_operated, pool_installed, pool_served, operator_enabled)
+}
+
+fn custody_capsule_visible(
+    wci_operated: bool,
+    pool_installed: bool,
+    pool_served: bool,
+    operator_enabled: bool,
+) -> bool {
+    wci_operated || pool_installed || pool_served || operator_enabled
 }
 pub(super) use gateway_wallet_adapter::RuntimeWalletAdapter;
 
@@ -333,32 +383,36 @@ const CREATOR_CHANNELS_SOURCE_ENV: &str = "ELASTOS_CREATOR_CHANNELS_SOURCE";
 /// Named for what it is rather than for the first question asked of it or for
 /// whoever runs it today: the channel list is one query at this endpoint, and
 /// anything else this Runtime later reads about chain state is the same
-/// address. Each such use keeps its OWN approval -- one endpoint is not one
-/// consent.
+/// address. Creator and Marketplace share its read-only public-directory
+/// grant; wallet, signing and write authority stay separate.
 ///
 /// It indexes ONE chain, so a Home minting somewhere else must point this at
 /// that chain's index; the default is the one this deployment settles on.
 const ONCHAIN_GRAPHQL_URL_ENV: &str = "ELASTOS_ONCHAIN_GRAPHQL_URL";
 const ONCHAIN_GRAPHQL_DEFAULT_URL: &str = "https://base.ela.city/api/2.0/graphql";
 const CREATOR_CHANNELS_HTTP_APPROVED_ENV: &str = "ELASTOS_CREATOR_CHANNELS_HTTP_APPROVED";
-const CREATOR_CHANNELS_POLICY_SCHEMA: &str = "elastos.creator.channel-directory-policy/v1";
-const CREATOR_CHANNELS_POLICY_ROOT: &str = "localhost://Local/Shared/System/Creator";
-const CREATOR_CHANNELS_POLICY_FILE: &str = "channel-directory-policy.json";
+const PUBLIC_DIRECTORY_POLICY_SCHEMA: &str = "elastos.public-directory-policy/v1";
+const PUBLIC_DIRECTORY_POLICY_ROOT: &str = "localhost://Local/Shared/System/Catalog";
+const PUBLIC_DIRECTORY_POLICY_FILE: &str = "public-directory-policy.json";
+const CREATOR_CHANNELS_LEGACY_POLICY_SCHEMA: &str = "elastos.creator.channel-directory-policy/v1";
+const CREATOR_CHANNELS_LEGACY_POLICY_ROOT: &str = "localhost://Local/Shared/System/Creator";
+const CREATOR_CHANNELS_LEGACY_POLICY_FILE: &str = "channel-directory-policy.json";
 const CREATOR_CHANNELS_HTTP_REQUEST_ID: &str = "creator-channels";
 const CREATOR_CHANNELS_HTTP_APPROVE_ACTION_ID: &str =
     "creator-channels-http-approve:onchain-graphql";
 const CREATOR_CHANNELS_HTTP_DENY_ACTION_PREFIX: &str = "creator-channels-http-deny:";
 
 // The Marketplace reads the same index the Creator's picker reads, to list
-// the channels that publish protected items. Its approval is separate from the
-// Creator's, for the reason that comment states: one endpoint is not one
-// consent, and approving a picker in one app must not quietly enable another.
+// the channels that publish protected items. Either surface may request the
+// shared read-only directory grant; their requests and audit streams remain
+// distinct.
 const MARKETPLACE_DIRECTORY_CACHE_TTL_SECS: u64 = 5 * 60;
 const MARKETPLACE_DIRECTORY_SOURCE_ENV: &str = "ELASTOS_MARKETPLACE_DIRECTORY_SOURCE";
 const MARKETPLACE_DIRECTORY_HTTP_APPROVED_ENV: &str = "ELASTOS_MARKETPLACE_DIRECTORY_HTTP_APPROVED";
-const MARKETPLACE_DIRECTORY_POLICY_SCHEMA: &str = "elastos.marketplace.directory-policy/v1";
-const MARKETPLACE_DIRECTORY_POLICY_ROOT: &str = "localhost://Local/Shared/System/Marketplace";
-const MARKETPLACE_DIRECTORY_POLICY_FILE: &str = "market-directory-policy.json";
+const MARKETPLACE_DIRECTORY_LEGACY_POLICY_SCHEMA: &str = "elastos.marketplace.directory-policy/v1";
+const MARKETPLACE_DIRECTORY_LEGACY_POLICY_ROOT: &str =
+    "localhost://Local/Shared/System/Marketplace";
+const MARKETPLACE_DIRECTORY_LEGACY_POLICY_FILE: &str = "market-directory-policy.json";
 const MARKETPLACE_DIRECTORY_HTTP_REQUEST_ID: &str = "marketplace-directory";
 const MARKETPLACE_DIRECTORY_HTTP_APPROVE_ACTION_ID: &str =
     "marketplace-directory-http-approve:onchain-graphql";
@@ -1911,6 +1965,86 @@ fn home_error_response(err: anyhow::Error) -> Response {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod buyer_gateway_policy_tests {
+    use super::*;
+
+    struct CustodyUiEnvRestore(Option<std::ffi::OsString>);
+
+    impl CustodyUiEnvRestore {
+        fn clear() -> Self {
+            let previous = std::env::var_os("ELASTOS_CUSTODY_UI");
+            std::env::remove_var("ELASTOS_CUSTODY_UI");
+            Self(previous)
+        }
+    }
+
+    impl Drop for CustodyUiEnvRestore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                std::env::set_var("ELASTOS_CUSTODY_UI", previous);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custody_capsule_visibility_matches_home_ownership() {
+        let _custody_ui = CustodyUiEnvRestore::clear();
+        assert!(!custody_capsule_visible(false, false, false, false));
+        assert!(custody_capsule_visible(true, false, false, false));
+        assert!(custody_capsule_visible(false, true, false, false));
+        assert!(custody_capsule_visible(false, false, true, false));
+        assert!(custody_capsule_visible(false, false, false, true));
+
+        let data_dir = tempfile::tempdir().unwrap();
+        assert!(!capsule_is_offered(data_dir.path(), "custody"));
+        for capsule in ["creator", "elacity-player", "elacity-reader"] {
+            assert!(capsule_is_offered(data_dir.path(), capsule));
+        }
+
+        let corrupt = tempfile::tempdir().unwrap();
+        let protected = corrupt.path().join("protected-content");
+        std::fs::create_dir(&protected).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let served = protected.join(crate::custody_consent::SERVED_POOLS_FILE);
+        std::fs::write(&served, b"{not-json").unwrap();
+        std::fs::set_permissions(&served, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            capsule_is_offered(corrupt.path(), "custody"),
+            "corrupt custody state must keep Custody visible for repair"
+        );
+
+        let legacy_grants = tempfile::tempdir().unwrap();
+        let protected = legacy_grants.path().join("protected-content");
+        std::fs::create_dir(&protected).unwrap();
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let served = protected.join(crate::custody_consent::SERVED_POOLS_FILE);
+        std::fs::write(
+            &served,
+            br#"{"schema":"elastos.protected-content.custody-served-pools/v2","entries":{},"replica_grant_owners":["did:example:legacy-owner"]}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&served, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = std::fs::read(&served).unwrap();
+        assert!(!capsule_is_offered(legacy_grants.path(), "custody"));
+        assert_eq!(
+            std::fs::read(&served).unwrap(),
+            before,
+            "a visibility read must not migrate legacy replica grants"
+        );
+
+        let unreadable = tempfile::tempdir().unwrap();
+        let data_file = unreadable.path().join("data-file");
+        std::fs::write(&data_file, b"not a data directory").unwrap();
+        assert!(
+            capsule_is_offered(&data_file, "custody"),
+            "unreadable installation state must keep Custody visible for repair"
+        );
+    }
+}
 
 #[cfg(test)]
 #[path = "gateway_browser_tests.rs"]
