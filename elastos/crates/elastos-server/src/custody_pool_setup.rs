@@ -5210,6 +5210,13 @@ pub(crate) mod tests {
         let home =
             crate::operator_control::tests::start_custody_test_node(87, &own_sk.verifying_key())
                 .await;
+        crate::host_trust::write_host_trust(
+            &home.data_dir,
+            crate::host_trust::HostTrustModeV1::WciOperated,
+            Some(1 << 40),
+        )
+        .unwrap();
+        crate::host_trust::seed_for_test(&home.data_dir, true);
         write_included_node(&home.data_dir, "Home", "Paris");
         create_signing_key(&home.data_dir).unwrap();
         let cards = [
