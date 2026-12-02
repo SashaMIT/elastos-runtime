@@ -568,10 +568,13 @@ def refuse_large_files(root):
 def gates(root, paths, lease):
     refuse_large_files(root)
     run(["git", "diff", "--check", "origin/develop...HEAD"], root)
-    # The CI test-behaviour suite (about a minute); its last lines name failures.
-    run(["./scripts/test-behaviour.sh"], root)
-    # The CI source-gate checks, from the same list CI runs.
+    # Run the fast source-gate proofs before the multi-minute behaviour suite.
     run(["./scripts/test-source-gate.sh"], root)
+    # Fail fast on the first broken behaviour file locally unless caller sets ELASTOS_TEST_BAIL=0.
+    behaviour = ["./scripts/test-behaviour.sh"]
+    if os.environ.get("ELASTOS_TEST_BAIL") != "0":
+        behaviour.append("--bail")
+    run(behaviour, root)
     workspaces = touched_workspaces(root, paths, lease)
     formats = {root / "elastos", root / "capsules/chain-provider", *workspaces}
     for workspace in sorted(formats):
