@@ -121,3 +121,35 @@ test("behaviour inputs install the locked WalletConnect graph for a clean checko
   ]);
   assert.equal(readFileSync(join(prefix,"package-lock.json"),"utf8"),readFileSync(new URL("./walletconnect/package-lock.json",import.meta.url),"utf8"));
 });
+
+test("behaviour sharding partitions the full suite with zero duplicates or omissions", () => {
+  const list = args => {
+    const result = spawnSync("bash", [script, "--list", ...args], { encoding: "utf8", timeout: 10_000 });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim().split("\n").filter(Boolean);
+  };
+  const full = list([]);
+  assert.ok(full.length > 50, `expected full behaviour list, got ${full.length}`);
+  assert.ok(full.includes("scripts/release-publish.test.mjs"), "outlier file is present");
+
+  for (const total of [1, 2, 3, 4]) {
+    const seen = [];
+    for (let index = 1; index <= total; index++) {
+      const part = list([`--shard=${index}/${total}`]);
+      assert.ok(part.length > 0, `shard ${index}/${total} must be non-empty`);
+      if (total >= 3 && index === 1) {
+        assert.deepEqual(part, ["scripts/release-publish.test.mjs"]);
+      }
+      seen.push(...part);
+    }
+    assert.equal(new Set(seen).size, seen.length, `shards for N=${total} must be disjoint`);
+    assert.deepEqual([...seen].sort(), [...full].sort(), `shards for N=${total} must equal full suite`);
+  }
+});
+
+test("behaviour sharding rejects malformed or out-of-range shard arguments", () => {
+  for (const bad of ["--shard=0/4", "--shard=5/4", "--shard=abc", "--shard=1/0", "--unknown"]) {
+    const result = spawnSync("bash", [script, "--list", bad], { encoding: "utf8", timeout: 10_000 });
+    assert.notEqual(result.status, 0, `expected failure for ${bad}`);
+  }
+});

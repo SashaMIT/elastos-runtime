@@ -23,10 +23,11 @@ function suite(t, name, timeout = 10_000, overrides = {}, extraEnv = {}) {
     cpSync(join(scripts, file), join(root, "scripts", file));
   }
   const script = readFileSync(join(root, "scripts/test-behaviour.sh"), "utf8");
-  const paths = script.split("\n").find(line => line.startsWith("exec ")).split(" ");
-  const start = paths.indexOf("elastos/esp/projections.test.mjs");
-  assert.ok(start > 0, "the suite supplies its explicit file list");
-  for (const pattern of paths.slice(start)) {
+  const match = script.match(/all_files=\(([\s\S]*?)\)/);
+  assert.ok(match, "the suite supplies its explicit file list");
+  const paths = match[1].trim().split(/\s+/);
+  assert.equal(paths[0], "elastos/esp/projections.test.mjs", "the suite supplies its explicit file list");
+  for (const pattern of paths) {
     const file = join(root, pattern.replaceAll("*", "fixture"));
     mkdirSync(dirname(file), { recursive: true });
     cpSync(join(fixtures, overrides[pattern] ?? (pattern === "scripts/*.test.mjs" ? name : "pass.mjs")), file);
