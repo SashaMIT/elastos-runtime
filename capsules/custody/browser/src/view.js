@@ -12,7 +12,6 @@ import {
   FIX_CHECKS_LINE,
   HEALTH_CHECKING_LINE,
   HEALTH_FAILED_LINE,
-  HOLDS_CUSTODY_LINE,
   INSTALL_FAILED_LINE,
   KEY_MISSING_LINE,
   KNOWN_POOLS_LINE,
@@ -64,7 +63,7 @@ import {
 } from "./model.js?v=custody-20261113e";
 
 const TERM_ENDING_DAYS = 30;
-const ONE_POOL_LINE = "Content you published is bound to this pool’s nodes, so a second pool would leave it without keys. Replacing a pool comes in a later version.";
+const ONE_POOL_LINE = "Content you published is bound to this pool’s nodes. Each pool keeps its own key shares.";
 const RULE_CHECKS = ["members", "keys", "homes", "run_by", "location", "this_home", "roles", "copies"];
 const RUN_BY_HELP = "Who runs this machine. Each node should be run by someone different.";
 const LOCATION_HELP = "Where this machine runs. Each node should be in a different place.";
@@ -80,7 +79,8 @@ const FOUND_STATUS_LINES = Object.freeze({
   unreachable: "Not reachable right now",
   needs_update: NEEDS_UPDATE_LINE,
 });
-const OFFER_SWITCH_LABEL = "Offer custody to my contacts";
+const OFFER_SWITCH_ON = "Turn off pool hosting";
+const OFFER_SWITCH_OFF = "Allow pool hosting";
 const OFFER_PRIVACY_LINE = "Your contacts can see that this Home offers custody, with its Run by, Location and roles.";
 const MESSAGES_OFF_LINE = "Custody messages are off. Contacts cannot send this Home requests until you enable them.";
 
@@ -165,10 +165,41 @@ export function createView(state) {
       || `Share ${share}`;
   }
 
-  // Every Pools screen ends with the pools this Home uses (Plan B T4.3).
+  // Every Pools screen ends with served and known pools in separate cards.
   function poolsMarkup() {
     const main = ownPoolMarkup();
-    return state.summary ? `${main}${knownPoolsMarkup()}` : main;
+    if (!state.summary) {
+      return main;
+    }
+    return `${main}${servedPoolsOverviewMarkup()}${knownPoolsMarkup()}`;
+  }
+
+  function summaryBadge() {
+    if (!state.summary || typeof state.summary !== "object" || Array.isArray(state.summary)) {
+      return { text: "Loading", tone: "pending", servingCount: 0 };
+    }
+    const summary = state.summary;
+    const servings = arrayValue(summary.serving);
+    const servingCount = servings.length;
+    if (summary.pool_installed === true) {
+      if (servingCount > 0) {
+        const word = servingCount === 1 ? "pool" : "pools";
+        return { text: `Serving ${servingCount} ${word}`, tone: "ok", servingCount };
+      }
+      if (homeNeedsRestart()) {
+        return { text: "Needs setup", tone: "pending", servingCount };
+      }
+      return { text: "Ready", tone: "ok", servingCount };
+    }
+    const key = summary.signing_key?.present === true;
+    const chain = summary.chain?.ready === true;
+    if (!key || !chain) {
+      return { text: "Needs setup", tone: "pending", servingCount };
+    }
+    if (state.step === "sign") {
+      return { text: "Signing", tone: "pending", servingCount };
+    }
+    return { text: "Needs setup", tone: "pending", servingCount };
   }
 
   function ownPoolMarkup() {
@@ -259,22 +290,24 @@ export function createView(state) {
     const chain = objectValue(summary.chain);
     const keyReady = key.present === true;
     const chainReady = chain.ready === true;
+    const issuerReady = Boolean(readText(summary.runtime_issuer));
     const help = !keyReady ? KEY_MISSING_LINE : (!chainReady ? CHAIN_MISSING_LINE : "");
+    const statusAvatar = (letter, presence) => `<span class="cp-avatar" aria-hidden="true" data-presence="${escapeHtml(presence)}"><span class="cp-avatar-mark">${escapeHtml(letter)}</span></span>`;
     const keyRow = keyReady
-      ? `<div class="cp-row"><div><p class="cp-prep-title">Pool signing key ${chipMarkup("Ready", "ok")}</p><p class="cp-prep-line">Kept on this Home only. Losing it blocks renewing the pool later.</p>${key.fingerprint ? `<p class="cp-prep-value">${fingerprintFieldMarkup(key.fingerprint, key.fingerprint_full, "pool signing key fingerprint")}</p>` : ""}</div><div></div></div>`
-      : `<div class="cp-row"><div><p class="cp-prep-title">Pool signing key ${chipMarkup("Not created", "pending")}</p><p class="cp-prep-line">Signs your pool. It is kept on this Home only.</p></div><button class="cp-btn" type="button" data-action="create-key"${state.keyBusy ? " disabled" : ""}>Create pool signing key</button></div>`;
+      ? `<div class="cp-row">${statusAvatar("K", "online")}<div><p class="cp-prep-title">Pool signing key ${chipMarkup("Ready", "ok")}</p><p class="cp-prep-line">Kept on this Home only. Losing it blocks renewing the pool later.</p>${key.fingerprint ? `<p class="cp-prep-value">${fingerprintFieldMarkup(key.fingerprint, key.fingerprint_full, "pool signing key fingerprint")}</p>` : ""}</div><div></div></div>`
+      : `<div class="cp-row">${statusAvatar("K", "refused")}<div><p class="cp-prep-title">Pool signing key ${chipMarkup("Not created", "pending")}</p><p class="cp-prep-line">Signs your pool. It is kept on this Home only.</p></div><button class="cp-btn cp-btn-primary" type="button" data-action="create-key"${state.keyBusy ? " disabled" : ""}>Create pool signing key</button></div>`;
     const chainRow = chainReady
-      ? `<div class="cp-row"><div><p class="cp-prep-title">Chain network ${chipMarkup(readText(chain.network) || "Base", "ok")}</p><p class="cp-prep-line">${escapeHtml(`${Number(chain.proof_sources) || 0} proof sources.`)}</p></div><div></div></div>`
-      : `<div class="cp-row"><div><p class="cp-prep-title">Chain network ${chipMarkup("Not set up", "pending")}</p><p class="cp-prep-line">${escapeHtml(CHAIN_MISSING_LINE)}</p></div><div></div></div>`;
+      ? `<div class="cp-row">${statusAvatar("B", "online")}<div><p class="cp-prep-title">Chain network ${chipMarkup(readText(chain.network) || "Base", "ok")}</p><p class="cp-prep-line">${escapeHtml(`${Number(chain.proof_sources) || 0} proof sources.`)}</p></div><div></div></div>`
+      : `<div class="cp-row">${statusAvatar("B", "refused")}<div><p class="cp-prep-title">Chain network ${chipMarkup("Not set up", "pending")}</p><p class="cp-prep-line">${escapeHtml(CHAIN_MISSING_LINE)}</p></div><div></div></div>`;
+    const issuerRow = `<div class="cp-row">${statusAvatar("I", issuerReady ? "online" : "refused")}<div><p class="cp-prep-title">Runtime issuer</p><p class="cp-prep-line">Node operators enter this when they set up a node for your pool.</p><p class="cp-prep-value">${keyFieldMarkup(summary.runtime_issuer, "Runtime issuer")}</p></div><div></div></div>`;
     return `${bannerMarkup(state.notice)}
       ${stepperMarkup("prepare", { subs: stepSubs(summary) })}
-      <p class="cp-desc cp-lead">${escapeHtml(`Your pool is ${slotCount(threshold)} Homes that each keep one share of your content’s key. Any ${threshold.required} can open it for a buyer.`)}</p>
       <div class="cp-list cp-prep">
-        <div class="cp-row"><div><p class="cp-prep-title">Runtime issuer</p><p class="cp-prep-line">Node operators enter this when they set up a node for your pool.</p><p class="cp-prep-value">${keyFieldMarkup(summary.runtime_issuer, "Runtime issuer")}</p></div><div></div></div>
         ${keyRow}
         ${chainRow}
+        ${issuerRow}
       </div>
-      <div class="cp-footer">${help ? `<p class="cp-help">${escapeHtml(help)}</p>` : ""}<button class="cp-btn" type="button" data-action="go" data-step="nodes"${prepareReady() ? "" : " disabled"}>Add nodes</button></div>`;
+      <div class="cp-footer cp-footer-bar">${help ? `<p class="cp-help">${escapeHtml(help)}</p>` : `<p class="cp-help">${escapeHtml(`Pool requires ${slotCount(threshold)} independent Homes; any ${threshold.required} open content.`)}</p>`}<button class="cp-btn${prepareReady() ? " cp-btn-primary" : ""}" type="button" data-action="go" data-step="nodes"${prepareReady() ? "" : " disabled"}>Add nodes</button></div>`;
   }
 
   // Before install a slot is a node: the signed epoch numbers shares by node
@@ -723,10 +756,44 @@ export function createView(state) {
         <button class="cp-btn" type="button" data-action="verify"${state.verifying ? " disabled" : ""}>Verify again</button>
         ${state.verify?.ok === true ? '<p class="cp-help" role="status">Checked just now. The installed pool passed the Runtime check.</p>' : ""}</section>`;
     return `${bannerMarkup(banner)}
-      <div class="cp-grid-side">
-        <div class="cp-stack">${memberList}${noticesMarkup(summary)}<p class="cp-note">${escapeHtml(ONE_POOL_LINE)}</p></div>
-        <aside class="cp-stack">${epoch}${details}</aside>
+      <div class="cp-stack">
+        ${memberList}
+        ${(epoch || details) ? `<div class="cp-meta-grid">${epoch}${details}</div>` : ""}
+        ${noticesMarkup(summary)}
+        <p class="cp-note">${escapeHtml(ONE_POOL_LINE)}</p>
       </div>`;
+  }
+
+  // Read-only list of pools this Home serves, on the Pools tab.
+  function servedPoolsOverviewMarkup() {
+    const summary = objectValue(state.summary);
+    const servings = arrayValue(summary.serving).map(readServing).filter(Boolean);
+    if (!servings.length) {
+      if (state.servedPools?.failed === true) {
+        return `<section class="cp-card cp-card-raised" aria-labelledby="served-pools-title">
+            <h2 class="cp-section-title" id="served-pools-title">Pools this Home serves</h2>
+            <p class="cp-help" data-tone="danger">The served pools could not be read.</p>
+          </section>`;
+      }
+      return "";
+    }
+    const rows = servings.map((serving) => {
+      const status = servingStatus(serving);
+      const name = serving.ownerName
+        ? escapeHtml(serving.ownerName)
+        : (serving.ownerDid ? `<code>${escapeHtml(middleTruncate(serving.ownerDid, 12, 8))}</code>` : "Another Home");
+      const chips = [
+        chipMarkup(status.word, status.tone),
+        serving.runBy ? chipMarkup(`Run by ${serving.runBy}`) : "",
+        serving.location ? chipMarkup(serving.location) : "",
+      ].join("");
+      return `<div class="cp-row" role="listitem"><div><h4 class="cp-row-title">${name}</h4><div class="cp-row-meta">${chips}</div></div></div>`;
+    }).join("");
+    return `<section class="cp-card cp-card-raised" aria-labelledby="served-pools-title">
+        <h2 class="cp-section-title" id="served-pools-title">Pools this Home serves</h2>
+        <p class="cp-desc">Open the Nodes tab to manage hosting, offers, and stop serving.</p>
+        <div class="cp-list" role="list">${rows}</div>
+      </section>`;
   }
 
   // The pools this Home uses to buy and play, and Add a pool.
@@ -752,11 +819,10 @@ export function createView(state) {
     const error = add.error ? `<p class="cp-help" data-tone="danger" role="alert">${escapeHtml(add.error)}</p>` : "";
     const added = add.added ? `<p class="cp-help" role="status">${escapeHtml(add.added)}</p>` : "";
     return `<section class="cp-card cp-card-raised" aria-labelledby="known-pools-title">
-        <h2 class="cp-section-title" id="known-pools-title">Pools this Home uses</h2>
+        <h2 class="cp-section-title" id="known-pools-title">Pools this Home uses for content</h2>
         <p class="cp-desc">${escapeHtml(KNOWN_POOLS_LINE)}</p>
         ${list}
-        <div class="cp-field"><label for="pool-address">Pool address</label><input class="cp-input" id="pool-address" type="text" autocomplete="off" spellcheck="false" data-field="pool-address" data-focus="pool-address" value="${escapeHtml(readText(add.address))}"${add.error ? ' aria-invalid="true"' : ""}${busy}></div>
-        <div><button class="cp-btn" type="button" data-action="add-pool"${busy}>Add a pool</button></div>
+        <div class="cp-field cp-inline-field"><label for="pool-address">Pool address</label><input class="cp-input" id="pool-address" type="text" autocomplete="off" spellcheck="false" data-field="pool-address" data-focus="pool-address" value="${escapeHtml(readText(add.address))}"${add.error ? ' aria-invalid="true"' : ""}${busy}><button class="cp-btn" type="button" data-action="add-pool"${busy}>Add a pool</button></div>
         ${error}${added}
       </section>`;
   }
@@ -934,12 +1000,10 @@ export function createView(state) {
     if (!view) {
       return unread ? card(unread) : "";
     }
-    // Holding a custody state keeps the offer off; one already on may go off.
-    const blocked = view.holdsCustody && !view.enabled;
     const busy = offer.busy === true;
-    const switchOff = blocked || busy ? " disabled" : "";
+    const switchOff = busy ? " disabled" : "";
     // The fields show what contacts see while the offer is on.
-    const fieldsOff = view.enabled || blocked || busy ? " disabled" : "";
+    const fieldsOff = view.enabled || busy ? " disabled" : "";
     const runBy = String(offer.runBy ?? "");
     const location = String(offer.location ?? "");
     // Mark the field whose label breaks the rule; a Runtime refusal of labels
@@ -950,14 +1014,13 @@ export function createView(state) {
     const field = (id, label, key, value, help, bad) => `<div class="cp-field"><label for="${id}">${escapeHtml(label)}</label><input class="cp-input" id="${id}" type="text" autocomplete="off" data-field="${key}" data-focus="${id}" aria-describedby="${id}-help" value="${escapeHtml(value)}"${bad || bothBad ? ' aria-invalid="true"' : ""}${fieldsOff}><p class="cp-help" id="${id}-help">${escapeHtml(help)}</p></div>`;
     const roles = rolesText(view.provides);
     // A Home that cannot offer has no use for custody messages.
-    const messages = view.messagesEnabled || blocked
+    const messages = view.messagesEnabled
       ? ""
       : `<div class="cp-stack cp-offer-messages"><p class="cp-help" data-tone="pending">${escapeHtml(MESSAGES_OFF_LINE)}</p><div><button class="cp-btn cp-btn-sm" type="button" data-action="offer-messages"${busy ? " disabled" : ""}>Enable custody messages</button></div></div>`;
-    return card(`<div><button class="cp-switch" type="button" role="switch" aria-checked="${view.enabled}" aria-describedby="offer-privacy" data-action="offer-switch" data-focus="offer-switch"${switchOff}><span class="cp-switch-label">${escapeHtml(OFFER_SWITCH_LABEL)}</span><span class="cp-switch-track" aria-hidden="true"></span></button>
+    const switchLabel = view.enabled ? OFFER_SWITCH_ON : OFFER_SWITCH_OFF;
+    return card(`<div><button class="cp-switch" type="button" role="switch" aria-checked="${view.enabled}" aria-describedby="offer-privacy" data-action="offer-switch" data-focus="offer-switch"${switchOff}><span class="cp-switch-label">${escapeHtml(switchLabel)}</span><span class="cp-switch-track" aria-hidden="true"></span></button>
         <p class="cp-help" id="offer-privacy">${escapeHtml(OFFER_PRIVACY_LINE)}</p></div>
-        ${blocked ? `<p class="cp-note">${escapeHtml(HOLDS_CUSTODY_LINE)}</p>` : ""}
-        ${field("offer-run-by", "Run by", "offer_run_by", runBy, RUN_BY_HELP, runByBad)}
-        ${field("offer-location", "Location", "offer_location", location, LOCATION_HELP, locationBad)}
+        <div class="cp-form-grid">${field("offer-run-by", "Run by", "offer_run_by", runBy, RUN_BY_HELP, runByBad)}${field("offer-location", "Location", "offer_location", location, LOCATION_HELP, locationBad)}</div>
         ${roles ? `<div class="cp-field"><span class="cp-field-label">Roles</span><p class="cp-rule">${escapeHtml(roles)}</p></div>` : ""}
         ${offer.invalid ? problem({ line: REFUSAL_LINES.bad_labels }) : ""}
         ${problem(offer.notice)}
@@ -980,5 +1043,6 @@ export function createView(state) {
     shareName,
     poolsMarkup,
     hostingMarkup,
+    summaryBadge,
   };
 }

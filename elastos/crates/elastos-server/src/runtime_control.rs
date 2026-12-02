@@ -713,7 +713,7 @@ fn write_private_runtime_coords_atomically(
     write_result
 }
 
-fn read_private_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
+pub(crate) fn read_private_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
     use std::io::Read as _;
 
     let metadata = std::fs::symlink_metadata(path).ok()?;

@@ -38,12 +38,26 @@ async fn export_full_recovery_bundle_response(
     authority: &TestPasskeyAuthority,
     principal: &crate::auth::PrincipalRecord,
 ) -> Response {
-    let intent = json!({
+    export_full_recovery_with_name(app, data_dir, authority, principal, None, None).await
+}
+
+async fn export_full_recovery_with_name(
+    app: &axum::Router,
+    data_dir: &std::path::Path,
+    authority: &TestPasskeyAuthority,
+    principal: &crate::auth::PrincipalRecord,
+    approved_name: Option<&str>,
+    submitted_name: Option<&str>,
+) -> Response {
+    let mut intent = json!({
         "principal_id": authority.principal_id,
         "localhost_root": principal.localhost_root,
         "label": "Recovery test",
         "download_password": null,
     });
+    if let Some(name) = approved_name {
+        intent["profile_display_name"] = json!(name);
+    }
     let step_up = step_up_token_for_app_context(
         data_dir,
         SYSTEM_CAPSULE_ID,
@@ -51,7 +65,14 @@ async fn export_full_recovery_bundle_response(
         "auth.full-recovery-bundle.export",
         &intent,
     );
-    let mut request = intent.clone();
+    let mut request = intent;
+    request
+        .as_object_mut()
+        .unwrap()
+        .remove("profile_display_name");
+    if let Some(name) = submitted_name {
+        request["profile_display_name"] = json!(name);
+    }
     request["schema"] = json!("elastos.full-recovery-bundle.export.request/v1");
     request["step_up_token"] = json!(step_up);
     app.clone()
@@ -66,6 +87,56 @@ async fn export_full_recovery_bundle_response(
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn full_recovery_export_binds_optional_profile_and_exports_that_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    let principal =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
+            .unwrap();
+    elastos_identity::load_or_create_did(dir.path()).unwrap();
+    let app = gateway_router(wallet_test_state(dir.path()).await);
+    for (approved, submitted) in [
+        (None, Some("Alex")),
+        (Some("Alex"), None),
+        (Some("Alex"), Some("Other")),
+        (Some(" "), Some(" ")),
+    ] {
+        let response = export_full_recovery_with_name(
+            &app,
+            dir.path(),
+            &authority,
+            &principal,
+            approved,
+            submitted,
+        )
+        .await;
+        assert!(response.status().is_client_error());
+        assert!(crate::auth::load_principal_root_protection(
+            dir.path(),
+            &principal.principal_id,
+            &principal.localhost_root
+        )
+        .unwrap()
+        .is_none());
+    }
+    for name in [Some("Alex"), None, Some("Other")] {
+        let response =
+            export_full_recovery_with_name(&app, dir.path(), &authority, &principal, name, name)
+                .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let bundle: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            bundle["people_identity"]["profile_authority_bundle"]["signed_profile"]["payload"]
+                ["display_name"],
+            "Alex"
+        );
+    }
 }
 
 async fn create_and_export_raw_full_recovery_bundle(
@@ -386,8 +457,41 @@ impl Provider for RejectingFullRecoveryWalletProvider {
     }
 }
 
+async fn post_full_recovery_bundle_import(
+    app: &axum::Router,
+    data_dir: &std::path::Path,
+    token: &str,
+    body_json: Value,
+    terminal_retry_token: Option<&str>,
+) -> Response {
+    let body_bytes = body_json.to_string();
+    let intent =
+        crate::api::auth_gateway::full_recovery_bundle_import_intent(body_bytes.as_bytes());
+    let step_up = step_up_token_for_app_context(
+        data_dir,
+        SYSTEM_CAPSULE_ID,
+        token,
+        "auth.full-recovery-bundle.import",
+        &intent,
+    );
+    let mut request = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri("/api/auth/recovery/full-import")
+        .header("x-elastos-home-token", token)
+        .header("x-elastos-step-up-token", step_up)
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(terminal_retry_token) = terminal_retry_token {
+        request = request.header("x-elastos-recovery-terminal", terminal_retry_token);
+    }
+    app.clone()
+        .oneshot(request.body(Body::from(body_bytes)).unwrap())
+        .await
+        .unwrap()
+}
+
 async fn import_raw_full_recovery_bundle(
     app: &axum::Router,
+    data_dir: &std::path::Path,
     token: &str,
     principal_id: &str,
     localhost_root: &str,
@@ -396,6 +500,7 @@ async fn import_raw_full_recovery_bundle(
 ) -> (StatusCode, Value) {
     import_raw_full_recovery_bundle_with_terminal_retry(
         app,
+        data_dir,
         token,
         principal_id,
         localhost_root,
@@ -480,6 +585,7 @@ async fn full_recovery_import_rebuilds_profile_contexts_without_restart() {
 
         let (status, body) = import_raw_full_recovery_bundle(
             &app,
+            dir.path(),
             &authority.system_token,
             &principal.principal_id,
             &principal.localhost_root,
@@ -610,8 +716,10 @@ async fn full_recovery_import_rebuilds_profile_contexts_without_restart() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn import_raw_full_recovery_bundle_with_terminal_retry(
     app: &axum::Router,
+    data_dir: &std::path::Path,
     token: &str,
     principal_id: &str,
     localhost_root: &str,
@@ -619,32 +727,20 @@ async fn import_raw_full_recovery_bundle_with_terminal_retry(
     reassign: bool,
     terminal_retry_token: Option<&str>,
 ) -> (StatusCode, Value) {
-    let mut request = test_browser_request("localhost:61180", "null")
-        .method("POST")
-        .uri("/api/auth/recovery/full-import")
-        .header("x-elastos-home-token", token)
-        .header(CONTENT_TYPE, "application/json");
-    if let Some(terminal_retry_token) = terminal_retry_token {
-        request = request.header("x-elastos-recovery-terminal", terminal_retry_token);
-    }
-    let response = app
-        .clone()
-        .oneshot(
-            request
-                .body(Body::from(
-                    json!({
-                        "schema": "elastos.full-recovery-bundle.import.request/v1",
-                        "principal_id": principal_id,
-                        "localhost_root": localhost_root,
-                        "bundle": bundle,
-                        "reassign_to_current_principal": reassign,
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = post_full_recovery_bundle_import(
+        app,
+        data_dir,
+        token,
+        json!({
+            "schema": "elastos.full-recovery-bundle.import.request/v1",
+            "principal_id": principal_id,
+            "localhost_root": localhost_root,
+            "bundle": bundle,
+            "reassign_to_current_principal": reassign,
+        }),
+        terminal_retry_token,
+    )
+    .await;
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -868,28 +964,20 @@ async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
         .unwrap();
     assert_eq!(delete.status(), StatusCode::OK);
 
-    let import = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("POST")
-                .uri("/api/auth/recovery/full-import")
-                .header("x-elastos-home-token", authority.system_token.as_str())
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "schema": "elastos.full-recovery-bundle.import.request/v1",
-                        "principal_id": authority.principal_id,
-                        "localhost_root": principal.localhost_root,
-                        "package": export_json,
-                        "password": "test password"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let import = post_full_recovery_bundle_import(
+        &app,
+        dir.path(),
+        authority.system_token.as_str(),
+        json!({
+            "schema": "elastos.full-recovery-bundle.import.request/v1",
+            "principal_id": authority.principal_id,
+            "localhost_root": principal.localhost_root,
+            "package": export_json,
+            "password": "test password"
+        }),
+        None,
+    )
+    .await;
     assert_eq!(import.status(), StatusCode::OK);
     let import_body = axum::body::to_bytes(import.into_body(), usize::MAX)
         .await
@@ -1390,39 +1478,32 @@ async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey()
         .unwrap();
     let export_json: serde_json::Value = serde_json::from_slice(&export_body).unwrap();
 
-    let replacement = passkey_authority_with_name_role(
+    let replacement = passkey_authority_with_name_role_credential(
         dir.path(),
         Some("replacement"),
-        crate::auth::RuntimePrincipalRole::Guest,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "gateway-test-replacement-passkey",
     );
     let replacement_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &replacement.proof_binding_id)
             .unwrap();
     let replacement_session_id = replacement.session_id.clone();
 
-    let import = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("POST")
-                .uri("/api/auth/recovery/full-import")
-                .header("x-elastos-home-token", replacement.system_token.as_str())
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "schema": "elastos.full-recovery-bundle.import.request/v1",
-                        "principal_id": replacement.principal_id,
-                        "localhost_root": replacement_principal.localhost_root,
-                        "package": export_json,
-                        "password": "test password",
-                        "reassign_to_current_principal": true
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let import = post_full_recovery_bundle_import(
+        &app,
+        dir.path(),
+        replacement.system_token.as_str(),
+        json!({
+            "schema": "elastos.full-recovery-bundle.import.request/v1",
+            "principal_id": replacement.principal_id,
+            "localhost_root": replacement_principal.localhost_root,
+            "package": export_json,
+            "password": "test password",
+            "reassign_to_current_principal": true
+        }),
+        None,
+    )
+    .await;
     let import_status = import.status();
     let import_body = axum::body::to_bytes(import.into_body(), usize::MAX)
         .await
@@ -1681,32 +1762,21 @@ async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
     )
     .unwrap();
 
-    let import = fresh_app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("POST")
-                .uri("/api/auth/recovery/full-import")
-                .header(
-                    "x-elastos-home-token",
-                    replacement["system_token"].as_str().unwrap(),
-                )
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "schema": "elastos.full-recovery-bundle.import.request/v1",
-                        "principal_id": replacement["principal_id"],
-                        "localhost_root": replacement_principal.localhost_root,
-                        "package": export_json,
-                        "password": "test password",
-                        "reassign_to_current_principal": true
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let import = post_full_recovery_bundle_import(
+        &fresh_app,
+        fresh_dir.path(),
+        replacement["system_token"].as_str().unwrap(),
+        json!({
+            "schema": "elastos.full-recovery-bundle.import.request/v1",
+            "principal_id": replacement["principal_id"],
+            "localhost_root": replacement_principal.localhost_root,
+            "package": export_json,
+            "password": "test password",
+            "reassign_to_current_principal": true
+        }),
+        None,
+    )
+    .await;
     let import_status = import.status();
     let import_body = axum::body::to_bytes(import.into_body(), usize::MAX)
         .await
@@ -1845,10 +1915,11 @@ async fn test_full_recovery_bundle_returns_committed_root_and_retries_wallet_res
     assert_eq!(bundle["schema"], "elastos.full-recovery-bundle/v1");
     assert_eq!(bundle["wallet_recovery_keys"].as_array().unwrap().len(), 1);
 
-    let replacement = passkey_authority_with_name_role(
+    let replacement = passkey_authority_with_name_role_credential(
         dir.path(),
         Some("replacement"),
-        crate::auth::RuntimePrincipalRole::Guest,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "gateway-test-replacement-passkey",
     );
     let replacement_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &replacement.proof_binding_id)
@@ -1856,6 +1927,7 @@ async fn test_full_recovery_bundle_returns_committed_root_and_retries_wallet_res
     let unavailable_app = gateway_router(test_state(dir.path()));
     let (status, incomplete) = import_raw_full_recovery_bundle(
         &unavailable_app,
+        dir.path(),
         &replacement.system_token,
         &replacement_principal.principal_id,
         &replacement_principal.localhost_root,
@@ -1921,6 +1993,7 @@ async fn test_full_recovery_bundle_returns_committed_root_and_retries_wallet_res
 
     let (retry_status, complete) = import_raw_full_recovery_bundle(
         &retry_app,
+        dir.path(),
         &system_token,
         incomplete["principal_id"].as_str().unwrap(),
         incomplete["localhost_root"].as_str().unwrap(),
@@ -1979,10 +2052,11 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
         &original_principal,
     )
     .await;
-    let replacement = passkey_authority_with_name_role(
+    let replacement = passkey_authority_with_name_role_credential(
         dir.path(),
         Some("replacement"),
-        crate::auth::RuntimePrincipalRole::Guest,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "gateway-test-replacement-passkey",
     );
     let replacement_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &replacement.proof_binding_id)
@@ -1996,6 +2070,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
 
     let (status, incomplete) = import_raw_full_recovery_bundle(
         &import_app,
+        dir.path(),
         &replacement.system_token,
         &replacement_principal.principal_id,
         &replacement_principal.localhost_root,
@@ -2073,6 +2148,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
             let (substitution_status, substitution_response) =
                 import_raw_full_recovery_bundle_with_terminal_retry(
                     &import_app,
+                    dir.path(),
                     system_token,
                     incomplete["principal_id"].as_str().unwrap(),
                     incomplete["localhost_root"].as_str().unwrap(),
@@ -2094,7 +2170,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
     let other_root = passkey_authority_with_name_role_credential(
         dir.path(),
         Some("other-root"),
-        crate::auth::RuntimePrincipalRole::Guest,
+        crate::auth::RuntimePrincipalRole::Admin,
         "gateway-test-other-root-passkey",
     );
     let other_root_principal =
@@ -2103,6 +2179,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
     let (other_root_status, other_root_response) =
         import_raw_full_recovery_bundle_with_terminal_retry(
             &import_app,
+            dir.path(),
             &other_root.system_token,
             &other_root_principal.principal_id,
             &other_root_principal.localhost_root,
@@ -2122,6 +2199,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
     let (reassign_retry_status, reassign_retry) =
         import_raw_full_recovery_bundle_with_terminal_retry(
             &import_app,
+            dir.path(),
             system_token,
             incomplete["principal_id"].as_str().unwrap(),
             incomplete["localhost_root"].as_str().unwrap(),
@@ -2164,6 +2242,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
     let (cross_session_status, cross_session_response) =
         import_raw_full_recovery_bundle_with_terminal_retry(
             &import_app,
+            dir.path(),
             &cross_session_token,
             incomplete["principal_id"].as_str().unwrap(),
             incomplete["localhost_root"].as_str().unwrap(),
@@ -2180,6 +2259,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
 
     let (retry_status, complete) = import_raw_full_recovery_bundle_with_terminal_retry(
         &import_app,
+        dir.path(),
         system_token,
         incomplete["principal_id"].as_str().unwrap(),
         incomplete["localhost_root"].as_str().unwrap(),
@@ -2195,6 +2275,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
 
     let (repeat_status, repeated) = import_raw_full_recovery_bundle(
         &import_app,
+        dir.path(),
         system_token,
         incomplete["principal_id"].as_str().unwrap(),
         incomplete["localhost_root"].as_str().unwrap(),
@@ -2208,6 +2289,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
 
     let (new_session_status, new_session_repeat) = import_raw_full_recovery_bundle(
         &import_app,
+        dir.path(),
         &cross_session_token,
         incomplete["principal_id"].as_str().unwrap(),
         incomplete["localhost_root"].as_str().unwrap(),
@@ -2220,6 +2302,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
 
     let (old_retry_status, _) = import_raw_full_recovery_bundle_with_terminal_retry(
         &import_app,
+        dir.path(),
         &cross_session_token,
         incomplete["principal_id"].as_str().unwrap(),
         incomplete["localhost_root"].as_str().unwrap(),
@@ -2244,6 +2327,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
     ] {
         let (status, response) = import_raw_full_recovery_bundle(
             &import_app,
+            dir.path(),
             token,
             incomplete["principal_id"].as_str().unwrap(),
             root,
@@ -2300,10 +2384,11 @@ async fn test_full_recovery_bundle_sanitizes_malformed_wallet_restore_after_reas
         &original_principal,
     )
     .await;
-    let replacement = passkey_authority_with_name_role(
+    let replacement = passkey_authority_with_name_role_credential(
         dir.path(),
         Some("replacement"),
-        crate::auth::RuntimePrincipalRole::Guest,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "gateway-test-replacement-passkey",
     );
     let replacement_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &replacement.proof_binding_id)
@@ -2316,6 +2401,7 @@ async fn test_full_recovery_bundle_sanitizes_malformed_wallet_restore_after_reas
     let malformed_app = gateway_router(malformed_state);
     let (status, response) = import_raw_full_recovery_bundle(
         &malformed_app,
+        dir.path(),
         &replacement.system_token,
         &replacement_principal.principal_id,
         &replacement_principal.localhost_root,
@@ -2380,6 +2466,7 @@ async fn test_full_recovery_repeat_import_honours_v1_completed_outcome() {
     );
     let (status, first) = import_raw_full_recovery_bundle(
         &app,
+        dir.path(),
         &owner.system_token,
         &owner_principal.principal_id,
         &owner_principal.localhost_root,
@@ -2430,6 +2517,7 @@ async fn test_full_recovery_repeat_import_honours_v1_completed_outcome() {
 
     let (status, repeated) = import_raw_full_recovery_bundle(
         &app,
+        dir.path(),
         &owner.system_token,
         &owner_principal.principal_id,
         &owner_principal.localhost_root,
@@ -2500,6 +2588,7 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
     if kit_imported_before {
         let (status, earlier) = import_raw_full_recovery_bundle(
             &app,
+            dir.path(),
             &owner.system_token,
             &owner_principal.principal_id,
             &owner_principal.localhost_root,
@@ -2577,31 +2666,20 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
     );
 
     // The new session restores the rest exactly as the sign-in screen does.
-    let import = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("POST")
-                .uri("/api/auth/recovery/full-import")
-                .header(
-                    "x-elastos-home-token",
-                    complete["system_token"].as_str().unwrap(),
-                )
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "schema": "elastos.full-recovery-bundle.import.request/v1",
-                        "principal_id": recovered.principal_id,
-                        "localhost_root": recovered.localhost_root,
-                        "bundle": bundle,
-                        "reassign_to_current_principal": true
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let import = post_full_recovery_bundle_import(
+        &app,
+        dir.path(),
+        complete["system_token"].as_str().unwrap(),
+        json!({
+            "schema": "elastos.full-recovery-bundle.import.request/v1",
+            "principal_id": recovered.principal_id,
+            "localhost_root": recovered.localhost_root,
+            "bundle": bundle,
+            "reassign_to_current_principal": true
+        }),
+        None,
+    )
+    .await;
     let import_status = import.status();
     let import: Value = serde_json::from_slice(
         &axum::body::to_bytes(import.into_body(), usize::MAX)

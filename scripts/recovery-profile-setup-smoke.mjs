@@ -61,6 +61,8 @@ const outcomes = [];
 context.renderRecoveryProfileSetup({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } });
 Object.assign(context, {
   hasShellAccess: () => true, recoveryDownloadButton: { textContent: "Download" },
+  recoveryStatusSnapshot: null, setRecoveryStatus: () => {},
+  publicSystemError: (error, fallback) => error?.message || fallback,
   clearRecoveryPending: () => {}, setRecoveryButton: () => {},
   showRecoveryStatus: (text, kind) => outcomes.push({ text, kind }),
   showRecoveryNote: (text, kind) => outcomes.push({ text, kind }),

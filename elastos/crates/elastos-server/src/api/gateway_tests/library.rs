@@ -1604,6 +1604,37 @@ async fn test_library_provider_rejects_unknown_operation() {
 }
 
 #[tokio::test]
+async fn protected_publish_route_refuses_while_protected_content_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "protected_content = false\n",
+    )
+    .unwrap();
+    let app = gateway_router(library_test_state(dir.path()).await);
+    let token = issue_home_launch_token(dir.path(), CREATOR_CAPSULE_ID).unwrap();
+
+    let (status, payload) = post_library(
+        app,
+        &token,
+        "publish",
+        json!({
+            "uri": "localhost://Documents/protected.pdf",
+            "protection": {
+                "mode": "runtime_custody",
+                "channel": "0x0000000000000000000000000000000000000022",
+                "copies": "0x1",
+                "price": "1"
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{payload}");
+    assert_eq!(payload["code"], "protected_content_off", "{payload}");
+}
+
+#[tokio::test]
 async fn test_gateway_provider_proxy_rejects_predeclared_runtime_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
@@ -8001,6 +8032,7 @@ async fn test_runtime_custody_creator_tail_wallet_or_transient_chain_pending_nev
 ) {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
@@ -8028,15 +8060,13 @@ async fn test_runtime_custody_creator_tail_wallet_or_transient_chain_pending_nev
         runtime_custody_creator_test_input(&authority.principal_id, &uri, 0x81, &wallet_account_id);
     let facts = seed_completed_runtime_custody_mint(dir.path(), &input);
     let mint_id = facts.mint_id;
-    let replay_content_cid = facts.content_cid.clone();
-    let replay_content_id = facts.content_id.clone();
 
     let err = runtime_custody_publish_creator_tail_for_test(
         &state,
         &runtime_authority,
         registry.clone(),
         input.clone(),
-        facts,
+        recovery_facts(&facts),
     )
     .await
     .unwrap_err();
@@ -8080,23 +8110,12 @@ async fn test_runtime_custody_creator_tail_wallet_or_transient_chain_pending_nev
     let replay_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let replay_authority =
         runtime_wallet_authority_for_app_token(dir.path(), LIBRARY_CAPSULE_ID, &replay_token);
-    let replay_facts = crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts {
-        content_cid: replay_content_cid,
-        mint_id,
-        content_id: replay_content_id,
-        display_name: "protected-tail.mp4".to_string(),
-        availability: json!({"status": "local_pinned"}),
-        receipt: json!({"schema": "elastos.content.availability.receipt/v1"}),
-        content_security: json!({"mode": "runtime_custody"}),
-        listing_uri: None,
-        capsule_uri: None,
-    };
     let err = runtime_custody_publish_creator_tail_for_test(
         &state,
         &replay_authority,
         registry,
         input,
-        replay_facts,
+        recovery_facts(&facts),
     )
     .await
     .unwrap_err();
@@ -8124,6 +8143,7 @@ async fn test_runtime_custody_creator_tail_wallet_or_transient_chain_pending_nev
 async fn test_runtime_custody_creator_tail_raises_exactly_one_wallet_effect() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
@@ -8242,6 +8262,7 @@ async fn test_runtime_custody_creator_tail_raises_exactly_one_wallet_effect() {
 async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutable() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
@@ -8269,15 +8290,13 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
         runtime_custody_creator_test_input(&authority.principal_id, &uri, 0x82, &wallet_account_id);
     let facts = seed_completed_runtime_custody_mint(dir.path(), &input);
     let mint_id = facts.mint_id;
-    let replay_content_cid = facts.content_cid.clone();
-    let replay_content_id = facts.content_id.clone();
 
     let pending = runtime_custody_publish_creator_tail_for_test(
         &state,
         &runtime_authority,
         registry.clone(),
         input.clone(),
-        facts,
+        recovery_facts(&facts),
     )
     .await
     .unwrap_err();
@@ -8298,30 +8317,20 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
     let replay_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let replay_authority =
         runtime_wallet_authority_for_app_token(dir.path(), LIBRARY_CAPSULE_ID, &replay_token);
-    let replay_facts = crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts {
-        content_cid: replay_content_cid.clone(),
-        mint_id,
-        content_id: replay_content_id.clone(),
-        display_name: "protected-tail.mp4".to_string(),
-        availability: json!({"status": "local_pinned"}),
-        receipt: json!({"schema": "elastos.content.availability.receipt/v1"}),
-        content_security: json!({"mode": "runtime_custody"}),
-        listing_uri: None,
-        capsule_uri: None,
-    };
     set_mock_runtime_listing_publish_failure(true);
     let publish_error = runtime_custody_publish_creator_tail_for_test(
         &state,
         &replay_authority,
         registry.clone(),
         input.clone(),
-        replay_facts,
+        recovery_facts(&facts),
     )
     .await
     .unwrap_err();
-    assert!(publish_error
-        .to_string()
-        .contains("mock protected content listing publish failed"));
+    assert!(
+        format!("{publish_error:#}").contains("mock protected content listing publish failed"),
+        "{publish_error:#}"
+    );
     assert!(
         crate::protected_content_runtime::load_runtime_custody_listing(dir.path(), mint_id)
             .unwrap()
@@ -8331,23 +8340,12 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
     let replay_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let replay_authority =
         runtime_wallet_authority_for_app_token(dir.path(), LIBRARY_CAPSULE_ID, &replay_token);
-    let replay_facts = crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts {
-        content_cid: replay_content_cid.clone(),
-        mint_id,
-        content_id: replay_content_id.clone(),
-        display_name: "protected-tail.mp4".to_string(),
-        availability: json!({"status": "local_pinned"}),
-        receipt: json!({"schema": "elastos.content.availability.receipt/v1"}),
-        content_security: json!({"mode": "runtime_custody"}),
-        listing_uri: None,
-        capsule_uri: None,
-    };
     let ok = runtime_custody_publish_creator_tail_for_test(
         &state,
         &replay_authority,
         registry.clone(),
         input.clone(),
-        replay_facts,
+        recovery_facts(&facts),
     )
     .await
     .unwrap();
@@ -8388,8 +8386,8 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
         crate::protected_content_runtime::load_runtime_custody_listing(dir.path(), mint_id)
             .unwrap()
             .unwrap();
-    assert_eq!(listing.package.content_cid, replay_content_cid);
-    assert_eq!(listing.package.content_id, replay_content_id);
+    assert_eq!(listing.package.content_cid, facts.content_cid);
+    assert_eq!(listing.package.content_id, facts.content_id);
     assert_eq!(listing.package.display_name, "protected-tail.mp4");
     assert_eq!(listing.package.quantity, "0x2");
     assert_eq!(
@@ -8425,7 +8423,7 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
     );
     assert_eq!(
         listing_publish["availability_requirements"],
-        json!({"min_replicas": 1, "require_live_multi_peer_proof": false})
+        json!({"min_replicas": 3, "require_live_multi_peer_proof": true})
     );
     assert_eq!(
         listing_publish["links"],
@@ -8438,23 +8436,12 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
     let replay_again_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let replay_again_authority =
         runtime_wallet_authority_for_app_token(dir.path(), LIBRARY_CAPSULE_ID, &replay_again_token);
-    let replay_again_facts = crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts {
-        content_cid: replay_content_cid,
-        mint_id,
-        content_id: replay_content_id,
-        display_name: "protected-tail.mp4".to_string(),
-        availability: json!({"status": "local_pinned"}),
-        receipt: json!({"schema": "elastos.content.availability.receipt/v1"}),
-        content_security: json!({"mode": "runtime_custody"}),
-        listing_uri: None,
-        capsule_uri: None,
-    };
     let replay = runtime_custody_publish_creator_tail_for_test(
         &state,
         &replay_again_authority,
         registry,
         input,
-        replay_again_facts,
+        facts,
     )
     .await
     .unwrap();
@@ -8494,6 +8481,7 @@ async fn test_runtime_custody_creator_tail_confirmed_replay_is_exact_and_immutab
 async fn test_runtime_custody_creator_progress_is_read_from_the_mint_journal() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let _ = &state;
     reset_mock_protected_content_chain_mode();
@@ -8586,6 +8574,7 @@ async fn test_runtime_custody_creator_progress_is_read_from_the_mint_journal() {
 async fn test_runtime_custody_publish_progress_is_readable_from_the_object_uri() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let _ = &state;
     reset_mock_protected_content_chain_mode();
@@ -8654,6 +8643,7 @@ async fn test_runtime_custody_publish_progress_is_readable_from_the_object_uri()
 async fn test_runtime_custody_creator_progress_reports_an_aborted_mint_as_failed() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let _ = &state;
     reset_mock_protected_content_chain_mode();
@@ -8726,6 +8716,7 @@ async fn test_runtime_custody_creator_progress_reports_an_aborted_mint_as_failed
 async fn test_runtime_custody_creator_tail_refuses_recorded_terms_when_the_default_drifted() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
@@ -8854,6 +8845,7 @@ struct CreatorRecoveryFixture {
 impl CreatorRecoveryFixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        enable_protected_content(dir.path());
         crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
         let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
         let registry = state.provider_registry.as_ref().unwrap().clone();
@@ -10397,6 +10389,7 @@ async fn test_runtime_custody_creator_tail_transient_listing_error_stays_pending
 ) {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
@@ -10423,15 +10416,13 @@ async fn test_runtime_custody_creator_tail_transient_listing_error_stays_pending
         runtime_custody_creator_test_input(&authority.principal_id, &uri, 0x83, &wallet_account_id);
     let facts = seed_completed_runtime_custody_mint(dir.path(), &input);
     let mint_id = facts.mint_id;
-    let replay_content_cid = facts.content_cid.clone();
-    let replay_content_id = facts.content_id.clone();
 
     let pending = runtime_custody_publish_creator_tail_for_test(
         &state,
         &runtime_authority,
         registry.clone(),
         input.clone(),
-        facts,
+        recovery_facts(&facts),
     )
     .await
     .unwrap_err();
@@ -10468,23 +10459,12 @@ async fn test_runtime_custody_creator_tail_transient_listing_error_stays_pending
     let replay_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let replay_authority =
         runtime_wallet_authority_for_app_token(dir.path(), LIBRARY_CAPSULE_ID, &replay_token);
-    let replay_facts = crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts {
-        content_cid: replay_content_cid.clone(),
-        mint_id,
-        content_id: replay_content_id.clone(),
-        display_name: "protected-tail.mp4".to_string(),
-        availability: json!({"status": "local_pinned"}),
-        receipt: json!({"schema": "elastos.content.availability.receipt/v1"}),
-        content_security: json!({"mode": "runtime_custody"}),
-        listing_uri: None,
-        capsule_uri: None,
-    };
     let err = runtime_custody_publish_creator_tail_for_test(
         &state,
         &replay_authority,
         registry.clone(),
         input.clone(),
-        replay_facts,
+        recovery_facts(&facts),
     )
     .await
     .unwrap_err();
@@ -10528,23 +10508,12 @@ async fn test_runtime_custody_creator_tail_transient_listing_error_stays_pending
     let replay_again_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let replay_again_authority =
         runtime_wallet_authority_for_app_token(dir.path(), LIBRARY_CAPSULE_ID, &replay_again_token);
-    let replay_again_facts = crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts {
-        content_cid: replay_content_cid,
-        mint_id,
-        content_id: replay_content_id,
-        display_name: "protected-tail.mp4".to_string(),
-        availability: json!({"status": "local_pinned"}),
-        receipt: json!({"schema": "elastos.content.availability.receipt/v1"}),
-        content_security: json!({"mode": "runtime_custody"}),
-        listing_uri: None,
-        capsule_uri: None,
-    };
     let err = runtime_custody_publish_creator_tail_for_test(
         &state,
         &replay_again_authority,
         registry,
         input,
-        replay_again_facts,
+        facts,
     )
     .await
     .unwrap_err();
@@ -10586,9 +10555,210 @@ async fn test_runtime_custody_creator_tail_transient_listing_error_stays_pending
     );
 }
 
+/// The finality watcher resumes through Library, just like the creator does.
+/// Hold the mint lock after the watcher has entered Library's source critical
+/// section: a foreground Resume must stay outside that section until the
+/// watcher finishes, then replay the completed publication without sending the
+/// transaction again.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_creator_finality_watcher_and_foreground_resume_share_library_source_lock() {
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    let fx = CreatorRecoveryFixture::new().await;
+    enable_protected_content(fx.dir.path());
+    let state = fx.state.clone();
+    let wallet_provider = Arc::clone(&fx.wallet_provider);
+    let registry = fx.registry.clone();
+    reset_mock_content_publish_requests();
+    reset_mock_chain_raw_requests();
+    reset_mock_protected_content_chain_mode();
+    reset_mock_protected_content_purchase_fixture();
+    set_mock_runtime_listing_publish_failure(false);
+    registry
+        .register_sub_provider(
+            "object",
+            Arc::new(crate::library::ObjectProvider::new(
+                fx.dir.path().to_path_buf(),
+                Arc::downgrade(&registry),
+            )),
+        )
+        .await
+        .unwrap();
+    let creator_token = fx.creator_token.clone();
+    let app = gateway_router(state.clone());
+    let input = fx.input("finality-source-lock.mp4", 0xd1);
+    let uri = input.object_uri.clone();
+    let (upload_status, _, upload) =
+        put_library_upload(app.clone(), &creator_token, &uri, b"media").await;
+    assert_eq!(upload_status, StatusCode::OK, "{upload}");
+    let facts = seed_completed_runtime_custody_mint(fx.dir.path(), &input);
+    // Library Resume starts at media preparation. Model the crash window in
+    // which this completed mint still has its prepared record, so Library
+    // adopts it and reaches the creator tail without invoking a test binary.
+    let journal = crate::protected_content_runtime::runtime_mint_journal(fx.dir.path());
+    let preparation = elastos_protected_content_runtime::RuntimeMediaPreparationRecord::new(
+        &input.principal_id,
+        &input.object_uri,
+        &input.source_storage,
+        elastos_protected_content_contracts::Digest32::new(
+            <sha2::Sha256 as sha2::Digest>::digest(b"media").into(),
+        ),
+        crate::protected_content_runtime::MEDIA_PROVIDER_ID,
+        input.wallet_account_id.clone(),
+        input.wallet_account_address.clone(),
+        input.creator_mint_source_digest,
+    )
+    .unwrap();
+    journal.persist_media_preparation(&preparation).unwrap();
+    journal
+        .mark_media_preparation_effect_started(preparation.request_id())
+        .unwrap();
+    journal
+        .mark_media_preparation_prepared(
+            preparation.request_id(),
+            elastos_protected_content_contracts::Digest32::new([0xd1; 32]),
+        )
+        .unwrap();
+    let protected_root = fx.dir.path().join("protected-content");
+    let media_root = protected_root.join("media-provider");
+    let staging_root = media_root.join("staging");
+    let operation_root = staging_root.join(hex::encode(preparation.operation_id().as_bytes()));
+    use std::os::unix::fs::PermissionsExt as _;
+    for path in [&protected_root, &media_root, &staging_root, &operation_root] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(
+        fx.tail(&input, &facts).await.unwrap_err().to_string(),
+        RECOVERY_PENDING_MESSAGE
+    );
+    let mint_id = facts.mint_id;
+    let source_storage = input.source_storage.as_str();
+    wallet_provider
+        .provider
+        .complete_latest_transaction_approval()
+        .await;
+    let signed_transaction = wallet_provider
+        .provider
+        .latest_transaction_signed_transaction()
+        .await
+        .expect("the signed creator transaction");
+    reset_mock_chain_broadcast_count(&signed_transaction);
+    set_mock_runtime_listing_publish_failure(true);
+    fx.tail(&input, &facts)
+        .await
+        .expect_err("the seeded listing failure leaves final publication to Resume");
+    set_mock_runtime_listing_publish_failure(false);
+    assert_eq!(mock_chain_broadcast_count(&signed_transaction), 1);
+
+    let watch_path = fx
+        .dir
+        .path()
+        .join("protected-content/pending-finality")
+        .join(format!("{}.json", hex::encode(mint_id.as_bytes())));
+    let watch: crate::protected_content_runtime::CreatorFinalityWatchV1 =
+        serde_json::from_slice(&std::fs::read(watch_path).unwrap()).unwrap();
+    let attempt_lock = crate::protected_content_runtime::runtime_custody_creator_attempt_lock(
+        fx.dir.path(),
+        mint_id,
+    );
+    let attempt_guard = attempt_lock.lock().await;
+    let source_lock = crate::protected_content_runtime::runtime_custody_source_lock(
+        fx.dir.path(),
+        &fx.authority.principal_id,
+        &uri,
+        source_storage,
+    )
+    .unwrap();
+
+    let watcher = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            crate::api::gateway::advance_runtime_custody_creator_finality_watch(&state, &watch)
+                .await
+        })
+    };
+    let watcher_entered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Ok(guard) = source_lock.try_lock() {
+            drop(guard);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    if watcher_entered.is_err() {
+        let watcher_result = watcher.await;
+        panic!("the finality watcher did not enter the Library source lock: {watcher_result:?}");
+    }
+
+    let foreground_started = Arc::new(tokio::sync::Notify::new());
+    let foreground = {
+        let app = app.clone();
+        let creator_token = creator_token.clone();
+        let uri = uri.clone();
+        let foreground_started = Arc::clone(&foreground_started);
+        tokio::spawn(async move {
+            foreground_started.notify_one();
+            post_library(
+                app,
+                &creator_token,
+                "publish",
+                json!({
+                    "uri": uri,
+                    "protection": { "mode": "runtime_custody_resume" },
+                }),
+            )
+            .await
+        })
+    };
+    foreground_started.notified().await;
+    tokio::task::yield_now().await;
+    assert!(
+        !foreground.is_finished(),
+        "foreground Resume advanced while the watcher held the source lock"
+    );
+    assert!(
+        source_lock.try_lock().is_err(),
+        "the watcher must retain the source lock while it waits for the mint"
+    );
+
+    drop(attempt_guard);
+    assert_eq!(
+        watcher.await.unwrap().unwrap(),
+        crate::protected_content_runtime::CreatorFinalityAdvance::Completed
+    );
+    let (foreground_status, foreground) = foreground.await.unwrap();
+    assert_eq!(foreground_status, StatusCode::OK, "{foreground}");
+    assert_eq!(foreground["status"], "ok", "{foreground}");
+    assert_ne!(
+        foreground["data"]["content_security"]["settled_before_this_request"], true,
+        "the foreground poll belongs to the publish the watcher just completed"
+    );
+    let (_, replay) = post_library(
+        app,
+        &creator_token,
+        "publish",
+        json!({"uri": uri, "protection": {"mode": "runtime_custody_resume"}}),
+    )
+    .await;
+    assert_eq!(
+        replay["data"]["content_security"]["settled_before_this_request"],
+        true
+    );
+    assert_eq!(mock_chain_broadcast_count(&signed_transaction), 1);
+    assert!(
+        crate::library::listing_publication_recorded(
+            fx.dir.path(),
+            &fx.authority.principal_id,
+            foreground["data"]["listing_uri"].as_str().unwrap(),
+        ),
+        "the serialized foreground replay must observe the watcher's publication"
+    );
+}
+
 #[tokio::test]
 async fn test_library_provider_runtime_custody_buy_is_denied_before_purchase() {
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let app = gateway_router(library_test_state_without_content(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
@@ -10605,6 +10775,7 @@ async fn test_library_provider_runtime_custody_buy_is_denied_before_purchase() {
 #[tokio::test]
 async fn test_library_provider_runtime_custody_marketplace_buy_is_denied_before_purchase() {
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let app = gateway_router(library_test_state_without_content(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), MARKETPLACE_CAPSULE_ID, &authority);
@@ -10622,6 +10793,7 @@ async fn test_library_provider_runtime_custody_marketplace_buy_is_denied_before_
 async fn test_library_provider_runtime_custody_buy_rejects_caller_supplied_purchase_authority_fields(
 ) {
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let app = gateway_router(library_test_state_without_content(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), MARKETPLACE_CAPSULE_ID, &authority);
@@ -10668,6 +10840,7 @@ route: crate::library::LibraryRequestRoute::UnverifiedCaller,
 async fn test_runtime_custody_buy_fails_before_effects_when_fresh_availability_is_unavailable() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -10739,6 +10912,7 @@ async fn test_runtime_custody_buy_fails_before_effects_when_fresh_availability_i
 async fn test_runtime_custody_buy_native_terminal_replay_is_exact_and_listing_stays_immutable() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
@@ -10913,6 +11087,7 @@ async fn test_runtime_custody_buy_native_terminal_replay_is_exact_and_listing_st
 async fn test_runtime_custody_buy_completion_projects_outcome_under_the_approval_authority() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
@@ -11089,6 +11264,7 @@ pub(super) fn completed_market_terminal_for_test(
 async fn test_runtime_custody_buy_refuses_an_item_a_market_purchase_holds() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
@@ -11212,6 +11388,7 @@ async fn test_runtime_custody_buy_refuses_an_item_a_market_purchase_holds() {
 async fn test_runtime_custody_buy_erc20_orders_approval_then_buy_without_duplicate_plan() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
@@ -11370,6 +11547,7 @@ async fn test_runtime_custody_buy_erc20_orders_approval_then_buy_without_duplica
 async fn test_runtime_custody_buy_confirmed_approval_stage_is_not_redriven() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
@@ -11513,6 +11691,7 @@ async fn test_runtime_custody_buy_confirmed_approval_stage_is_not_redriven() {
 async fn test_runtime_custody_buy_access_corroboration_stays_nonterminal_until_allow() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
@@ -11642,6 +11821,7 @@ async fn test_runtime_custody_buy_access_corroboration_stays_nonterminal_until_a
 async fn buy_reports_unbound_content_access_id() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
@@ -11752,6 +11932,7 @@ async fn buy_reports_unbound_content_access_id() {
 async fn test_runtime_custody_buy_selects_latest_chain_transaction_default() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
@@ -11863,6 +12044,7 @@ async fn test_runtime_custody_creator_publish_binding_uses_the_wallet_evm_defaul
 ) {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     reset_mock_protected_content_chain_mode();
@@ -11921,6 +12103,7 @@ async fn test_runtime_custody_creator_publish_binding_uses_a_base_default_naming
 ) {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     reset_mock_protected_content_chain_mode();
@@ -11981,6 +12164,7 @@ async fn test_runtime_custody_creator_publish_binding_never_reuses_a_contract_ac
     };
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     reset_mock_protected_content_chain_mode();
@@ -12070,6 +12254,7 @@ async fn test_runtime_custody_creator_publish_binding_never_reuses_a_contract_ac
 async fn test_runtime_custody_creator_publish_binding_selects_latest_chain_transaction_default() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     reset_mock_protected_content_chain_mode();
@@ -12148,6 +12333,7 @@ async fn test_runtime_custody_creator_publish_binding_selects_latest_chain_trans
 async fn test_runtime_custody_creator_publish_binding_reuses_media_preparation_authority() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     reset_mock_protected_content_chain_mode();
@@ -12229,6 +12415,7 @@ async fn test_runtime_custody_creator_publish_binding_reuses_media_preparation_a
 async fn test_runtime_custody_creator_publish_binding_requires_a_valid_chain_transaction_default() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     reset_mock_protected_content_chain_mode();
@@ -12405,6 +12592,7 @@ async fn test_runtime_custody_creator_publish_binding_accepts_a_connector_linked
 {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     reset_mock_protected_content_chain_mode();
@@ -12478,6 +12666,7 @@ async fn test_runtime_custody_creator_publish_binding_accepts_a_connector_linked
 async fn test_runtime_custody_buy_requires_a_valid_chain_transaction_default() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     reset_mock_protected_content_chain_mode();
     reset_mock_protected_content_purchase_fixture();
@@ -12802,6 +12991,7 @@ async fn run_runtime_custody_portable_listing_import(
     );
 
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     crate::protected_content_runtime::tests::write_library_publish_test_composition(dir.path());
     let composition = "protected-content/custody-composition.json";
@@ -14108,25 +14298,8 @@ async fn test_runtime_custody_object_publish_buy_open_read_chunk_and_close() {
     )
     .await;
     assert_eq!(missing_selector["status"], "error", "{missing_selector}");
-    // Chunks are released in order: chunk 1 before chunk 0 is refused.
-    let (_, out_of_order) = post_library(
-        app.clone(),
-        &reader_token,
-        "read_viewer",
-        json!({
-            "mint_id": mint_id_hex,
-            "viewer_session_handle": viewer_handle,
-            "chunk_index": 1,
-        }),
-    )
-    .await;
-    assert_eq!(out_of_order["status"], "error", "{out_of_order}");
-
-    // Walk every chunk in order and reassemble: the full chunk first, then
-    // the short final one. Each response must name the chunk it carries, and
-    // the concatenation must be the creator's exact clear bytes -- which is
-    // what proves the Runtime sliced `object.epc1` at the sealer's own framed
-    // offsets rather than at offsets it re-derived.
+    // Walk every chunk in order and reassemble, and verify out-of-order and
+    // past-end chunk requests are refused once the session cursor advances.
     let mut reassembled: Vec<u8> = Vec::with_capacity(clear_object.len());
     for chunk_index in 0..2u32 {
         let (chunk_status, chunk_payload) = post_library(
@@ -14159,6 +14332,21 @@ async fn test_runtime_custody_object_publish_buy_open_read_chunk_and_close() {
             "chunk {chunk_index} must carry its own plaintext length"
         );
         reassembled.extend_from_slice(&plaintext);
+        if chunk_index == 0 {
+            // Replay of an earlier chunk after advancing the cursor is refused.
+            let (_, out_of_order) = post_library(
+                app.clone(),
+                &reader_token,
+                "read_viewer",
+                json!({
+                    "mint_id": mint_id_hex,
+                    "viewer_session_handle": viewer_handle,
+                    "chunk_index": 0,
+                }),
+            )
+            .await;
+            assert_eq!(out_of_order["status"], "error", "{out_of_order}");
+        }
     }
     assert_eq!(
         reassembled, clear_object,
@@ -14398,7 +14586,7 @@ async fn test_runtime_custody_two_runtime_portable_listing_gateway_journey() {
     );
     assert_eq!(
         publish_requests[2]["availability_requirements"],
-        json!({"min_replicas": 1, "require_live_multi_peer_proof": false})
+        json!({"min_replicas": 3, "require_live_multi_peer_proof": true})
     );
     assert_eq!(publish_requests[2]["links"].as_array().unwrap().len(), 2);
 
@@ -15000,6 +15188,7 @@ async fn adoption_buyer_with_own_pool(asset: &TwoRuntimeMarketAsset) -> Adoption
 
 async fn adoption_buyer_on(asset: &TwoRuntimeMarketAsset, pool: BuyerPool<'_>) -> AdoptionBuyer {
     let runtime = tempfile::tempdir().unwrap();
+    enable_protected_content(runtime.path());
     crate::protected_content_runtime::tests::write_device_key(runtime.path(), 0x5b);
     seed_test_browser_capsules(runtime.path());
     let content = TwoRuntimeContentProvider::new(0x5b, asset.shared_content.clone());
@@ -15932,6 +16121,7 @@ async fn adoption_refuses_identities_that_do_not_verify() {
 async fn test_runtime_custody_creator_tail_rejects_resolved_source_drift_before_chain_effect() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
@@ -15959,15 +16149,13 @@ async fn test_runtime_custody_creator_tail_rejects_resolved_source_drift_before_
         runtime_custody_creator_test_input(&authority.principal_id, &uri, 0x84, &wallet_account_id);
     let facts = seed_completed_runtime_custody_mint(dir.path(), &input);
     let mint_id = facts.mint_id;
-    let replay_content_cid = facts.content_cid.clone();
-    let replay_content_id = facts.content_id.clone();
 
     let pending = runtime_custody_publish_creator_tail_for_test(
         &state,
         &runtime_authority,
         registry.clone(),
         input.clone(),
-        facts,
+        recovery_facts(&facts),
     )
     .await
     .unwrap_err();
@@ -16004,23 +16192,12 @@ async fn test_runtime_custody_creator_tail_rejects_resolved_source_drift_before_
     let replay_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
     let replay_authority =
         runtime_wallet_authority_for_app_token(dir.path(), LIBRARY_CAPSULE_ID, &replay_token);
-    let replay_facts = crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts {
-        content_cid: replay_content_cid,
-        mint_id,
-        content_id: replay_content_id,
-        display_name: "protected-tail.mp4".to_string(),
-        availability: json!({"status": "local_pinned"}),
-        receipt: json!({"schema": "elastos.content.availability.receipt/v1"}),
-        content_security: json!({"mode": "runtime_custody"}),
-        listing_uri: None,
-        capsule_uri: None,
-    };
     let err = runtime_custody_publish_creator_tail_for_test(
         &state,
         &replay_authority,
         registry.clone(),
         input,
-        replay_facts,
+        facts,
     )
     .await
     .unwrap_err();
@@ -16058,6 +16235,7 @@ async fn test_runtime_custody_creator_tail_rejects_resolved_source_drift_before_
 #[tokio::test]
 async fn test_library_provider_runtime_custody_open_is_denied_before_purchase() {
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let app = gateway_router(library_test_state_without_content(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), ELACITY_PLAYER_CAPSULE_ID_FOR_TEST, &authority);
@@ -16086,6 +16264,7 @@ async fn test_library_provider_runtime_custody_open_is_denied_before_purchase() 
 #[tokio::test]
 async fn test_library_provider_runtime_custody_viewer_ops_require_player_launch_token() {
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let app = gateway_router(library_test_state_without_content(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let library_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
@@ -16309,15 +16488,24 @@ async fn test_library_provider_refuses_protected_publish_until_protected_content
     let uri = format!("{root}/Documents/protection-not-released");
     create_runtime_custody_publish_directory(dir.path(), &app, &token, &uri, 0x40).await;
 
-    assert_runtime_custody_publish_error(
-        dir.path(),
-        &app,
+    let (status, payload) = post_library(
+        app,
         &token,
-        &authority.principal_id,
-        &uri,
-        "protected content is not available in this release",
+        "publish",
+        json!({
+            "uri": uri,
+            "protection": {
+                "mode": "runtime_custody",
+                "channel": "0x0000000000000000000000000000000000000022",
+                "copies": "0x2",
+                "price": MOCK_PROTECTED_CONTENT_LISTING_AMOUNT,
+            }
+        }),
     )
     .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{payload}");
+    assert_eq!(payload["code"], "protected_content_off", "{payload}");
+    assert_no_publish_records(dir.path(), &authority.principal_id);
 }
 
 #[tokio::test]
@@ -17399,6 +17587,7 @@ async fn test_creator_new_mint_of_the_same_file_proceeds_unless_the_last_one_was
 #[tokio::test]
 async fn test_discard_protection_is_reachable_from_both_protecting_apps() {
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let root = crate::auth::principal_localhost_root(&authority.principal_id);
@@ -17470,6 +17659,7 @@ async fn test_creator_token_is_refused_library_only_ops() {
 async fn test_runtime_custody_download_rebuilds_an_owned_copy_and_refuses_one_that_is_not() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     crate::protected_content_runtime::tests::write_device_key(dir.path(), 0x5a);
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let registry = state.provider_registry.as_ref().unwrap().clone();
@@ -20782,6 +20972,7 @@ async fn ped_gateway_list_of_an_unreadable_folder_answers_without_the_folder_pat
 #[tokio::test]
 async fn ped_player_open_viewer_denied_before_purchase_has_no_detail() {
     let dir = tempfile::tempdir().unwrap();
+    enable_protected_content(dir.path());
     let app = gateway_router(library_test_state_without_content(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), ELACITY_PLAYER_CAPSULE_ID_FOR_TEST, &authority);

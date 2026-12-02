@@ -11,6 +11,7 @@ use hex::encode;
 use k256::ecdsa::SigningKey as WalletSigningKey;
 use sha2::{Digest as _, Sha256};
 
+use crate::pool::DEFAULT_FAILOVER_SERVERS_PER_SESSION;
 use crate::test_support::{
     archived_pre_alignment_v2_wrapper_bytes, digest, node_custody_public_key, node_key,
     node_public_key, recipient_public_key_bytes, wallet, xwing_public_key_bytes, NOW,
@@ -789,6 +790,21 @@ fn descriptor_policy_defaults_are_the_decided_values() {
 }
 
 #[test]
+fn serve_policy_recommends_failover_when_the_committee_supports_it() {
+    assert_eq!(DEFAULT_FAILOVER_SERVERS_PER_SESSION, 2);
+    for (total, expected) in [(0, 1), (1, 1), (2, 2), (3, 2), (u8::MAX, 2)] {
+        let policy = ServePolicyV1::recommended_for_total(total);
+        assert_eq!(policy.max_servers_per_session, expected, "total {total}");
+        assert_eq!(
+            policy.allow_self_serve,
+            ServePolicyV1::DEFAULT.allow_self_serve
+        );
+        assert_eq!(policy.bounds, ServePolicyV1::DEFAULT.bounds);
+    }
+    assert_eq!(ServePolicyV1::DEFAULT.max_servers_per_session, 1);
+}
+
+#[test]
 fn guard_descriptor_signed_by_another_key_is_refused() {
     let mut spec = DescriptorSpec::standard();
     spec.signer = OTHER_AUTHORITY;
@@ -834,6 +850,41 @@ fn guard_descriptor_not_yet_valid_expired_or_too_long_is_refused() {
     );
     spec.window = (NOW - 5, NOW - 5 + MAX_POOL_DESCRIPTOR_LIFETIME_SECS);
     spec.signed().verify(NOW).unwrap();
+}
+
+#[test]
+fn release_continuity_keeps_expired_descriptor_but_rechecks_authority_and_epoch() {
+    let mut spec = DescriptorSpec::standard();
+    spec.window = (NOW - 200, NOW - 1);
+    let descriptor = SignedPoolDescriptorAnyV1::from(spec.signed());
+    assert_eq!(descriptor.verify(NOW), Err(PoolContractError::Expired));
+    descriptor.verify_for_release_continuity(NOW).unwrap();
+
+    spec.signer = OTHER_AUTHORITY;
+    assert_eq!(
+        SignedPoolDescriptorAnyV1::from(spec.signed()).verify_for_release_continuity(NOW),
+        Err(PoolContractError::Signature)
+    );
+
+    let mut revoked = DescriptorSpec::with_bundle(&BundleSpec {
+        revoked: Some(2),
+        ..BundleSpec::default()
+    });
+    revoked.window = (NOW - 200, NOW - 1);
+    assert_eq!(
+        SignedPoolDescriptorAnyV1::from(revoked.signed()).verify_for_release_continuity(NOW),
+        Err(PoolContractError::CustodyPool(CustodyPoolError::Revoked))
+    );
+}
+
+#[test]
+fn release_continuity_refuses_a_descriptor_that_has_not_started() {
+    let mut spec = DescriptorSpec::standard();
+    spec.window = (NOW + 100, NOW + 200);
+    assert_eq!(
+        SignedPoolDescriptorAnyV1::from(spec.signed()).verify_for_release_continuity(NOW),
+        Err(PoolContractError::NotYetValid)
+    );
 }
 
 #[test]

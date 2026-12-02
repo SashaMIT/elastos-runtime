@@ -8,6 +8,10 @@ const controller = source.slice(
   source.indexOf("const RECOVERY_ROOT_CHECKED_SENTENCE"),
   source.indexOf("async function onRecoveryDownload("),
 );
+const recoveryImport = source.slice(
+  source.indexOf("async function submitRecoveryImport("),
+  source.indexOf("function recoveryImportPlan("),
+);
 
 function render(status) {
   const shown = {};
@@ -83,4 +87,96 @@ test("a Home whose Profile needs backup still sees files needing attention", () 
   assert.equal(shown.note, `Save a new kit that includes your Profile. 1 file(s) in your protected Home folders need attention: ${action}`);
   assert.equal(shown.button, "Save complete Recovery Kit");
   assert.equal(render({ ...ready, required_actions: ["download_recovery_kit_with_profile"] }).note, "Save a new kit that includes your Profile.");
+});
+
+test("full Recovery Kit import sends a fresh passkey approval bound to the exact request", async () => {
+  const approvals = [];
+  const posts = [];
+  const response = {
+    schema: "elastos.full-recovery-bundle.import.response/v2",
+    status: "imported",
+    wallet_restore: { status: "complete", imported_count: 0 },
+    runtime_audit: { status: "complete" },
+  };
+  const context = vm.createContext({
+    apiHomeToken: "system-token",
+    crypto: globalThis.crypto,
+    TextEncoder,
+    recoveryPasswordInput: null,
+    readText: value => typeof value === "string" ? value.trim() : "",
+    shellHeaders: extra => ({ "x-elastos-home-token": "system-token", ...extra }),
+    requestPasskeyStepUp: async (operation, request) => {
+      approvals.push({ operation, request: structuredClone(request) });
+      return "fresh-import-proof";
+    },
+    fetchJson: async (url, init) => {
+      posts.push({ url, ...init });
+      return response;
+    },
+    refreshRecoveryStatus: async () => {},
+    refreshSystemSummary: async () => {},
+    refreshAccountList: async () => {},
+    notifyHomeSummaryChanged: () => {},
+    recoveryImportIsComplete: () => true,
+    recoveryImportSuccessMessage: () => "Recovery Kit imported.",
+    showRecoveryStatus: () => {},
+    showRecoveryNote: () => {},
+  });
+  vm.runInContext(recoveryImport, context);
+  const request = {
+    schema: "elastos.full-recovery-bundle.import.request/v1",
+    principal_id: "person:owner",
+    localhost_root: "localhost://owner",
+    reassign_to_current_principal: false,
+    bundle: { schema: "elastos.full-recovery-bundle/v1", bundle_id: "fixture" },
+  };
+
+  await context.submitRecoveryImport(request);
+
+  assert.deepEqual(approvals, [{
+    operation: "auth.full-recovery-bundle.import",
+    request: {
+      schema: "elastos.full-recovery-bundle.import.step-up-intent/v1",
+      request_sha256: "sha256:fd0fc10eedf101f1007c54da28c907e14ec14dc1996c28ebcf436a1041ca59d2",
+    },
+  }]);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, "/api/auth/recovery/full-import");
+  assert.equal(posts[0].headers["x-elastos-step-up-token"], "fresh-import-proof");
+  assert.deepEqual(JSON.parse(posts[0].body), {
+    ...request,
+    package: null,
+    password: null,
+    did_recovery_proof: null,
+  });
+
+  approvals.length = 0;
+  posts.length = 0;
+  const largePackage = {
+    schema: "elastos.full-recovery-bundle.package/v1",
+    ciphertext: "a".repeat(128 * 1024),
+  };
+  await context.submitRecoveryImport({
+    schema: request.schema,
+    principal_id: request.principal_id,
+    localhost_root: request.localhost_root,
+    package: largePackage,
+    password: "fixture password",
+    reassign_to_current_principal: false,
+  });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].operation, "auth.full-recovery-bundle.import");
+  assert.equal(approvals[0].request.schema, "elastos.full-recovery-bundle.import.step-up-intent/v1");
+  assert.match(approvals[0].request.request_sha256, /^sha256:[0-9a-f]{64}$/);
+  assert(JSON.stringify(approvals[0]).length < 1024, "large encrypted kits use a compact approval intent");
+  assert.equal(JSON.parse(posts[0].body).package.ciphertext.length, 128 * 1024);
+});
+
+test("recovery download restores status after a non-cancel failure", () => {
+  const fragment = source.slice(
+    source.indexOf("async function onRecoveryDownload("),
+    source.indexOf("async function onRecoveryImport("),
+  );
+  assert.match(fragment, /recoveryStatusSnapshot/);
+  assert.match(fragment, /showRecoveryStatus\("Error", "error"\)/);
 });

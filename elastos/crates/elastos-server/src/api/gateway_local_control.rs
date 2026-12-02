@@ -53,7 +53,8 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
     let session_registry = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
     let browser_operators =
         super::gateway::register_browser_operator_sessions(data_dir, session_registry.clone());
-    let app = gateway_local_control_router(registry, session_registry, attach_secret.clone());
+    let app =
+        gateway_local_control_router(data_dir, registry, session_registry, attach_secret.clone());
     let (shutdown, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let connections = axum_server::Handle::new();
@@ -128,6 +129,7 @@ impl Drop for GatewayLocalControl {
 }
 
 fn gateway_local_control_router(
+    data_dir: &Path,
     registry: Arc<ProviderRegistry>,
     session_registry: Arc<SessionRegistry>,
     attach_secret: String,
@@ -141,6 +143,9 @@ fn gateway_local_control_router(
     let community_status =
         routes::community_status_router(Some(registry.clone()), session_registry.clone());
     let peer = Router::new()
+        .merge(routes::custody_share_probe_router(Some(
+            data_dir.to_path_buf(),
+        )))
         .route("/api/provider/peer/get_ticket", post(peer_get_ticket))
         .layer(axum_middleware::from_fn(middleware::shell_only_middleware))
         .layer(axum_middleware::from_fn_with_state(
@@ -222,6 +227,75 @@ mod tests {
                 }
             }))
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_share_probe_requires_shell_and_a_live_matching_provider_key() {
+        use axum::{body::Body, http::Request};
+        use elastos_runtime::session::SessionType;
+        use tower::ServiceExt as _;
+
+        let temp = crate::protected_content_config::tests::safe_ancestor_tempdir();
+        let data_dir = temp.path().join("data");
+        crate::protected_content_config::tests::owner_only_dir(&data_dir);
+        crate::host_trust::seed_wci_host_for_test(&data_dir);
+        crate::custody_pool_setup::tests::write_included_node(&data_dir, "Home", "Paris");
+        let key = format!(
+            "0x{}",
+            hex::encode(
+                ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32])
+                    .verifying_key()
+                    .as_bytes()
+            )
+        );
+        let (binary, _, _) =
+            crate::protected_content_runtime::tests::write_mock_custody_provider_with_status(
+                temp.path(),
+                &crate::protected_content_runtime::tests::custody_status_with_roots(&key),
+            );
+        let registry = Arc::new(ProviderRegistry::new());
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let capsule = sessions.create_session(SessionType::Capsule, None).await;
+        let app =
+            gateway_local_control_router(&data_dir, registry.clone(), sessions, "test".into());
+        let probe = |key: &str, token: &str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri(format!("/api/custody/local-share/{key}"))
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            probe(&key, &shell.token).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        crate::protected_content_runtime::register_custody_provider(&registry, &binary, &data_dir)
+            .await
+            .unwrap();
+        assert_eq!(
+            probe(&key, &shell.token).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            probe("different", &shell.token).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            probe(&key, &capsule.token).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        registry
+            .unregister_runtime_provider_target("custody")
+            .await
+            .unwrap();
+        assert_eq!(
+            probe(&key, &shell.token).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[tokio::test]

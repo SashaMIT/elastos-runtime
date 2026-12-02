@@ -1213,6 +1213,46 @@ async fn attach_shell_token(
     Ok(response.token)
 }
 
+/// Query only daemons whose coordinates belong to the selected Home.
+pub(crate) async fn probe_local_custody_share(data_dir: &Path, node_key: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return false;
+    };
+    for path in [
+        crate::runtime_control::gateway_runtime_coord_path(data_dir),
+        data_dir.join("runtime-coords.json"),
+        crate::runtime_control::home_runtime_coord_path(data_dir),
+    ] {
+        let Some(coords) = crate::runtime_control::read_private_runtime_coords(&path) else {
+            continue;
+        };
+        let Ok(token) = attach_shell_token(&client, &coords).await else {
+            continue;
+        };
+        let response = client
+            .get(format!(
+                "{}/api/custody/local-share/{node_key}",
+                coords.api_url
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await;
+        let _ = client
+            .post(format!("{}/api/auth/detach", coords.api_url))
+            .bearer_auth(token)
+            .send()
+            .await;
+        if response.is_ok_and(|r| r.status() == reqwest::StatusCode::NO_CONTENT) {
+            return true;
+        }
+    }
+    false
+}
+
 async fn fetch_runtime_version(client: &reqwest::Client, api_url: &str) -> Option<String> {
     client
         .get(format!("{}/api/health", api_url))
@@ -2436,14 +2476,15 @@ pub(crate) mod tests {
             connection.closed().await;
         });
         let (started, starting) = tokio::sync::oneshot::channel();
-        let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (dropped, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let (release_close, wait_close) = tokio::sync::oneshot::channel::<()>();
         let path = dir.path().to_path_buf();
         let mut check = tokio::spawn(async move {
             crate::carrier::with_test_client_close(
                 async move {
                     let _lifetime = dropped;
                     let _ = started.send(());
-                    std::future::pending::<()>().await;
+                    let _ = wait_close.await;
                 },
                 gather_local_update_check(&path),
             )
@@ -2465,10 +2506,21 @@ pub(crate) mod tests {
             .expect("real update check must use the bounded close")
             .unwrap();
         assert!(result.is_err(), "fixture has no signed release head");
-        assert!(tokio::time::timeout(Duration::from_secs(1), stopped)
-            .await
-            .unwrap()
-            .is_err());
+        assert!(
+            matches!(
+                stopped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "timed-out close must stay running instead of aborting iroh endpoint shutdown"
+        );
+        let _ = release_close.send(());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), stopped)
+                .await
+                .unwrap()
+                .is_err(),
+            "retained close task must finish and release its endpoint handle once unblocked"
+        );
         server.close().await;
         tokio::time::timeout(Duration::from_secs(5), serving)
             .await

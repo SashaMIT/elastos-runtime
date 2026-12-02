@@ -617,7 +617,7 @@ function updateFixture(overrides = {}) {
     runtimeUpdateNode: panel, runtimeUpdateButton: button, runtimeUpdateStatusNode: status, runtimeUpdateProgressNode: null,
     runtimeUpdate: undefined, runtimeUpdatePending: null, runtimeUpdateBusy: false, sourceChannelBusy: false, sourceChannelChoice: null,
     runtimeUpdateActive: true, runtimeUpdateTimer: 0, runtimeUpdateReconnects: 0,
-    runtimeUpdateRequests: new Set(), runtimeUpdateInProgressSeen: false, runtimeUpdateFeedback: "",
+    runtimeUpdateRequests: new Set(), runtimeUpdateInProgressSeen: false, runtimeUpdateReleasedRequestIds: [], runtimeUpdateFeedback: "",
     RUNTIME_UPDATE_RESTART_TEXT: source.match(/RUNTIME_UPDATE_RESTART_TEXT = "([^"]+)"/)?.[1],
     RUNTIME_UPDATE_RESTART_POLLS: Number(source.match(/RUNTIME_UPDATE_RESTART_POLLS = (\d+)/)?.[1]),
     systemSummaryInFlight: null, homeParentOrigin: "https://home.example",
@@ -865,7 +865,7 @@ test("System reloaded by its update says to reload Home; opened again it does no
   }
 });
 
-test("Home update keeps an ambiguous submission pending and stops bounded progress recovery", async () => {
+test("Home update releases an ambiguous submission after bounded progress recovery", async () => {
   for (const status of [undefined, 503]) {
     const f = updateFixture();
     const bodies = [];
@@ -874,23 +874,65 @@ test("Home update keeps an ambiguous submission pending and stops bounded progre
       const error = new TypeError("connection closed"); error.status = status; throw error;
     };
     await f.context.onRuntimeUpdateApply();
-    assert(f.context.runtimeUpdatePending);
+    assert.equal(f.context.runtimeUpdatePending, null, "a POST without queue confirmation releases its local choice");
     assert.equal(bodies.length, 2);
     assert.equal(bodies[0], bodies[1]);
-    assert.equal(f.button.disabled, true);
-    assert.match(f.status.textContent, /Waiting for Home to confirm/);
+    assert.equal(f.button.disabled, false);
+    assert.match(f.status.textContent, /did not confirm/);
+    assert.match(f.status.textContent, /Select Update and restart Home again/);
     assert(!f.status.textContent.includes("restarting"));
-    f.context.systemSummaryInFlight = Promise.resolve();
-    const polls = f.context.runtimeUpdatePending.polls;
-    await f.context.pollRuntimeUpdate();
-    assert.equal(f.context.runtimeUpdatePending.polls, polls, "overlapping refresh does not consume recovery attempts");
-    f.context.systemSummaryInFlight = null;
-    f.context.runtimeUpdatePending.polls = 89;
-    const before = f.timers.size;
-    await f.context.pollRuntimeUpdate();
-    assert.equal(f.timers.size, before, "exhausted recovery adds no timer");
-    assert.match(f.status.textContent, /has not confirmed/);
-    assert.match(f.status.textContent, /Open System from Home again/);
+    assert.equal(f.context.runtimeUpdateReleasedRequestIds.length, 1);
+    const releasedId = f.context.runtimeUpdateReleasedRequestIds[0];
+    f.context.renderRuntimeUpdate({
+      ...f.offer,
+      controller: { phase: "updated", id: "an-earlier-update", message: "Earlier update result." },
+    });
+    assert.equal(f.context.window.location.reloads, 0);
+    assert.match(f.status.textContent, /did not confirm/);
+    f.context.renderRuntimeUpdate({
+      ...f.offer,
+      available: false,
+      controller: { phase: "updated", id: releasedId, message: "The released update finished." },
+    });
+    assert.equal(f.context.runtimeUpdateReleasedRequestIds.length, 0);
+    assert.equal(f.context.window.location.reloads, 1);
+  }
+  const gaveUp = updateFixture();
+  await gaveUp.context.onRuntimeUpdateApply();
+  assert.equal(gaveUp.context.runtimeUpdatePending.dispatched, true);
+  gaveUp.context.runtimeUpdatePending.polls = gaveUp.context.runtimeUpdatePollLimit() - 1;
+  const before = gaveUp.timers.size;
+  await gaveUp.context.pollRuntimeUpdate();
+  assert.equal(gaveUp.timers.size, before, "GaveUp returns to normal offer polling");
+  assert.equal(gaveUp.context.runtimeUpdatePending, null, "GaveUp no longer blocks a new update");
+  assert.equal(gaveUp.button.disabled, false);
+  assert.match(gaveUp.status.textContent, /has not completed/);
+  assert.match(gaveUp.status.textContent, /Open System from Home again/);
+  for (const phase of ["updated", "restored"]) {
+    const stale = updateFixture();
+    await stale.context.onRuntimeUpdateApply();
+    stale.context.renderRuntimeUpdate({
+      ...stale.offer,
+      controller: { phase, id: "an-earlier-update", message: "Earlier update result." },
+    });
+    assert.equal(stale.context.window.location.reloads, 0);
+    stale.context.runtimeUpdatePending.polls = stale.context.runtimeUpdatePollLimit() - 1;
+    await stale.context.pollRuntimeUpdate();
+    assert.equal(stale.context.runtimeUpdatePending, null, phase);
+    assert.equal(stale.context.runtimeUpdateInProgressSeen, false, phase);
+    assert.equal(stale.context.runtimeUpdateReleasedRequestIds.length, 1, phase);
+    assert.match(stale.context.runtimeUpdateReleasedRequestIds[0], /^[a-f0-9]{32}$/, phase);
+    assert.equal(stale.context.window.location.reloads, 0, `${phase} from an earlier request cannot reload System after GaveUp`);
+    assert.equal(stale.button.disabled, false, phase);
+    assert.match(stale.status.textContent, /has not completed/, phase);
+    const releasedId = stale.context.runtimeUpdateReleasedRequestIds[0];
+    stale.context.renderRuntimeUpdate({
+      ...stale.offer,
+      available: false,
+      controller: { phase, id: releasedId, message: "The released update finished." },
+    });
+    assert.equal(stale.context.runtimeUpdateReleasedRequestIds.length, 0, phase);
+    assert.equal(stale.context.window.location.reloads, 1, `${phase} for the released request reloads System`);
   }
 });
 
@@ -963,7 +1005,7 @@ test("matching queue confirmation and controller state prove progress after slow
   assert.equal(f.status.textContent, "Restarting to finish the update. Home is usually back within two minutes.");
 });
 
-test("only a matching queue reply confirms dispatch and an ambiguous deadline preserves the exact retry", async () => {
+test("only a matching queue reply confirms dispatch and an ambiguous deadline releases the exact retry", async () => {
   const f = updateFixture();
   f.context.fetchJson = async (_url, init) => {
     f.posts.push(init);
@@ -972,8 +1014,9 @@ test("only a matching queue reply confirms dispatch and an ambiguous deadline pr
   await f.context.onRuntimeUpdateApply();
   assert.equal(f.posts.length, 2);
   assert.equal(f.posts[0].body, f.posts[1].body);
-  assert.equal(f.context.runtimeUpdatePending.dispatched, false);
-  assert.match(f.status.textContent, /Waiting for Home to confirm/);
+  assert.equal(f.context.runtimeUpdatePending, null);
+  assert.equal(f.button.disabled, false);
+  assert.match(f.status.textContent, /did not confirm/);
   const g = updateFixture();
   g.context.fetchJson = (_url, init) => {
     g.posts.push(init);
@@ -994,8 +1037,9 @@ test("only a matching queue reply confirms dispatch and an ambiguous deadline pr
   assert.equal(g.posts[0].body, g.posts[1].body);
   assert.equal(g.approvals.length, 1);
   assert.equal(g.context.runtimeUpdateRequests.size, 0);
-  assert.equal(g.context.runtimeUpdatePending.dispatched, false);
-  assert.match(g.status.textContent, /Waiting for Home to confirm/);
+  assert.equal(g.context.runtimeUpdatePending, null);
+  assert.equal(g.button.disabled, false);
+  assert.match(g.status.textContent, /did not confirm/);
 });
 
 test("closing System aborts its owned submission and summary requests without a replay", async () => {

@@ -1,3 +1,5 @@
+import { pendingFinalityFromAnswer } from "./market-finality.js";
+
 // The protected-item listing contract, as Runtime publishes it.
 //
 // This module is the consumer half of one written agreement. Its producer is
@@ -294,6 +296,80 @@ export function viewerForListing(listing) {
 export function listingUriFromInput(value) {
   const text = String(value ?? "").trim();
   return LISTING_URI.test(text) ? text : "";
+}
+
+/** Runtime listing-read codes the page explains in its own words (issues #654, #655). */
+export const RUNTIME_LISTING_STATE_CODES = new Set([
+  "pending_finality",
+  "finalized_unsealed",
+  "no_eligible_server",
+  "pool_read_unavailable",
+]);
+
+/**
+ * User-facing copy for a typed runtime refusal code, or "" when this page has
+ * nothing specific to say.
+ *
+ * @param {string} code
+ * @param {object} [answer] When code is `pending_finality`, the full Runtime
+ *   answer; waiting copy is returned only when `ready_at` is valid.
+ */
+export function runtimeListingStateCopy(code, answer) {
+  const value = String(code || "").trim();
+  if (value === "pending_finality") {
+    if (pendingFinalityFromAnswer(answer) !== null) {
+      return "Waiting for Base to confirm this listing on chain.";
+    }
+    return "";
+  }
+  if (value === "finalized_unsealed") {
+    return "Finalized on chain. Sealing listing metadata.";
+  }
+  if (value === "no_eligible_server") {
+    return "This item's host servers are temporarily unreachable. Try again shortly.";
+  }
+  if (value === "pool_read_unavailable") {
+    return "This listing could not be opened right now.";
+  }
+  return "";
+}
+
+const MARKET_LINK_FOLDER_URI =
+  /^(?:elastos|ipfs):\/\/(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
+
+/**
+ * A listing link pasted into Marketplace Open link: `elastos://`, `ipfs://`,
+ * or `https://base.ela.city/…` with a folder CID. Returns the token URI shape
+ * the listing read expects, or "".
+ */
+export function marketListingLinkFromInput(value) {
+  let text = String(value ?? "").trim();
+  if (!text) {
+    return "";
+  }
+  text = text.replace(/^ELASTOS:\/\//i, "elastos://").replace(/^IPFS:\/\//i, "ipfs://");
+  text = text.replace(/^(elastos|ipfs):\/\/([^/?#]+)\/$/, "$1://$2");
+  text = text.replace(/^(elastos|ipfs):\/\/([^/?#]+)\/metadata\.json$/i, "$1://$2");
+  if (text.startsWith("https://")) {
+    try {
+      const url = new URL(text);
+      if (url.hostname === "base.ela.city") {
+        for (const part of url.pathname.split("/").filter(Boolean)) {
+          if (CONTENT_CID.test(part)) {
+            return `elastos://${part}`;
+          }
+        }
+      }
+    } catch {
+      return "";
+    }
+    return "";
+  }
+  const folder = text.replace(/^(ipfs:\/\/[^/]+)\/[^/]+$/, "$1");
+  if (MARKET_LINK_FOLDER_URI.test(folder)) {
+    return folder.startsWith("ipfs://") ? `elastos://${folder.slice("ipfs://".length)}` : folder;
+  }
+  return listingUriFromInput(text);
 }
 
 // The stages Runtime reports while a purchase settles, and what each one means

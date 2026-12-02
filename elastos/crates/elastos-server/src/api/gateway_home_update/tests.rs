@@ -564,6 +564,54 @@ fn system_update_completed_offer_is_bound_to_captured_source_fields_and_signers(
     assert!(check_matches_source(&source, &check));
 }
 
+#[test]
+fn system_update_queue_eligibility_uses_the_controller_phase_classification() {
+    let dir = tempfile::tempdir().unwrap();
+    let _state = test_state(dir.path());
+    let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    let context = HomeLaunchTokenContext {
+        principal_id: owner.principal_id,
+        session_id: owner.session_id,
+        proof_binding_id: Some(owner.proof_binding_id),
+        grant_id: owner.grant_id,
+    };
+    configure_update_summary(dir.path());
+    let source = crate::sources::load_trusted_sources(dir.path())
+        .unwrap()
+        .default_source()
+        .unwrap()
+        .clone();
+    let status_path = dir.path().join("update-controller/status.json");
+    let mut controller: crate::update_controller::UpdateStatus =
+        serde_json::from_slice(&std::fs::read(status_path).unwrap()).unwrap();
+    let check = cached_offer();
+    for (phase, expected) in [
+        ("ready", true),
+        ("updated", true),
+        ("restored", true),
+        ("failed", true),
+        ("staging", false),
+        ("downloading", false),
+        ("verifying", false),
+        ("restarting", false),
+        ("recovery_required", false),
+        ("idle", false),
+        ("unknown", false),
+    ] {
+        controller.phase = phase.into();
+        let summary = update_account_view(
+            dir.path(),
+            &context,
+            &controller,
+            &source,
+            Some(&check),
+            false,
+        )
+        .unwrap();
+        assert_eq!(summary["can_apply"], expected, "{phase}");
+    }
+}
+
 #[tokio::test]
 async fn system_offers_a_canary_home_its_signers_stable_release_and_binds_that_choice() {
     let dir = tempfile::tempdir().unwrap();
@@ -2632,13 +2680,14 @@ async fn update_notice_hung_close_deadline_releases_shared_worker() {
         let (_, source, key) = update_inputs(dir.path()).unwrap();
         let worker_cache = cache.clone();
         let (started, starting) = tokio::sync::oneshot::channel();
-        let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (dropped, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let (release_close, wait_close) = tokio::sync::oneshot::channel::<()>();
         let worker = tokio::spawn(async move {
             UpdateCheckCache::check_and_store(&worker_cache, key, || async move {
                 let result = crate::carrier::update_check_close_fixture(async move {
                     let _lifetime = dropped;
                     let _ = started.send(());
-                    std::future::pending::<()>().await;
+                    let _ = wait_close.await;
                 })
                 .await;
                 super::super::gateway_home_update::checked_outcome(
@@ -2654,7 +2703,21 @@ async fn update_notice_hung_close_deadline_releases_shared_worker() {
             .await
             .expect("deadline frees background waiter")
             .unwrap();
-        assert!(stopped.await.is_err());
+        assert!(
+            matches!(
+                stopped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "timed-out close must stay running instead of aborting iroh endpoint shutdown"
+        );
+        let _ = release_close.send(());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), stopped)
+                .await
+                .unwrap()
+                .is_err(),
+            "retained close task must finish and release its endpoint handle once unblocked"
+        );
         assert_eq!(
             notice_list(&app, &inbox).await,
             first,

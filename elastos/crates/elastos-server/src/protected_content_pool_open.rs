@@ -1246,7 +1246,11 @@ where
             .await?;
         let contributions = release_contributions(ports, outcome, ctx.now).await?;
 
-        // Step 9: each server's receipt and session, with fresh proofs.
+        // Step 9: each server's receipt and session, with fresh proofs. One
+        // server failing here does not discard sessions that opened cleanly.
+        let mut servers = Vec::with_capacity(prepared.len());
+        let mut session_ids = Vec::with_capacity(prepared.len());
+        let mut last_error = None;
         for server in &prepared {
             let recipient = server.recipient_identity();
             let own = contributions
@@ -1260,40 +1264,82 @@ where
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            let terminal_receipt = ports.sign_terminal_receipt_v2(
+            let terminal_receipt = match ports.sign_terminal_receipt_v2(
                 &authenticated,
                 &own,
                 recipient,
                 crate::auth::now_ts().max(ctx.now),
-            )?;
-            let opened = sessions
-                .open(
-                    &server.member,
-                    &PoolSessionOpenV1 {
-                        session_id: server.prepared.session_id,
-                        operation: operation.clone(),
-                        delivery_public_key,
-                        contributions: own,
-                        terminal_receipt,
-                    },
-                )
-                .await
-                .map_err(|error| pool_unavailable(format!("session.open: {error:?}")))?;
-            if opened.expires_at != session_end {
-                return Err(pool_unavailable("a pool session names another end".into()));
+            ) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    tracing::debug!(
+                        ?error,
+                        "pool open: a terminal receipt was not signed; skipping the server"
+                    );
+                    if let Err(close_error) = sessions
+                        .close(&server.member, server.prepared.session_id)
+                        .await
+                    {
+                        tracing::debug!(
+                            ?close_error,
+                            "pool open: a server skipped before open ends later"
+                        );
+                    }
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            let request = PoolSessionOpenV1 {
+                session_id: server.prepared.session_id,
+                operation: operation.clone(),
+                delivery_public_key,
+                contributions: own,
+                terminal_receipt,
+            };
+            let opened = sessions.open(&server.member, &request).await;
+            match opened {
+                Ok(opened) if opened.expires_at == session_end => {
+                    servers.push(server.member.clone());
+                    session_ids.push(server.prepared.session_id);
+                }
+                Ok(_) => {
+                    tracing::debug!("pool open: a server session names another end; skipping it");
+                    last_error = Some(pool_unavailable("a pool session names another end".into()));
+                    if let Err(error) = sessions
+                        .close(&server.member, server.prepared.session_id)
+                        .await
+                    {
+                        tracing::debug!(?error, "pool open: a skipped server session ends later");
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        ?error,
+                        "pool open: a server session did not open; skipping it"
+                    );
+                    last_error = Some(pool_unavailable(format!("session.open: {error:?}")));
+                    if let Err(close_error) = sessions
+                        .close(&server.member, server.prepared.session_id)
+                        .await
+                    {
+                        tracing::debug!(
+                            ?close_error,
+                            "pool open: a failed server session ends later"
+                        );
+                    }
+                }
             }
+        }
+        if servers.is_empty() {
+            return Err(last_error
+                .unwrap_or_else(|| pool_unavailable("no pool server opened the session".into())));
         }
 
         // Step 10: the delivery entry lives to the session's end.
-        let servers = prepared
-            .iter()
-            .map(|server| server.member.clone())
-            .collect::<Vec<_>>();
-        let session_ids = prepared
-            .iter()
-            .map(|server| server.prepared.session_id)
-            .collect::<Vec<_>>();
         keys.with_entry(&ctx.handle, |entry| {
+            entry.servers.clone_from(&servers);
+            entry.session_ids.clone_from(&session_ids);
+            entry.lost = vec![false; servers.len()];
             entry.operation_hash = Some(authenticated.operation_hash());
             entry.expires_at = session_end;
         })
@@ -1415,9 +1461,15 @@ fn mark_lost_if_others_live(entry: &mut PoolDeliveryEntry, index: usize) -> bool
 fn server_is_lost(error: &PoolTransportError) -> bool {
     match error {
         PoolTransportError::Unreachable | PoolTransportError::NoExactResult => true,
-        PoolTransportError::Refused(code) => {
-            matches!(code.as_str(), "unknown_session" | "session_expired")
-        }
+        PoolTransportError::Refused(code) => matches!(
+            code.as_str(),
+            "unknown_session"
+                | "session_expired"
+                | "decrypt_unavailable"
+                | "server_not_ready"
+                | "content_unavailable"
+                | "pool_busy"
+        ),
     }
 }
 

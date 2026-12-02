@@ -5,7 +5,6 @@ import {
   canPreviewObject,
   childUri,
   contentCid,
-  decimalIntegerToHexQuantity,
   hasCapability,
   inTrash,
   isArchiveObject,
@@ -22,6 +21,84 @@ import {
   viewerForProtectedContent,
   viewerOptions,
 } from "./model.js?v=download-progress-20261112";
+
+export const CREATOR_HANDOFF_URI_PREFIX = "localhost://";
+export const CREATOR_HANDOFF_URI_MAX_LEN = 512;
+const CREATOR_HANDOFF_CONTROL_CHARS = /[\x00-\x1F\x7F-\u009F]/;
+
+/** Total URI length including the `localhost://` prefix (max 512). */
+export function creatorHandoffUriWithinBounds(uri) {
+  if (typeof uri !== "string" || uri.length > CREATOR_HANDOFF_URI_MAX_LEN) {
+    return false;
+  }
+  if (uri.length <= CREATOR_HANDOFF_URI_PREFIX.length) {
+    return false;
+  }
+  if (!uri.startsWith(CREATOR_HANDOFF_URI_PREFIX)) {
+    return false;
+  }
+  if (CREATOR_HANDOFF_CONTROL_CHARS.test(uri)) {
+    return false;
+  }
+  const path = uri.slice(CREATOR_HANDOFF_URI_PREFIX.length);
+  if (!path || path.startsWith("/") || /(?:^|\/)\.\.(?:\/|$)/.test(path)) {
+    return false;
+  }
+  return true;
+}
+
+/** Return a bounded Creator handoff query, or null when Home would refuse it. */
+export function creatorHandoffQueryWithinHomeBounds(query) {
+  if (!query || typeof query !== "object" || Array.isArray(query)) {
+    return null;
+  }
+  const keys = Object.keys(query);
+  if (keys.length === 0) {
+    return {};
+  }
+  const allowedKeys = new Set(["library_uri", "library_revision", "library_name"]);
+  if (keys.some((key) => !allowedKeys.has(key))) {
+    return null;
+  }
+  const uri = query.library_uri;
+  if (!creatorHandoffUriWithinBounds(uri)) {
+    return null;
+  }
+  const revision = String(query.library_revision ?? "").trim();
+  if (!revision || revision.length > 128) {
+    return null;
+  }
+  const bounded = { library_uri: uri, library_revision: revision };
+  if (query.library_name !== undefined) {
+    const name = String(query.library_name).trim();
+    if (!name || name.length > 256) {
+      return null;
+    }
+    bounded.library_name = name;
+  }
+  return bounded;
+}
+
+/** Query Creator reads on launch after a Library protect-and-list handoff. */
+export function buildCreatorHandoffQuery(object) {
+  const uri = String(object?.uri || "").trim();
+  if (!creatorHandoffUriWithinBounds(uri)) {
+    return null;
+  }
+  const revision = String(object?.revision || "").trim();
+  if (!revision || revision.length > 128) {
+    return null;
+  }
+  const query = { library_uri: uri, library_revision: revision };
+  const name = String(object?.name || "").trim();
+  if (name) {
+    if (name.length > 256) {
+      return null;
+    }
+    query.library_name = name;
+  }
+  return creatorHandoffQueryWithinHomeBounds(query);
+}
 
 export function createLibraryActions({
   clearSelection,
@@ -386,27 +463,24 @@ export function createLibraryActions({
     const operation = (async () => {
       const decision = await showProtectAndListDialog(object);
       if (!decision) return;
-      const copies = decimalIntegerToHexQuantity(decision.copies);
-      const price = decimalIntegerToHexQuantity(decision.price);
-      setStatus(
-        `Protecting ${object.name} as ${decision.copies} ${decision.copies === "1" ? "copy" : "copies"} at ${decision.price} base units...`,
-      );
-      try {
-        await providerApi("publish", {
-          uri: object.uri,
-          if_revision: object.revision,
-          protection: {
-            mode: "runtime_custody",
-            copies,
-            price,
-          },
-        });
-      } catch (error) {
-        setStatus(protectAndListFailureStatus(object, error));
+      const query = buildCreatorHandoffQuery(object);
+      if (!query) {
+        setStatus(`Protection for ${object.name} failed.`);
         return;
       }
-      setStatus(`Protected and listed ${object.name}.`);
-      await loadCurrentFolder();
+      setStatus(`Opening Creator for ${object.name}...`);
+      let opened = openTarget("creator", query);
+      if (opened && typeof opened.then === "function") {
+        opened = await opened;
+      }
+      if (!opened) {
+        setStatus(
+          `Could not open Creator for ${object.name}. Open Creator from Home and protect this file there.`,
+          "err",
+        );
+        return;
+      }
+      setStatus(`Creator opened for ${object.name}. Finish protect and list in Creator.`);
     })();
     protectAndListInFlight.set(operationKey, operation);
     try {
@@ -416,20 +490,6 @@ export function createLibraryActions({
         protectAndListInFlight.delete(operationKey);
       }
     }
-  }
-
-  function protectAndListFailureStatus(object, error) {
-    const message = String(error?.message || error || "");
-    if (/pending/i.test(message)) {
-      return `Protection for ${object.name} is pending approval or confirmation.`;
-    }
-    if (/denied|forbidden|unauthorized|requires verified/i.test(message)) {
-      return `Protection for ${object.name} was denied.`;
-    }
-    if (/unavailable|not configured|missing/i.test(message)) {
-      return `Protection for ${object.name} is unavailable.`;
-    }
-    return `Protection for ${object.name} failed.`;
   }
 
   async function unpublishObject(object) {

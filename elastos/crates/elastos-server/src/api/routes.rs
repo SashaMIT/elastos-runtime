@@ -88,6 +88,24 @@ pub(crate) async fn community_status(
     )
 }
 
+/// Mounted only behind the daemon's shell authentication. Answer for the one
+/// requested public key so the private provider root inventory stays local.
+pub(crate) fn custody_share_probe_router<S: Clone + Send + Sync + 'static>(
+    data_dir: Option<std::path::PathBuf>,
+) -> axum::Router<S> {
+    axum::Router::new().route(
+        "/api/custody/local-share/:node_key",
+        axum::routing::get(move |Path(key): Path<String>| async move {
+            if let Some(dir) = data_dir {
+                if crate::custody_pool_setup::local_share_online(&dir, &key).await {
+                    return StatusCode::NO_CONTENT;
+                }
+            }
+            StatusCode::SERVICE_UNAVAILABLE
+        }),
+    )
+}
+
 // Capsule management
 
 #[derive(Serialize)]

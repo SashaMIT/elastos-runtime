@@ -5,7 +5,7 @@
 //! operation and terminal receipts built here are the ones a server checks.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use ed25519_dalek::Signer as _;
@@ -162,6 +162,11 @@ struct FakeServers<'a> {
     refusals: HashMap<u8, PoolTransportError>,
     /// OPEN-LOOP F2: how a server answers `session.open`.
     open_refusals: HashMap<u8, PoolTransportError>,
+    /// A deterministic refusal for the next `session.open`, independent of
+    /// the randomized prepare order.
+    next_open_refusals: Mutex<VecDeque<PoolTransportError>>,
+    /// A deterministic expiry for the next `session.open`.
+    next_open_expires_at: Mutex<VecDeque<u64>>,
     prepares: Mutex<Vec<(u8, PoolSessionPrepareV1)>>,
     opens: Mutex<Vec<(u8, PoolSessionOpenV1)>>,
     /// T4.5: how a server answers reads, set while the test runs.
@@ -179,6 +184,8 @@ impl<'a> FakeServers<'a> {
             pool,
             refusals: HashMap::new(),
             open_refusals: HashMap::new(),
+            next_open_refusals: Mutex::default(),
+            next_open_expires_at: Mutex::default(),
             prepares: Mutex::default(),
             opens: Mutex::default(),
             read_refusals: Mutex::default(),
@@ -212,6 +219,19 @@ impl<'a> FakeServers<'a> {
 
     fn refusing_opens(mut self, seed: u8, error: PoolTransportError) -> Self {
         self.open_refusals.insert(seed, error);
+        self
+    }
+
+    fn refusing_next_open(self, error: PoolTransportError) -> Self {
+        self.next_open_refusals.lock().unwrap().push_back(error);
+        self
+    }
+
+    fn expiring_next_open_at(self, expires_at: u64) -> Self {
+        self.next_open_expires_at
+            .lock()
+            .unwrap()
+            .push_back(expires_at);
         self
     }
 
@@ -278,12 +298,20 @@ impl PoolSessionCalls for FakeServers<'_> {
     ) -> Result<PoolSessionOpenedV1, PoolTransportError> {
         let seed = seed_of(server.node_public_key());
         self.opens.lock().unwrap().push((seed, req.clone()));
+        if let Some(error) = self.next_open_refusals.lock().unwrap().pop_front() {
+            return Err(error);
+        }
         if let Some(error) = self.open_refusals.get(&seed) {
             return Err(error.clone());
         }
         // T3.2 as amended: the session's end, not the operation's.
         Ok(PoolSessionOpenedV1 {
-            expires_at: req.operation.statement().session_expires_at(),
+            expires_at: self
+                .next_open_expires_at
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| req.operation.statement().session_expires_at()),
         })
     }
 
@@ -370,6 +398,7 @@ struct FakePorts<'a> {
     policy_calls: AtomicUsize,
     sign_operation_calls: AtomicUsize,
     sign_receipt_calls: AtomicUsize,
+    fail_next_receipt: AtomicBool,
     /// Every fresh rights request, and every replayed request's bytes, that
     /// passed the open's check and reached the Wallet.
     fresh: Mutex<Vec<RightsRequestV2>>,
@@ -389,6 +418,7 @@ impl<'a> FakePorts<'a> {
             policy_calls: AtomicUsize::new(0),
             sign_operation_calls: AtomicUsize::new(0),
             sign_receipt_calls: AtomicUsize::new(0),
+            fail_next_receipt: AtomicBool::new(false),
             fresh: Mutex::default(),
             replays: Mutex::default(),
             persisted: Mutex::default(),
@@ -398,6 +428,11 @@ impl<'a> FakePorts<'a> {
 
     fn wallet_calls(&self) -> usize {
         self.fresh.lock().unwrap().len() + self.replays.lock().unwrap().len()
+    }
+
+    fn failing_next_receipt(self) -> Self {
+        self.fail_next_receipt.store(true, Ordering::SeqCst);
+        self
     }
 }
 
@@ -471,6 +506,9 @@ impl PoolOpenPorts for FakePorts<'_> {
         now: u64,
     ) -> anyhow::Result<SignedTerminalReceiptV1> {
         self.sign_receipt_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next_receipt.swap(false, Ordering::SeqCst) {
+            anyhow::bail!("fixture terminal receipt signing failed");
+        }
         // The fixture contributions are issued at NOW; the clock is NOW here.
         sign_terminal_receipt_v2_with(
             &device_key(),
@@ -2490,6 +2528,164 @@ async fn stripe_moves_when_one_server_stops() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn open_keeps_the_server_that_opened_and_reads_only_from_it() {
+    let pool = pool(2);
+    let servers = FakeServers::new(&pool)
+        .refusing_next_open(PoolTransportError::Refused("server_not_ready".into()));
+    let ports = FakePorts::new(&pool, &[WalletMode::Sign]);
+    let keys = PoolDeliveryKeys::default();
+
+    let opened = opened(
+        open_pool_viewer(context(&pool, &[], None), &servers, &ports, &keys)
+            .await
+            .expect("one opened server keeps the viewer available"),
+    );
+    let attempts = servers.opened();
+    assert_eq!(attempts.len(), 2);
+    let failed = attempts[0].0;
+    let survivor = attempts[1].0;
+    assert_ne!(failed, survivor);
+    assert_eq!(opened.sessions.servers_hex().len(), 1);
+    assert_eq!(opened.sessions.session_ids_hex().len(), 1);
+    assert_eq!(
+        servers.closes.lock().unwrap().as_slice(),
+        &[(failed, [failed; 16])]
+    );
+
+    for part in striped_parts() {
+        read_pool_viewer(&handle(), part, &servers, &keys, NOW + 1)
+            .await
+            .unwrap();
+    }
+    assert!(servers.read_seeds().iter().all(|seed| *seed == survivor));
+}
+
+#[tokio::test]
+async fn receipt_failure_keeps_the_other_open_server_and_reads_from_it() {
+    let pool = pool(2);
+    let servers = FakeServers::new(&pool);
+    let ports = FakePorts::new(&pool, &[WalletMode::Sign]).failing_next_receipt();
+    let keys = PoolDeliveryKeys::default();
+
+    let opened = opened(
+        open_pool_viewer(context(&pool, &[], None), &servers, &ports, &keys)
+            .await
+            .expect("one signed server keeps the viewer available"),
+    );
+    let prepared = servers.prepared_seeds();
+    let failed = prepared[0];
+    let survivor = prepared[1];
+    assert_eq!(ports.sign_receipt_calls.load(Ordering::SeqCst), 2);
+    let attempts = servers.opened();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].0, survivor);
+    assert_eq!(
+        opened.sessions.servers_hex(),
+        [hex::encode(node_public_key(survivor).as_bytes())]
+    );
+    assert_eq!(
+        opened.sessions.session_ids_hex(),
+        [hex::encode([survivor; 16])]
+    );
+    assert_eq!(
+        servers.closes.lock().unwrap().as_slice(),
+        &[(failed, [failed; 16])]
+    );
+
+    for part in striped_parts() {
+        read_pool_viewer(&handle(), part, &servers, &keys, NOW + 1)
+            .await
+            .unwrap();
+    }
+    assert!(servers.read_seeds().iter().all(|seed| *seed == survivor));
+}
+
+#[tokio::test]
+async fn mismatched_session_end_is_closed_and_excluded_from_open_state() {
+    let pool = pool(2);
+    let servers = FakeServers::new(&pool).expiring_next_open_at(NOW + 1);
+    let ports = FakePorts::new(&pool, &[WalletMode::Sign]);
+    let keys = PoolDeliveryKeys::default();
+
+    let opened = opened(
+        open_pool_viewer(context(&pool, &[], None), &servers, &ports, &keys)
+            .await
+            .expect("the server with the valid session end keeps the viewer available"),
+    );
+    let attempts = servers.opened();
+    assert_eq!(attempts.len(), 2);
+    let mismatched = attempts[0].0;
+    let survivor = attempts[1].0;
+    let expected_servers = [hex::encode(node_public_key(survivor).as_bytes())];
+    let expected_sessions = [hex::encode([survivor; 16])];
+    assert_eq!(opened.sessions.servers_hex(), expected_servers);
+    assert_eq!(opened.sessions.session_ids_hex(), expected_sessions);
+    assert_eq!(
+        servers.closes.lock().unwrap().as_slice(),
+        &[(mismatched, [mismatched; 16])]
+    );
+    keys.with_entry(&handle(), |entry| {
+        assert_eq!(entry.servers().len(), 1);
+        assert_eq!(
+            entry.servers()[0].node_public_key(),
+            node_public_key(survivor)
+        );
+        assert_eq!(entry.session_ids(), &[[survivor; 16]]);
+    })
+    .expect("the delivery entry stays available");
+
+    read_pool_viewer(
+        &handle(),
+        ViewerPartIndexV1::ObjectChunk(0),
+        &servers,
+        &keys,
+        NOW + 1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(servers.read_seeds(), [survivor]);
+}
+
+#[tokio::test]
+async fn transient_read_refusals_move_to_the_backup_without_reopening() {
+    for refusal in [
+        "decrypt_unavailable",
+        "server_not_ready",
+        "content_unavailable",
+        "pool_busy",
+        "unknown_session",
+        "session_expired",
+    ] {
+        let pool = pool(2);
+        let keys = PoolDeliveryKeys::default();
+        let (servers, ports, _) = opened_viewer(&pool, &keys).await;
+        let order = servers
+            .prepared_seeds()
+            .into_iter()
+            .take(2)
+            .collect::<Vec<_>>();
+        let part = ViewerPartIndexV1::ObjectChunk(0);
+        let failed = order[elastos_protected_content_runtime::stripe_index(&part, 2)];
+        let backup = *order.iter().find(|seed| **seed != failed).unwrap();
+        servers.refuse_reads(failed, PoolTransportError::Refused(refusal.into()));
+
+        for _ in 0..2 {
+            read_pool_viewer(&handle(), part, &servers, &keys, NOW + 1)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            servers.read_seeds(),
+            [failed, backup, backup],
+            "refusal {refusal}"
+        );
+        assert_eq!(servers.opened().len(), 2, "refusal {refusal}");
+        assert_eq!(ports.released.lock().unwrap().len(), 1, "refusal {refusal}");
+        assert_eq!(ports.wallet_calls(), 1, "refusal {refusal}");
+    }
 }
 
 /// S4B-F2: two reads fail together against both servers. The live count

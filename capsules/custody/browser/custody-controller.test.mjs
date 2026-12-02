@@ -110,7 +110,7 @@ function boot(routes, bootOptions = {}) {
   const nodes = {
     "locked-shell": new Element(),
     "custody-shell": new Element(),
-    pools: new Element(),
+    "pools-body": new Element(),
     "hosting-node": new Element(),
     "card-file": new Element(),
   };
@@ -200,7 +200,7 @@ function boot(routes, bootOptions = {}) {
     requestTokens,
     stepUps,
     timers,
-    markup: () => nodes.pools.innerHTML,
+    markup: () => nodes["pools-body"].innerHTML,
     hostingMarkup: () => nodes["hosting-node"].innerHTML,
     tick(ms) {
       clock += ms;
@@ -457,7 +457,7 @@ test("confirm_publisher_asks_for_passkey", async () => {
   });
   try {
     await settle();
-    app.click("section", { section: "hosting" });
+    app.click("section", { section: "nodes" });
     await settle();
     assert.match(app.hostingMarkup(), new RegExp(`data-action="confirm-publisher" data-pool="${pool}"`));
     app.click("confirm-publisher", { pool });
@@ -495,7 +495,7 @@ test("stop_serving_asks_for_passkey", async () => {
   });
   try {
     await settle();
-    app.click("section", { section: "hosting" });
+    app.click("section", { section: "nodes" });
     await settle();
     assert.match(app.hostingMarkup(), new RegExp(`data-action="stop-serving" data-pool="${pool}"`));
     app.click("stop-serving", { pool });

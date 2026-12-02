@@ -19,6 +19,7 @@ import {
   saveShellSessionState,
   ignoreRepeatedAction,
   targetById,
+  catalogListsTarget,
   WINDOW_TOP_INSET,
   WINDOW_BOTTOM_INSET,
   pushUiPreferencesToFrameWindow,
@@ -372,6 +373,7 @@ const DOCUMENTS_PREFERENCES_TYPE =
 const OPAQUE_CAPSULE_ORIGIN = "null";
 const HOME_AGENT_TARGET_ID = "assistant";
 const MAX_SESSION_WINDOWS = 24;
+const CATALOG_GATED_TARGETS = ["custody"];
 function isSingleWindowTarget(targetId, summary = shellState.currentSummary) {
   const target = targetById(summary, targetId)
     || (targetId === "wallet-walletconnect" ? summary?.capsule_catalog?.capsules?.find(capsule => capsule.launchable && capsule.launch_target === targetId) : undefined);
@@ -1431,6 +1433,31 @@ function postPeopleNavigate(entry, query) {
   frame.contentWindow.postMessage({ type: "elastos.people.navigate/v1", homeToken, query }, "*");
 }
 
+function creatorNavigateFrameReady(entry, frame) {
+  return Boolean(
+    entry
+    && shellState.windows.get(entry.id) === entry
+    && entry.targetId === "creator"
+    && frame
+    && frame.dataset.route
+    && String(frame.dataset.route).includes("/apps/creator/")
+    && frame.contentWindow,
+  );
+}
+
+function postCreatorNavigate(entry, query) {
+  const frame = entry.node.querySelector(".window-frame");
+  if (!creatorNavigateFrameReady(entry, frame)) return false;
+  const homeToken = browserLaunchAuthority(frame.dataset.route)?.homeToken;
+  if (!homeToken) return false;
+  frame.contentWindow.postMessage({
+    type: "elastos.creator.navigate/v1",
+    homeToken,
+    query,
+  }, "*");
+  return true;
+}
+
 const BROWSER_ONE_WINDOW_MESSAGE =
   "Only one Browser window can be open at a time. Close the other one first.";
 let pendingBrowserWindowCreate = null;
@@ -1675,7 +1702,7 @@ function renderSystemErrorWindow({
 
 function renderTargetLaunchError(targetId, error) {
   // A selection refusal stays in the existing app, which owns its review feedback.
-  if (error?.selectionOnly) return;
+  if (error?.selectionOnly || error?.catalogGated) return;
   const title = shellState.currentSummary ? targetTitle(shellState.currentSummary, targetId) : targetId;
   console.error(`failed to launch ${targetId}`, error);
   renderSystemErrorWindow({
@@ -1780,8 +1807,22 @@ function launchActionKey(targetId, query) {
   return `open-target:${targetId}:${JSON.stringify(pairs)}`;
 }
 
+export function closeCatalogGatedWindows(summary = shellState.currentSummary) {
+  for (const entry of [...shellState.windows.values()]) {
+    if (CATALOG_GATED_TARGETS.includes(entry.targetId) && !catalogListsTarget(summary, entry.targetId)) {
+      closeWindow(entry.id);
+    }
+  }
+}
+
 export function openTarget(targetId, options = {}) {
   if (windowHooks?.holdHomeSetupAct?.(targetId) === true) {
+    return;
+  }
+  if (
+    CATALOG_GATED_TARGETS.includes(targetId)
+    && !catalogListsTarget(shellState.currentSummary, targetId)
+  ) {
     return;
   }
   if (targetId === HOME_AGENT_TARGET_ID || targetId === "home-agent") {
@@ -1954,6 +1995,9 @@ async function launchBrowserTargetWindow(targetId, options = {}) {
   if (targetId === "people" && Object.keys(options.query || {}).length > 0) {
     postPeopleNavigate(entry, options.query);
   }
+  if (targetId === "creator" && Object.keys(options.query || {}).length > 0) {
+    postCreatorNavigate(entry, options.query);
+  }
   if ((targetId === "inbox" || targetId === "wallet") && Object.keys(options.query || {}).length > 0) {
     const ok = await requestSelectionWindow(entry, options.query);
     if (!ok) throw Object.assign(new Error("The app could not select this request."), { selectionOnly: true });
@@ -1968,6 +2012,12 @@ async function createBrowserTargetWindow(targetId, options = {}) {
   const launched = options.authorizedLaunch
     ? { ...options.authorizedLaunch }
     : await requireWindowHooks().launchTarget(targetId, launchQuery);
+  if (
+    CATALOG_GATED_TARGETS.includes(targetId)
+    && !catalogListsTarget(shellState.currentSummary, targetId)
+  ) {
+    throw Object.assign(new Error("This app is not in the catalog."), { catalogGated: true });
+  }
   launched.title = canonicalTargetTitle(launched.target, launched.title);
   if (launched.attach_kind !== "iframe") {
     throw new Error(`unsupported attach kind: ${launched.attach_kind || "unknown"}`);

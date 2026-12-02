@@ -61,7 +61,6 @@ async fn audit_j4_f7_the_items_pool_members_are_asked_when_other_known_pools_fil
 
 /// J4-F8: a pool's members stay reachable after its owner has been offline
 /// for the descriptor's life. Tracked as a #388 follow-up.
-#[ignore = "tracked: #388 follow-up"]
 #[tokio::test]
 async fn audit_j4_f8_members_stay_reachable_after_the_owner_has_been_offline_for_the_descriptor_life(
 ) {
@@ -100,7 +99,7 @@ async fn audit_j4_f8_members_stay_reachable_after_the_owner_has_been_offline_for
         &EncryptedContentIdentityV1::new(Digest32::new([0x2b; 32]), 4096).unwrap(),
     );
     let resolved = home_pool_resolver(&data_dir, Arc::new(ProviderRegistry::new()))
-        .resolve(&key_envelope, &[], after)
+        .resolve_for_release(&key_envelope, &[], after)
         .await;
     assert!(
         reachable == members && resolved.is_ok(),

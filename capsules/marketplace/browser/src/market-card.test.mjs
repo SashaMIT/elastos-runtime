@@ -101,8 +101,8 @@ test("an item whose pool this Home cannot reach offers nothing to press, held or
   for (const listing of [item(), item("purchased")]) {
     const found = elements(render(listing, { access: "elsewhere", readability: "verified", hasItem: true }));
     assert.equal(found[0].tag, "span");
-    assert.equal(found[0].text, "Pool not reachable");
-    assert.equal(found[0].title, CUSTODY_ELSEWHERE_COPY.replace(/’/g, "’"));
+    assert.equal(found[0].text, "Host unreachable");
+    assert.match(found[0].title, /host servers are temporarily unreachable/i);
     assert.ok(!found.some((element) => ["buy-listing", "download-market-copy", "open-market-item"].includes(element.action)));
   }
 });

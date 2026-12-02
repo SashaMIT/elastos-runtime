@@ -2646,7 +2646,7 @@ async fn custody_boot_start_skips_only_a_home_that_never_provisioned_custody() {
     let registry = Arc::new(ProviderRegistry::new());
 
     assert_eq!(
-        start_custody_provider_at_boot(&registry, &binary, &data_dir)
+        start_custody_provider_at_boot(&registry, Some(&binary), &data_dir)
             .await
             .unwrap(),
         CustodyProviderStartup::NotProvisioned
@@ -2657,7 +2657,7 @@ async fn custody_boot_start_skips_only_a_home_that_never_provisioned_custody() {
     owner_only_dir(&inactive_custody_state_root(&data_dir));
     crate::host_trust::seed_for_test(&data_dir, true);
     assert_eq!(
-        start_custody_provider_at_boot(&registry, &binary, &data_dir)
+        start_custody_provider_at_boot(&registry, Some(&binary), &data_dir)
             .await
             .unwrap(),
         CustodyProviderStartup::NotProvisioned
@@ -2666,7 +2666,7 @@ async fn custody_boot_start_skips_only_a_home_that_never_provisioned_custody() {
     assert!(!request_log.exists());
     std::fs::write(data_dir.join("config.toml"), "protected_content = true\n").unwrap();
     assert_eq!(
-        start_custody_provider_at_boot(&registry, &binary, &data_dir)
+        start_custody_provider_at_boot(&registry, Some(&binary), &data_dir)
             .await
             .unwrap(),
         CustodyProviderStartup::Registered
@@ -2696,7 +2696,7 @@ async fn custody_boot_start_still_refuses_a_malformed_or_unreadable_root() {
     owner_only_dir(&base);
     fs::write(inactive_custody_state_root(&malformed), b"not a root").unwrap();
     fs::write(malformed.join("config.toml"), "protected_content = true\n").unwrap();
-    let error = start_custody_provider_at_boot(&registry, &binary, &malformed)
+    let error = start_custody_provider_at_boot(&registry, Some(&binary), &malformed)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("missing or unsafe"), "{error}");
@@ -2708,7 +2708,7 @@ async fn custody_boot_start_still_refuses_a_malformed_or_unreadable_root() {
     fs::create_dir_all(base.parent().unwrap()).unwrap();
     fs::write(&base, b"not a folder").unwrap();
     fs::write(unreadable.join("config.toml"), "protected_content = true\n").unwrap();
-    let error = start_custody_provider_at_boot(&registry, &binary, &unreadable)
+    let error = start_custody_provider_at_boot(&registry, Some(&binary), &unreadable)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("missing or unsafe"), "{error}");
@@ -2726,7 +2726,7 @@ async fn custody_boot_start_still_refuses_a_malformed_or_unreadable_root() {
         }
         std::os::unix::fs::symlink(&target, &base).unwrap();
         fs::write(home.join("config.toml"), "protected_content = true\n").unwrap();
-        let error = start_custody_provider_at_boot(&registry, &binary, &home)
+        let error = start_custody_provider_at_boot(&registry, Some(&binary), &home)
             .await
             .unwrap_err();
         assert!(

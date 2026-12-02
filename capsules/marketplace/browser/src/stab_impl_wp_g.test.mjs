@@ -218,7 +218,7 @@ test("a local mint offers Buy only for explicit available access", () => {
   const states = [
     ["unknown", "View", "view-listing"],
     ["unavailable", "Unavailable", null],
-    ["elsewhere", "Pool not reachable", null],
+    ["elsewhere", "Host unreachable", null],
     ["no_account", "Add a Wallet account", "open-wallet"],
     ["retrying", "Try again", "retry-access"],
     ["checking", "Checking…", null],

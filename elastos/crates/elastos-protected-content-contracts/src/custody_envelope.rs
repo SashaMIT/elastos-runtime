@@ -378,6 +378,87 @@ impl CanonicalBody for PqHybridSealedShareV1 {
     }
 }
 
+/// An optional recovery sidecar for a creator's backup CEK. It binds the
+/// encrypted backup to both the creator recovery key and the canonical
+/// custody-envelope commitment. Existing `CustodyEnvelopeV1` bytes do not
+/// change when this sidecar is absent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CreatorRecoveryWrapV1 {
+    creator_recovery_public_key: [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES],
+    envelope_commitment: Digest32,
+    encrypted_backup_cek: Vec<u8>,
+}
+
+impl std::fmt::Debug for CreatorRecoveryWrapV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CreatorRecoveryWrapV1")
+            .field("creator_recovery_public_key", &"[redacted]")
+            .field("envelope_commitment", &self.envelope_commitment)
+            .field("encrypted_backup_cek", &"[redacted]")
+            .finish()
+    }
+}
+
+impl CreatorRecoveryWrapV1 {
+    pub fn new(
+        creator_recovery_public_key: [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES],
+        envelope_commitment: Digest32,
+        encrypted_backup_cek: Vec<u8>,
+    ) -> Result<Self, ContractError> {
+        let value = Self {
+            creator_recovery_public_key,
+            envelope_commitment,
+            encrypted_backup_cek,
+        };
+        CanonicalBody::validate(&value)?;
+        Ok(value)
+    }
+
+    pub const fn creator_recovery_public_key(&self) -> &[u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
+        &self.creator_recovery_public_key
+    }
+
+    pub const fn envelope_commitment(&self) -> Digest32 {
+        self.envelope_commitment
+    }
+
+    pub fn encrypted_backup_cek(&self) -> &[u8] {
+        &self.encrypted_backup_cek
+    }
+}
+
+impl CanonicalBody for CreatorRecoveryWrapV1 {
+    const DOMAIN: &'static str = "elastos.protected-content.creator-recovery-wrap/v1";
+
+    fn validate(&self) -> Result<(), ContractError> {
+        validate_pq_hybrid_wrap_public_key(
+            &self.creator_recovery_public_key,
+            "creator_recovery_public_key",
+        )?;
+        PqHybridSealedShareV1::new(self.encrypted_backup_cek.clone())
+            .map_err(|_| ContractError::InvalidField("encrypted_backup_cek"))?;
+        Ok(())
+    }
+
+    fn encode_fields(&self, encoder: &mut Encoder) -> Result<(), ContractError> {
+        encoder.fixed(&self.creator_recovery_public_key);
+        encoder.fixed(self.envelope_commitment.as_bytes());
+        encoder.bytes(&self.encrypted_backup_cek)
+    }
+
+    fn decode_fields(decoder: &mut Decoder<'_>) -> Result<Self, ContractError> {
+        Self::new(
+            decoder.fixed()?,
+            Digest32::new(decoder.fixed()?),
+            decoder.bytes(
+                "encrypted_backup_cek",
+                PQ_HYBRID_SEALED_SHARE_ENVELOPE_BYTES,
+            )?,
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustodyEnvelopeV1 {
     manifest: CustodyEnvelopeManifestV1,
@@ -738,6 +819,58 @@ mod tests {
         assert_eq!(
             key_envelope.custody_committee_authorization(),
             envelope.manifest().custody_committee_authorization()
+        );
+    }
+
+    #[test]
+    fn creator_recovery_wrap_round_trips_as_an_optional_sidecar() {
+        let wrap = CreatorRecoveryWrapV1::new(
+            xwing_public_key_bytes(9),
+            digest(0x71),
+            stored_share(9).envelope().to_vec(),
+        )
+        .unwrap();
+        let bytes = wrap.canonical_bytes().unwrap();
+        assert!(bytes.starts_with(b"elastos.protected-content.creator-recovery-wrap/v1\0"));
+        assert_eq!(
+            CreatorRecoveryWrapV1::from_canonical_bytes(&bytes).unwrap(),
+            wrap
+        );
+        assert_eq!(wrap.envelope_commitment(), digest(0x71));
+        assert_eq!(
+            wrap.creator_recovery_public_key(),
+            &xwing_public_key_bytes(9)
+        );
+
+        let rebound = CreatorRecoveryWrapV1::new(
+            xwing_public_key_bytes(9),
+            digest(0x72),
+            stored_share(9).envelope().to_vec(),
+        )
+        .unwrap();
+        assert_ne!(
+            wrap.canonical_hash().unwrap(),
+            rebound.canonical_hash().unwrap()
+        );
+    }
+
+    #[test]
+    fn creator_recovery_wrap_rejects_invalid_key_and_ciphertext() {
+        assert_eq!(
+            CreatorRecoveryWrapV1::new(
+                [0; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES],
+                digest(0x71),
+                stored_share(9).envelope().to_vec(),
+            ),
+            Err(ContractError::InvalidField("creator_recovery_public_key"))
+        );
+        assert_eq!(
+            CreatorRecoveryWrapV1::new(
+                xwing_public_key_bytes(9),
+                digest(0x71),
+                vec![0; PQ_HYBRID_SEALED_SHARE_ENVELOPE_BYTES - 1],
+            ),
+            Err(ContractError::InvalidField("encrypted_backup_cek"))
         );
     }
 

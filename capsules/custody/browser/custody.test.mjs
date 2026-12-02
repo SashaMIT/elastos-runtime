@@ -186,6 +186,7 @@ test("termLabel names the three presets", () => {
   assert.equal(termLabel(182), "6 months");
   assert.equal(termLabel(365), "1 year");
   assert.equal(termLabel(730), "2 years");
+  assert.equal(termLabel(65535), "No expiry (evergreen)");
   assert.equal(termLabel(90), "90 days");
 });
 
@@ -537,7 +538,7 @@ function servingSummary(overrides = {}) {
 
 // Plan B T2.3: `summary.serving` is a list, one entry per served pool.
 function hostingState(serving, address = null) {
-  const state = hostileState({ section: "hosting" });
+  const state = hostileState({ section: "nodes" });
   state.summary.serving = serving === null ? [] : [serving];
   state.summary.local_node = { ...state.summary.local_node, address };
   return state;
@@ -901,7 +902,7 @@ test("Hosting offers custody with a switch, Run by, Location and roles", () => {
   assert.match(switchOf(html), /role="switch"/);
   assert.match(switchOf(html), /aria-checked="false"/);
   assert.doesNotMatch(switchOf(html), /disabled/);
-  assert.match(html, />Offer custody to my contacts</);
+  assert.match(html, />Allow pool hosting</);
   assert.ok(html.includes(PRIVACY_LINE));
   assert.match(html, /<input class="cp-input" id="offer-run-by" [^>]*value="Bob"[^>]*>/);
   assert.match(html, /<input class="cp-input" id="offer-location" [^>]*value="Porto"[^>]*>/);
@@ -914,27 +915,23 @@ test("Hosting offers custody with a switch, Run by, Location and roles", () => {
 
   // On: the switch shows it, and the labels are what contacts see.
   const on = createView(offerState(offerView({ enabled: true }))).hostingMarkup();
+  assert.match(on, />Turn off pool hosting</);
   assert.match(switchOf(on), /aria-checked="true"/);
   assert.doesNotMatch(switchOf(on), /disabled/);
   assert.match(on, /id="offer-run-by" [^>]*disabled/);
   assert.ok(on.includes(PRIVACY_LINE));
 });
 
-test("a Home that holds a custody state can only turn the offer off", () => {
+test("a Home that holds a custody state can still manage its hosting offer", () => {
   const off = createView(offerState(offerView({ holds_custody_state: true }))).hostingMarkup();
-  assert.match(switchOf(off), /disabled/);
-  assert.ok(off.includes(HOLDS_LINE));
+  assert.doesNotMatch(switchOf(off), /disabled/);
+  assert.doesNotMatch(off, new RegExp(HOLDS_LINE));
   const on = createView(offerState(offerView({ holds_custody_state: true, enabled: true }))).hostingMarkup();
   assert.match(switchOf(on), /aria-checked="true"/);
   assert.doesNotMatch(switchOf(on), /disabled/);
-  assert.ok(!on.includes(HOLDS_LINE));
-  // A Home that cannot offer has no use for custody messages.
-  const silent = createView(offerState(offerView({ holds_custody_state: true, messages_enabled: false }))).hostingMarkup();
-  assert.ok(!silent.includes(MESSAGES_OFF_LINE));
-  assert.doesNotMatch(silent, /data-action="offer-messages"/);
-  // One already on can still be reached by contacts, so the warning stays.
-  const reachable = createView(offerState(offerView({ holds_custody_state: true, enabled: true, messages_enabled: false }))).hostingMarkup();
-  assert.ok(reachable.includes(MESSAGES_OFF_LINE));
+  const messagesOff = createView(offerState(offerView({ holds_custody_state: true, messages_enabled: false }))).hostingMarkup();
+  assert.ok(messagesOff.includes(MESSAGES_OFF_LINE));
+  assert.match(messagesOff, /data-action="offer-messages"/);
 });
 
 test("the offer card warns while custody messages are off, on or off", () => {
@@ -982,7 +979,7 @@ test("the offer card shows on a Home that serves other pools too", () => {
   serving.summary.serving = [servingSummary()];
   const html = createView(serving).hostingMarkup();
   assert.match(html, /holds a key share/);
-  assert.match(html, /Offer custody to my contacts/);
+  assert.match(html, /Allow pool hosting/);
   assert.ok(html.indexOf("cp-switch") < html.indexOf("holds a key share"));
   // Without a summary the card waits.
   assert.equal(createView({ ...offerState(offerView()), summary: null }).hostingMarkup(), "");
@@ -1332,7 +1329,7 @@ test("a failed find or ask shows its refusal in the finder", () => {
   const failed = finderOf(createView(finderState(null, {
     failed: requestErrorView({ code: "messages_not_enabled" }),
   })).poolsMarkup());
-  assert.match(failed, /Enable custody messages in Hosting first\./);
+  assert.match(failed, /Enable custody messages in Nodes first\./);
   assert.match(failed, /data-action="find-retry"/);
   const ask = finderOf(createView(finderState([], { askError: requestErrorView({ code: "already_requested" }) })).poolsMarkup());
   assert.match(ask, /You already asked this Home\. Wait for its answer\./);
@@ -1344,7 +1341,7 @@ test("every node request refusal has its own line", () => {
     too_many_requests: "Too many open requests. Wait for some answers first.",
     pool_installed: "The pool is already installed.",
     no_signing_key: "Create the pool signing key first.",
-    messages_not_enabled: "Enable custody messages in Hosting first.",
+    messages_not_enabled: "Enable custody messages in Nodes first.",
     not_contact: "This Profile is not one of your contacts.",
     needs_update: NEEDS_UPDATE_LINE,
     bad_term: "Choose a pool term first.",
@@ -2356,7 +2353,7 @@ test("a waiting notice says when this Home's custody messages are off", () => {
   assert.deepEqual(off("pending"), {
     word: "Waiting: custody messages are off on this Home",
     tone: "pending",
-    hint: "Enable custody messages in Hosting first.",
+    hint: "Enable custody messages in Nodes first.",
   });
   // Every other state keeps its words.
   assert.deepEqual(off("delivered"), { word: "Told", tone: "ok" });
@@ -2416,7 +2413,7 @@ test("waiting notices name this Home's custody messages only when the offer read
     { share: 4, recipient_name: "Una", state: "pending" },
   ]);
   const waiting = "Waiting: custody messages are off on this Home";
-  const hint = "Enable custody messages in Hosting first.";
+  const hint = "Enable custody messages in Nodes first.";
   // Not read yet, or on: the usual words.
   for (const view of [null, readOffer({ enabled: false, messages_enabled: true })]) {
     state.offer = { view };
@@ -2489,7 +2486,7 @@ test("renders_known_pools_and_add_form", () => {
   const html = createView(state).poolsMarkup();
   const card = html.slice(html.indexOf('aria-labelledby="known-pools-title"'));
   assert.ok(card.length > 0, "the Pools screen ends with the pools this Home uses");
-  assert.match(card, />Pools this Home uses</);
+  assert.match(card, />Pools this Home uses for content</);
   assert.ok(card.includes(KNOWN_POOLS_LINE));
   assert.equal(KNOWN_POOLS_LINE, "Add a pool to mint into it, and to buy and play items that its nodes keep.");
   // Two readable pools; the row without a pool is left out.
@@ -2513,7 +2510,7 @@ test("renders_known_pools_and_add_form", () => {
 
   // A Home without its own pool shows the card too.
   const preparing = hostileState({ step: "prepare" });
-  assert.match(createView(preparing).poolsMarkup(), />Pools this Home uses</);
+  assert.match(createView(preparing).poolsMarkup(), />Pools this Home uses for content</);
   assert.equal(KNOWN_POOL_ADD_OPERATION, "custody.known_pool.add");
 });
 
@@ -2556,9 +2553,19 @@ test("add_pool_refusal_codes_show_own_words", () => {
 
 // #388 A1: an everyday Home takes no Hosting role; Custody says why.
 test("host_trust_required maps to its custody copy", () => {
-  assert.equal(HOST_TRUST_REQUIRED_LINE, "This Home is not set up as a WCI-operated host.");
+  assert.match(HOST_TRUST_REQUIRED_LINE, /custody host init/);
+  assert.match(errorView({ code: "storage_max_unset", fix: "run elastos custody host init" }).reason, /Fix: run elastos custody host init/);
+  assert.match(errorView({ code: "too_many_pools" }).line, /as many pools/);
   assert.deepEqual(errorView({ code: "host_trust_required", detail: "operator setting" }), {
-    line: "This Home is not set up as a WCI-operated host.",
-    reason: "",
+    line: HOST_TRUST_REQUIRED_LINE,
+    reason: "Reason: operator setting",
+  });
+});
+
+test("summaryBadge returns Loading while summary is null", () => {
+  assert.deepEqual(createView({ summary: null, slots: [], step: "prepare" }).summaryBadge(), {
+    text: "Loading",
+    tone: "pending",
+    servingCount: 0,
   });
 });

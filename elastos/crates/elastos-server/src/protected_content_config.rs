@@ -28,6 +28,7 @@ use elastos_protected_content_provider_contracts::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::api::gateway_public_web_viewer::PublicWebViewerConfig;
 use crate::collaboration_config::{create_owner_only_file, read_owner_only_file, write_receipt};
 use crate::custody_node_card::{encode_node_card, fingerprint};
 use crate::protected_content_runtime::{
@@ -75,6 +76,117 @@ const PROVEN_HAS_ACCESS_SELECTOR: &str = "0x54d42821";
 /// chain-provider capsule at Init.
 const MIN_EVIDENCE_RPC_SOURCES: usize = 2;
 const MAX_EVIDENCE_RPC_SOURCES: usize = 5;
+const MAX_PUBLIC_WEB_VIEWER_CONFIG_BYTES: usize = 16 * 1024;
+const PUBLIC_WEB_VIEWER_CONFIG_FILE: &str = "public-web-viewer.json";
+const PUBLIC_WEB_VIEWER_ENV_PREFIX: &str = "ELASTOS_PUBLIC_WEB_VIEWER_";
+
+/// Load the opt-in public web viewer configuration. The owner-only file
+/// supplies the base configuration; explicit environment values override it.
+pub(crate) fn load_public_web_viewer_config(
+    data_dir: &Path,
+) -> anyhow::Result<PublicWebViewerConfig> {
+    load_public_web_viewer_config_with_env(data_dir, |name| match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{name} is not valid Unicode")
+        }
+    })
+}
+
+fn load_public_web_viewer_config_with_env(
+    data_dir: &Path,
+    env: impl Fn(&str) -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<PublicWebViewerConfig> {
+    let path = protected_content_root(data_dir).join(PUBLIC_WEB_VIEWER_CONFIG_FILE);
+    let mut config = match std::fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let bytes = read_owner_only_file(
+                &path,
+                MAX_PUBLIC_WEB_VIEWER_CONFIG_BYTES,
+                "public web viewer configuration",
+            )?;
+            serde_json::from_slice(&bytes).context("public web viewer configuration is invalid")?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            PublicWebViewerConfig::default()
+        }
+        Err(error) => {
+            return Err(error).context("failed to inspect public web viewer configuration");
+        }
+    };
+
+    if let Some(value) = public_web_viewer_env(&env, "ENABLED")? {
+        config.enabled = parse_public_web_viewer_env(&value, "ENABLED")?;
+    }
+    if let Some(value) = public_web_viewer_env(&env, "ALLOWED_ORIGINS")? {
+        config.allowed_web_origins = value.split(',').map(str::trim).map(str::to_owned).collect();
+    }
+    if let Some(value) = public_web_viewer_env(&env, "SIWE_DOMAIN")? {
+        config.siwe_domain = value;
+    }
+    if let Some(value) = public_web_viewer_env(&env, "CHAIN_ID")? {
+        config.expected_chain_id = parse_public_web_viewer_env(&value, "CHAIN_ID")?;
+    }
+    if let Some(value) = public_web_viewer_env(&env, "TRUST_FORWARDED_FOR")? {
+        config.trust_forwarded_for = parse_public_web_viewer_env(&value, "TRUST_FORWARDED_FOR")?;
+    }
+    if let Some(value) = public_web_viewer_env(&env, "NONCE_TTL_SECS")? {
+        config.nonce_ttl_secs = parse_public_web_viewer_env(&value, "NONCE_TTL_SECS")?;
+    }
+    if let Some(value) = public_web_viewer_env(&env, "MAX_PENDING_NONCES")? {
+        config.max_pending_nonces = parse_public_web_viewer_env(&value, "MAX_PENDING_NONCES")?;
+    }
+    if let Some(value) = public_web_viewer_env(&env, "SESSION_TTL_SECS")? {
+        config.session_ttl_secs = parse_public_web_viewer_env(&value, "SESSION_TTL_SECS")?;
+    }
+    if let Some(value) = public_web_viewer_env(&env, "GLOBAL_MAX_CONCURRENT_STREAMS")? {
+        config.global_max_concurrent_streams =
+            parse_public_web_viewer_env(&value, "GLOBAL_MAX_CONCURRENT_STREAMS")?;
+    }
+    if let Some(value) = public_web_viewer_env(&env, "PER_IP_MAX_CONCURRENT_STREAMS")? {
+        config.per_ip_max_concurrent_streams =
+            parse_public_web_viewer_env(&value, "PER_IP_MAX_CONCURRENT_STREAMS")?;
+    }
+    if let Some(value) = public_web_viewer_env(&env, "PER_WALLET_MAX_CONCURRENT_STREAMS")? {
+        config.per_wallet_max_concurrent_streams =
+            parse_public_web_viewer_env(&value, "PER_WALLET_MAX_CONCURRENT_STREAMS")?;
+    }
+    if let Some(value) = public_web_viewer_env(&env, "PER_IP_REQUESTS_PER_MIN")? {
+        config.per_ip_requests_per_min =
+            parse_public_web_viewer_env(&value, "PER_IP_REQUESTS_PER_MIN")?;
+    }
+    if let Some(value) = public_web_viewer_env(&env, "PER_WALLET_REQUESTS_PER_MIN")? {
+        config.per_wallet_requests_per_min =
+            parse_public_web_viewer_env(&value, "PER_WALLET_REQUESTS_PER_MIN")?;
+    }
+    if let Some(value) = public_web_viewer_env(&env, "MAX_TEMP_STAGING_BYTES")? {
+        config.max_temp_staging_bytes =
+            parse_public_web_viewer_env(&value, "MAX_TEMP_STAGING_BYTES")?;
+    }
+
+    config
+        .validate()
+        .map_err(|error| anyhow::anyhow!("public web viewer configuration is invalid: {error}"))?;
+    Ok(config)
+}
+
+fn public_web_viewer_env(
+    env: &impl Fn(&str) -> anyhow::Result<Option<String>>,
+    suffix: &str,
+) -> anyhow::Result<Option<String>> {
+    env(&format!("{PUBLIC_WEB_VIEWER_ENV_PREFIX}{suffix}"))
+}
+
+fn parse_public_web_viewer_env<T>(value: &str, name: &str) -> anyhow::Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    value
+        .parse()
+        .map_err(|error| anyhow::anyhow!("invalid {PUBLIC_WEB_VIEWER_ENV_PREFIX}{name}: {error}"))
+}
 
 #[derive(Debug, Subcommand)]
 pub enum ProtectedContentConfigCommand {
@@ -957,6 +1069,160 @@ pub fn ensure_default_chain_provider_config(data_dir: &Path) -> anyhow::Result<b
     Ok(true)
 }
 
+/// Optional deployment default for Homes that have no custody pool of their
+/// own and have not pinned one. The value is a generic `elastos-pool:`
+/// address; deployments may point it at any pool.
+pub(crate) const DEFAULT_CUSTODY_POOL_ADDRESS_ENV: &str = "ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS";
+
+fn custody_pool_auto_pin_candidate(
+    custom_configured: bool,
+    discovered_default: Option<&str>,
+) -> Option<&str> {
+    (!custom_configured)
+        .then_some(discovered_default?)
+        .map(str::trim)
+        .filter(|address| !address.is_empty())
+}
+
+const MAX_READ_ONLY_SERVED_POOLS_BYTES: usize = 1024 * 1024;
+const MAX_READ_ONLY_SERVED_CONSENT_BYTES: usize = 1024;
+const MAX_READ_ONLY_SERVED_POOL_BYTES: usize = 16 * 1024;
+const SERVED_POOLS_SCHEMA_V2: &str = "elastos.protected-content.custody-served-pools/v2";
+const SERVED_CONSENT_SCHEMA_V1: &str = "elastos.protected-content.custody-served-consent/v1";
+const SERVED_POOL_SCHEMA_V1: &str = "elastos.protected-content.custody-served-pool/v1";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadOnlyServedPoolsFileV2 {
+    schema: String,
+    entries: std::collections::BTreeMap<String, crate::custody_consent::ServedPoolEntryV2>,
+    #[serde(default)]
+    v1_needs_attention: Vec<String>,
+    #[serde(default, rename = "own_root_admin_profile_did")]
+    _own_root_admin_profile_did: Option<String>,
+    #[serde(default, rename = "replica_grant_owners")]
+    _replica_grant_owners: std::collections::BTreeSet<String>,
+}
+
+fn path_present_read_only(path: &Path, label: &str) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(anyhow::Error::new(error).context(format!("{label} is unavailable"))),
+    }
+}
+
+fn legacy_served_pool_file_present(
+    data_dir: &Path,
+    file_name: &str,
+    schema: &str,
+    max_bytes: usize,
+    label: &str,
+) -> anyhow::Result<bool> {
+    let path = protected_content_root(data_dir).join(file_name);
+    if !path_present_read_only(&path, label)? {
+        return Ok(false);
+    }
+    let bytes = read_owner_only_file(&path, max_bytes, label)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).with_context(|| format!("{label} is invalid"))?;
+    anyhow::ensure!(value["schema"] == schema, "{label} has an unknown schema");
+    Ok(true)
+}
+
+/// Whether this Home has served-pool state, without migrating legacy grants
+/// or changing any custody file. Read surfaces use this instead of
+/// `served_pools`, whose compatibility loader may finish a legacy migration.
+pub(crate) fn served_custody_pool_configured_read_only(data_dir: &Path) -> anyhow::Result<bool> {
+    let path = protected_content_root(data_dir).join(crate::custody_consent::SERVED_POOLS_FILE);
+    if path_present_read_only(&path, "custody served pools")? {
+        let bytes = read_owner_only_file(
+            &path,
+            MAX_READ_ONLY_SERVED_POOLS_BYTES,
+            "custody served pools",
+        )?;
+        let file: ReadOnlyServedPoolsFileV2 =
+            serde_json::from_slice(&bytes).context("custody served pools are invalid")?;
+        anyhow::ensure!(
+            file.schema == SERVED_POOLS_SCHEMA_V2,
+            "custody served pools have an unknown schema"
+        );
+        anyhow::ensure!(
+            file.entries.len() <= crate::custody_release_limits::CUSTODY_NODE_SETTINGS.max_pools,
+            "custody served pools exceed their entry limit"
+        );
+        anyhow::ensure!(
+            file.entries
+                .values()
+                .all(|entry| custody_provider::is_custody_root_path(&entry.root_path)),
+            "custody served pools contain an invalid root"
+        );
+        return Ok(!file.entries.is_empty() || !file.v1_needs_attention.is_empty());
+    }
+
+    let consent = legacy_served_pool_file_present(
+        data_dir,
+        "custody-served-consent.json",
+        SERVED_CONSENT_SCHEMA_V1,
+        MAX_READ_ONLY_SERVED_CONSENT_BYTES,
+        "custody served consent",
+    )?;
+    let pool = legacy_served_pool_file_present(
+        data_dir,
+        "custody-served-pool.json",
+        SERVED_POOL_SCHEMA_V1,
+        MAX_READ_ONLY_SERVED_POOL_BYTES,
+        "custody served pool",
+    )?;
+    Ok(consent || pool)
+}
+
+pub(crate) fn custom_custody_pool_configured(data_dir: &Path) -> anyhow::Result<bool> {
+    let installed = crate::custody_pool_setup::pool_installed(data_dir)?;
+    let served = served_custody_pool_configured_read_only(data_dir)?;
+    let known = crate::custody_pool_resolver::known_pools(data_dir)?;
+    Ok(installed || served || !known.is_empty())
+}
+
+/// Pin a deployment's default pool only for a Home with no custom pool.
+///
+/// `add_known_pool` resolves the address's `pool_did`, fetches the pool's
+/// signed descriptor, verifies that the descriptor names the same pool, and
+/// retains its signed member routes. This function supplies no WCI-specific
+/// identity or endpoint; a custom pool and a future deployment use the same
+/// path.
+#[allow(
+    dead_code,
+    reason = "reserved for an authenticated admin setup flow; catalog reads cannot call it"
+)]
+pub(crate) async fn ensure_default_custody_pool(
+    _write: &crate::custody_consent::CustodyWriteGuard,
+    data_dir: &Path,
+    registry: std::sync::Arc<elastos_runtime::provider::ProviderRegistry>,
+    discovered_default: Option<&str>,
+    now: u64,
+) -> anyhow::Result<bool> {
+    if !crate::protected_content_runtime::protected_content_enabled(data_dir) {
+        return Ok(false);
+    }
+    let Some(address) = custody_pool_auto_pin_candidate(
+        custom_custody_pool_configured(data_dir)?,
+        discovered_default,
+    ) else {
+        return Ok(false);
+    };
+    crate::custody_pool_descriptor::parse_pool_address(address)
+        .context("the default custody pool address is invalid")?;
+
+    // Recheck while the caller's authorized custody write stays serialized
+    // with every other pool change.
+    if custom_custody_pool_configured(data_dir)? {
+        return Ok(false);
+    }
+    crate::custody_pool_resolver::add_known_pool(_write, data_dir, registry, address, now).await?;
+    Ok(true)
+}
+
 /// Doc-backed shape rule for private chain endpoints (see the chain-provider
 /// capsule's admission checks): https, or http against loopback only, and no
 /// credentials in the URL.
@@ -1574,6 +1840,182 @@ pub(crate) fn validated_custody_node_label(value: &str, label: &str) -> anyhow::
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn public_web_viewer_config_defaults_when_file_and_environment_are_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = load_public_web_viewer_config_with_env(dir.path(), |_| Ok(None)).unwrap();
+        let defaults = PublicWebViewerConfig::default();
+
+        assert_eq!(config.enabled, defaults.enabled);
+        assert_eq!(config.allowed_web_origins, defaults.allowed_web_origins);
+        assert_eq!(config.siwe_domain, defaults.siwe_domain);
+        assert_eq!(config.expected_chain_id, defaults.expected_chain_id);
+        assert_eq!(config.nonce_ttl_secs, defaults.nonce_ttl_secs);
+        assert_eq!(config.max_pending_nonces, defaults.max_pending_nonces);
+        assert_eq!(config.session_ttl_secs, defaults.session_ttl_secs);
+        assert_eq!(
+            config.global_max_concurrent_streams,
+            defaults.global_max_concurrent_streams
+        );
+        assert_eq!(
+            config.per_ip_max_concurrent_streams,
+            defaults.per_ip_max_concurrent_streams
+        );
+        assert_eq!(
+            config.per_wallet_max_concurrent_streams,
+            defaults.per_wallet_max_concurrent_streams
+        );
+        assert_eq!(
+            config.per_ip_requests_per_min,
+            defaults.per_ip_requests_per_min
+        );
+        assert_eq!(
+            config.per_wallet_requests_per_min,
+            defaults.per_wallet_requests_per_min
+        );
+        assert_eq!(
+            config.max_temp_staging_bytes,
+            defaults.max_temp_staging_bytes
+        );
+        assert_eq!(config.trust_forwarded_for, defaults.trust_forwarded_for);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_web_viewer_config_loads_partial_owner_only_file_over_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = protected_content_root(dir.path());
+        owner_only_dir(&root);
+        create_owner_only_file(
+            &root.join(PUBLIC_WEB_VIEWER_CONFIG_FILE),
+            &serde_json::to_vec(&serde_json::json!({
+                "enabled": true,
+                "allowed_web_origins": ["https://base.ela.city"],
+                "siwe_domain": "base.ela.city",
+                "session_ttl_secs": 120
+            }))
+            .unwrap(),
+            "public web viewer configuration",
+        )
+        .unwrap();
+
+        let config = load_public_web_viewer_config_with_env(dir.path(), |_| Ok(None)).unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.allowed_web_origins, ["https://base.ela.city"]);
+        assert_eq!(config.session_ttl_secs, 120);
+        assert_eq!(
+            config.max_pending_nonces,
+            PublicWebViewerConfig::default().max_pending_nonces
+        );
+    }
+
+    #[test]
+    fn public_web_viewer_config_applies_valid_environment_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let environment = [
+            ("ELASTOS_PUBLIC_WEB_VIEWER_ENABLED", "true"),
+            (
+                "ELASTOS_PUBLIC_WEB_VIEWER_ALLOWED_ORIGINS",
+                "https://viewer.example, https://viewer.example",
+            ),
+            ("ELASTOS_PUBLIC_WEB_VIEWER_SIWE_DOMAIN", "viewer.example"),
+            ("ELASTOS_PUBLIC_WEB_VIEWER_CHAIN_ID", "1"),
+            ("ELASTOS_PUBLIC_WEB_VIEWER_TRUST_FORWARDED_FOR", "true"),
+            ("ELASTOS_PUBLIC_WEB_VIEWER_NONCE_TTL_SECS", "120"),
+            ("ELASTOS_PUBLIC_WEB_VIEWER_MAX_PENDING_NONCES", "8"),
+            ("ELASTOS_PUBLIC_WEB_VIEWER_SESSION_TTL_SECS", "180"),
+            (
+                "ELASTOS_PUBLIC_WEB_VIEWER_GLOBAL_MAX_CONCURRENT_STREAMS",
+                "10",
+            ),
+            (
+                "ELASTOS_PUBLIC_WEB_VIEWER_PER_IP_MAX_CONCURRENT_STREAMS",
+                "2",
+            ),
+            (
+                "ELASTOS_PUBLIC_WEB_VIEWER_PER_WALLET_MAX_CONCURRENT_STREAMS",
+                "3",
+            ),
+            ("ELASTOS_PUBLIC_WEB_VIEWER_PER_IP_REQUESTS_PER_MIN", "4"),
+            ("ELASTOS_PUBLIC_WEB_VIEWER_PER_WALLET_REQUESTS_PER_MIN", "5"),
+            ("ELASTOS_PUBLIC_WEB_VIEWER_MAX_TEMP_STAGING_BYTES", "1024"),
+        ];
+        let config = load_public_web_viewer_config_with_env(dir.path(), |name| {
+            Ok(environment
+                .iter()
+                .find_map(|(key, value)| (*key == name).then(|| (*value).to_string())))
+        })
+        .unwrap();
+
+        assert!(config.enabled);
+        assert_eq!(
+            config.allowed_web_origins,
+            [
+                "https://viewer.example".to_string(),
+                "https://viewer.example".to_string(),
+            ]
+        );
+        assert_eq!(config.siwe_domain, "viewer.example");
+        assert_eq!(config.expected_chain_id, 1);
+        assert!(config.trust_forwarded_for);
+        assert_eq!(config.nonce_ttl_secs, 120);
+        assert_eq!(config.max_pending_nonces, 8);
+        assert_eq!(config.session_ttl_secs, 180);
+        assert_eq!(config.global_max_concurrent_streams, 10);
+        assert_eq!(config.per_ip_max_concurrent_streams, 2);
+        assert_eq!(config.per_wallet_max_concurrent_streams, 3);
+        assert_eq!(config.per_ip_requests_per_min, 4);
+        assert_eq!(config.per_wallet_requests_per_min, 5);
+        assert_eq!(config.max_temp_staging_bytes, 1024);
+    }
+
+    #[test]
+    fn public_web_viewer_config_rejects_invalid_origin_and_limit_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let invalid_origin = [
+            ("ELASTOS_PUBLIC_WEB_VIEWER_ENABLED", "true"),
+            (
+                "ELASTOS_PUBLIC_WEB_VIEWER_ALLOWED_ORIGINS",
+                "http://viewer.example",
+            ),
+            ("ELASTOS_PUBLIC_WEB_VIEWER_SIWE_DOMAIN", "viewer.example"),
+        ];
+        let origin_error = load_public_web_viewer_config_with_env(dir.path(), |name| {
+            Ok(invalid_origin
+                .iter()
+                .find_map(|(key, value)| (*key == name).then(|| (*value).to_string())))
+        })
+        .unwrap_err();
+        assert!(origin_error
+            .to_string()
+            .contains("origins require HTTPS except explicit loopback development ports"));
+
+        let invalid_limit = [("ELASTOS_PUBLIC_WEB_VIEWER_NONCE_TTL_SECS", "601")];
+        let limit_error = load_public_web_viewer_config_with_env(dir.path(), |name| {
+            Ok(invalid_limit
+                .iter()
+                .find_map(|(key, value)| (*key == name).then(|| (*value).to_string())))
+        })
+        .unwrap_err();
+        assert!(limit_error
+            .to_string()
+            .contains("nonce TTL is outside the safe range"));
+    }
+
+    #[test]
+    fn public_web_viewer_config_propagates_environment_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = load_public_web_viewer_config_with_env(dir.path(), |name| {
+            if name == "ELASTOS_PUBLIC_WEB_VIEWER_ENABLED" {
+                anyhow::bail!("environment value is not Unicode")
+            }
+            Ok(None)
+        })
+        .unwrap_err();
+
+        assert!(error.to_string().contains("not Unicode"));
+    }
 
     #[test]
     fn contract_address_accepts_mixed_case_and_normalizes_to_lowercase() {
@@ -2750,6 +3192,20 @@ pub(crate) mod tests {
 
         assert!(!ensure_default_chain_provider_config(&data_dir).unwrap());
         assert!(!data_dir.join("protected-content").exists());
+    }
+
+    #[test]
+    fn default_pool_auto_pin_is_generic_and_yields_to_custom_configuration() {
+        assert_eq!(
+            custody_pool_auto_pin_candidate(true, Some("elastos-pool:custom-default")),
+            None
+        );
+        assert_eq!(
+            custody_pool_auto_pin_candidate(false, Some("elastos-pool:discovered-default")),
+            Some("elastos-pool:discovered-default")
+        );
+        assert_eq!(custody_pool_auto_pin_candidate(false, None), None);
+        assert_eq!(custody_pool_auto_pin_candidate(false, Some("  ")), None);
     }
 
     #[cfg(unix)]

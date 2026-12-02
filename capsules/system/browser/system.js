@@ -55,6 +55,7 @@ let recoveryProfileRequired = false;
 let recoveryProfileStatus = "unavailable";
 let recoveryProfileDraftInitialized = false;
 let recoveryExportBusy = false;
+let recoveryStatusSnapshot = null;
 const recoveryImportInput = document.querySelector("#recovery-import");
 const recoveryPasswordInput = document.querySelector("#recovery-password");
 const recoveryStatusNode = document.querySelector('[data-field="recovery-status"]');
@@ -153,6 +154,9 @@ let runtimeUpdateBusy = false;
 let runtimeUpdateActive = true;
 let runtimeUpdateTimer = 0;
 let runtimeUpdateReconnects = 0;
+// Released requests no longer block the controls, but their ids still let a later controller
+// result replace the timeout message without confusing it with an earlier update.
+let runtimeUpdateReleasedRequestIds = [];
 // Set once this page has seen an update in progress (its own request accepted, or a controller phase
 // from staging to restarting). Home may finish restarting between two polls, so the page does not try
 // to observe the restart itself: after this, the update finishing or Home refusing this page's old
@@ -3177,6 +3181,9 @@ function recoveryAttentionNote(status) {
 }
 
 function setRecoveryStatus(status) {
+  if (status && typeof status === "object") {
+    recoveryStatusSnapshot = status;
+  }
   if (recoveryProfileStatus === "unavailable") {
     showRecoveryStatus("Unavailable", "error");
     showRecoveryNote("Profile setup could not be checked. Refresh System and try again.", "error");
@@ -3267,8 +3274,21 @@ async function onRecoveryDownload(options = {}) {
     notifyHomeSummaryChanged();
     return true;
   } catch (error) {
-    showRecoveryStatus("Not set", "error");
-    showRecoveryNote(String(error.message || error), "error");
+    const cancelled = error?.name === "NotAllowedError" || error?.name === "AbortError"
+      || /cancelled|canceled|not allowed/i.test(readText(error?.message));
+    if (cancelled) {
+      if (recoveryStatusSnapshot) {
+        setRecoveryStatus(recoveryStatusSnapshot);
+      }
+      showRecoveryNote("Recovery Kit save was cancelled.", "muted");
+    } else {
+      if (recoveryStatusSnapshot) {
+        setRecoveryStatus(recoveryStatusSnapshot);
+      } else {
+        showRecoveryStatus("Error", "error");
+      }
+      showRecoveryNote(publicSystemError(error, "Recovery action could not be completed."), "error");
+    }
     setRecoveryButton("Download Recovery Kit", false);
     return false;
   } finally {
@@ -3355,10 +3375,25 @@ async function submitRecoveryImport(body, terminalRetryToken = "") {
   if (readText(terminalRetryToken)) {
     headers["x-elastos-recovery-terminal"] = readText(terminalRetryToken);
   }
+  const approvalRequest = {
+    schema: body.schema,
+    principal_id: body.principal_id,
+    localhost_root: body.localhost_root,
+    bundle: body.bundle ?? null,
+    package: body.package ?? null,
+    password: body.password ?? null,
+    reassign_to_current_principal: body.reassign_to_current_principal === true,
+    did_recovery_proof: body.did_recovery_proof ?? null,
+  };
+  const importBody = JSON.stringify(approvalRequest);
+  const stepUpToken = await requestFullRecoveryImportApproval(
+    await fullRecoveryImportApprovalIntent(importBody),
+  );
+  headers["x-elastos-step-up-token"] = stepUpToken;
   const response = await fetchJson("/api/auth/recovery/full-import", {
     method: "POST",
     headers,
-    body: JSON.stringify(body),
+    body: importBody,
   });
   if (readText(response.system_token)) {
     apiHomeToken = readText(response.system_token);
@@ -3385,6 +3420,24 @@ async function submitRecoveryImport(body, terminalRetryToken = "") {
     showRecoveryNote(recoveryImportIncompleteMessage(response), "muted");
   }
   return response;
+}
+
+async function fullRecoveryImportApprovalIntent(body) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw new Error("This browser cannot verify the Recovery Kit import.");
+  const bytes = new TextEncoder().encode(body);
+  const digest = await subtle.digest("SHA-256", bytes);
+  const requestSha256 = [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+  return {
+    schema: "elastos.full-recovery-bundle.import.step-up-intent/v1",
+    request_sha256: `sha256:${requestSha256}`,
+  };
+}
+
+function requestFullRecoveryImportApproval(request) {
+  return requestPasskeyStepUp("auth.full-recovery-bundle.import", request);
 }
 
 function recoveryImportPlan(status, imported, options = {}) {
@@ -4237,6 +4290,24 @@ function configureRuntimeUpdate() {
   scheduleRuntimeUpdateRefresh();
 }
 
+function runtimeUpdatePhaseIs(phase, group) {
+  const groups = runtimeUpdatePhaseIs.groups || (runtimeUpdatePhaseIs.groups = Object.freeze({
+    transfer: Object.freeze(["staging", "downloading", "verifying"]),
+    active: Object.freeze(["staging", "downloading", "verifying", "restarting"]),
+    successful: Object.freeze(["updated", "restored"]),
+    finished: Object.freeze(["updated", "restored", "failed"]),
+    polling: Object.freeze(["queued", "staging", "downloading", "verifying"]),
+    offer: Object.freeze(["ready", "updated", "restored", "failed"]),
+  }));
+  return groups[group].includes(readText(phase));
+}
+
+function rememberReleasedRuntimeUpdateRequest(requestId) {
+  const id = readText(requestId);
+  if (!id || runtimeUpdateReleasedRequestIds.includes(id)) return;
+  runtimeUpdateReleasedRequestIds = [...runtimeUpdateReleasedRequestIds, id].slice(-4);
+}
+
 // Events Home forwards from its Runtime event stream; null for any other message.
 function homeRuntimeEventsFrom(event) {
   const message = event.data;
@@ -4272,7 +4343,7 @@ function refreshSourceChannelChoiceDisabled() {
 
 function runtimeUpdateControllerBusy() {
   const phase = readText(runtimeUpdate?.controller?.phase);
-  return Boolean(phase) && !["ready", "updated", "restored", "failed"].includes(phase);
+  return Boolean(phase) && !runtimeUpdatePhaseIs(phase, "offer");
 }
 
 function renderRuntimeUpdate(update) {
@@ -4282,8 +4353,8 @@ function renderRuntimeUpdate(update) {
   // An atomic advisory-file replacement can leave one poll without counters.
   // Keep this update's received count; the latest poll owns its total.
   if (previous?.id && current?.id === previous.id
-    && ["staging", "downloading", "verifying"].includes(previous.phase)
-    && ["staging", "downloading", "verifying"].includes(current.phase)) {
+    && runtimeUpdatePhaseIs(previous.phase, "transfer")
+    && runtimeUpdatePhaseIs(current.phase, "transfer")) {
     runtimeUpdate = { ...runtimeUpdate, controller: { ...current,
       completed_bytes: Math.max(previous.completed_bytes || 0, current.completed_bytes || 0),
     } };
@@ -4293,23 +4364,40 @@ function renderRuntimeUpdate(update) {
   runtimeUpdateNode.hidden = !configured && !runtimeUpdatePending;
   const controller = runtimeUpdate?.controller;
   const phase = readText(controller?.phase);
+  const pendingRequestId = readText(runtimeUpdatePending?.intent?.request_id);
+  const controllerRequestId = readText(controller?.id);
+  const matchesPendingRequest = Boolean(pendingRequestId) && controllerRequestId === pendingRequestId;
+  const matchesReleasedRequest = runtimeUpdateReleasedRequestIds.includes(controllerRequestId);
+  const tracksRequests = Boolean(pendingRequestId) || runtimeUpdateReleasedRequestIds.length > 0;
   // With a request of its own pending, only that request's result is this page's update finishing;
   // a result left from an earlier update can still be on display before the controller takes it.
-  const finishes = ["updated", "restored"].includes(phase)
-    && (!runtimeUpdatePending || controller?.id === runtimeUpdatePending.intent.request_id);
+  // Released requests keep only their ids, so they do not disable a new attempt.
+  const finishes = runtimeUpdatePhaseIs(phase, "successful")
+    && (!tracksRequests || matchesPendingRequest || matchesReleasedRequest);
   if (runtimeUpdatePending && (controller?.id === runtimeUpdatePending.intent.request_id
-    && ["updated", "restored", "failed"].includes(phase))) {
+    && runtimeUpdatePhaseIs(phase, "finished"))) {
     runtimeUpdatePending = null;
     runtimeUpdateReconnects = 0;
   }
+  if (matchesReleasedRequest && runtimeUpdatePhaseIs(phase, "finished")) {
+    runtimeUpdateReleasedRequestIds = runtimeUpdateReleasedRequestIds
+      .filter((requestId) => requestId !== controllerRequestId);
+    runtimeUpdateFeedback = "";
+    if (runtimeUpdatePhaseIs(phase, "successful")) runtimeUpdateInProgressSeen = true;
+  }
   refreshSourceChannelChoiceDisabled();
-  if (["staging", "downloading", "verifying", "restarting"].includes(phase)) {
+  if (runtimeUpdatePhaseIs(phase, "active")) {
     // An update running now (from any page) replaces this page's older result.
     runtimeUpdateFeedback = "";
+    if (matchesPendingRequest || (!runtimeUpdatePending && controllerRequestId && !matchesReleasedRequest)) {
+      runtimeUpdateReleasedRequestIds = [];
+    }
     markRuntimeUpdateInProgress();
   }
   // A failed update keeps the current Home and its assets: never reload for it.
-  if (phase === "failed") runtimeUpdateInProgressSeen = false;
+  if (phase === "failed" && (!tracksRequests || matchesPendingRequest || matchesReleasedRequest)) {
+    runtimeUpdateInProgressSeen = false;
+  }
   if (runtimeUpdateInProgressSeen && finishes) {
     // The new (or restored) Home serves different assets; load them instead of running stale code.
     showRuntimeUpdateStatus(readText(controller.message) || "Home is back. Reloading System…");
@@ -4317,14 +4405,14 @@ function renderRuntimeUpdate(update) {
     return;
   }
   if (runtimeUpdateProgressNode) {
-    const show = ["staging", "downloading", "verifying"].includes(phase);
+    const show = runtimeUpdatePhaseIs(phase, "transfer");
     runtimeUpdateProgressNode.hidden = !show;
     announceTransferProgress(runtimeUpdateProgressNode.parentElement, show ? controller?.completed_bytes ?? 0 : null, controller?.total_bytes, "Update download");
     runtimeUpdateProgressNode.replaceChildren(...(show ? [createTransferProgress(controller?.completed_bytes, controller?.total_bytes, "Update download progress")] : []));
   }
   const choice = runtimeUpdatePending?.intent || runtimeUpdate;
   const inProgress = runtimeUpdatePending ? Boolean(runtimeUpdatePending.stepUpToken)
-    : ["staging", "downloading", "verifying", "restarting"].includes(phase);
+    : runtimeUpdatePhaseIs(phase, "active");
   const newVersion = runtimeUpdatePending ? readText(choice?.new_version)
     : inProgress ? readText(controller?.new_version) || readText(choice?.new_version)
       : readText(choice?.new_version);
@@ -4356,14 +4444,14 @@ function renderRuntimeUpdate(update) {
         : progress === "staging" ? "Checking the signed update. Keep Home open."
           : progress === "queued" ? "The update is queued. Keep Home open."
             : "Checking the update with Home. Keep Home open.");
-  } else if (["staging", "downloading", "verifying", "restarting"].includes(phase)) {
+  } else if (runtimeUpdatePhaseIs(phase, "active")) {
     showRuntimeUpdateStatus(phase === "restarting"
       ? RUNTIME_UPDATE_RESTART_TEXT : readText(controller?.message) || "Checking the signed update. Keep Home open.");
   } else if (runtimeUpdateFeedback) {
     showRuntimeUpdateStatus(runtimeUpdateFeedback);
   } else if (phase === "updated" && systemReloadedForUpdate() && readText(controller.new_version)) {
     showRuntimeUpdateStatus(`Updated to ${readText(controller.new_version)}. Reload Home to finish.`);
-  } else if (["updated", "restored", "failed"].includes(phase)) {
+  } else if (runtimeUpdatePhaseIs(phase, "finished")) {
     showRuntimeUpdateStatus(readText(controller.message) || "Check the update status again.");
   } else {
     showRuntimeUpdateStatus(runtimeUpdate?.available === true
@@ -4377,7 +4465,7 @@ function runtimeUpdateProgressPhase() {
   const phase = readText(runtimeUpdate?.controller?.phase);
   if (!runtimeUpdatePending) return phase;
   if (runtimeUpdate?.controller?.id === runtimeUpdatePending.intent.request_id
-    && ["staging", "downloading", "verifying", "restarting"].includes(phase)) {
+    && runtimeUpdatePhaseIs(phase, "active")) {
     runtimeUpdatePending.dispatched = true;
     runtimeUpdatePending.phase = phase;
   }
@@ -4412,10 +4500,19 @@ function runtimeUpdatePollLimit() {
   return runtimeUpdateInProgressSeen ? RUNTIME_UPDATE_RESTART_POLLS : 90;
 }
 
+function giveUpRuntimeUpdatePending(message) {
+  rememberReleasedRuntimeUpdateRequest(runtimeUpdatePending?.intent?.request_id);
+  runtimeUpdateInProgressSeen = false;
+  runtimeUpdatePending = null;
+  runtimeUpdateReconnects = 0;
+  runtimeUpdateFeedback = message;
+  renderRuntimeUpdate(runtimeUpdate);
+}
+
 function runtimeUpdateCanApply() {
   return runtimeUpdate?.configured === true && runtimeUpdate.available === true
     && runtimeUpdate.can_apply === true
-    && ["ready", "updated", "restored", "failed"].includes(readText(runtimeUpdate.controller?.phase))
+    && runtimeUpdatePhaseIs(runtimeUpdate.controller?.phase, "offer")
     && ["source_name", "channel", "publisher_did", "current_version", "new_version", "head_cid", "release_cid"]
       .every((field) => readText(runtimeUpdate[field]).length > 0);
 }
@@ -4427,9 +4524,10 @@ function showRuntimeUpdateStatus(message) {
 
 function scheduleRuntimeUpdateRefresh(delay) {
   window.clearTimeout(runtimeUpdateTimer);
-  if (!runtimeUpdateActive || (runtimeUpdate !== undefined && runtimeUpdate?.configured !== true && !runtimeUpdatePending)) return;
+  if (!runtimeUpdateActive || (runtimeUpdate !== undefined && runtimeUpdate?.configured !== true
+    && !runtimeUpdatePending && runtimeUpdateReleasedRequestIds.length === 0)) return;
   const phase = runtimeUpdateProgressPhase();
-  const downloading = ["queued", "staging", "downloading", "verifying"].includes(phase);
+  const downloading = runtimeUpdatePhaseIs(phase, "polling");
   runtimeUpdateTimer = window.setTimeout(pollRuntimeUpdate,
     document.hidden ? 30_000 : delay ?? (phase === "restarting"
       || (runtimeUpdateInProgressSeen && runtimeUpdateReconnects > 0) ? 2_000 : downloading ? 1_000 : 5_000));
@@ -4442,9 +4540,10 @@ async function pollRuntimeUpdate() {
     return;
   }
   if (runtimeUpdatePending && ++runtimeUpdatePending.polls >= runtimeUpdatePollLimit()) {
-    showRuntimeUpdateStatus(runtimeUpdatePending.dispatched
+    const message = runtimeUpdatePending.dispatched
       ? "Home has not completed the update. Open System from Home again to check its status."
-      : "Home has not confirmed the update. Open System from Home again to check its status.");
+      : "Home has not confirmed the update. Open System from Home again to check its status.";
+    giveUpRuntimeUpdatePending(message);
     return;
   }
   try {
@@ -4452,12 +4551,13 @@ async function pollRuntimeUpdate() {
     runtimeUpdateReconnects = 0;
     const controller = runtimeUpdate?.controller;
     if (runtimeUpdatePending && controller?.id === runtimeUpdatePending.intent.request_id
-      && ["staging", "downloading", "verifying"].includes(readText(controller.phase))) {
+      && runtimeUpdatePhaseIs(controller.phase, "transfer")) {
       runtimeUpdatePending.polls = 0;
     }
   } catch (error) {
     if (!runtimeUpdateActive) return;
-    if ((error.status === 401 || error.status === 403) && runtimeUpdateInProgressSeen) {
+    if ((error.status === 401 || error.status === 403)
+      && (runtimeUpdateInProgressSeen || runtimeUpdateReleasedRequestIds.length > 0)) {
       // The restarted Home no longer accepts this page's session token. A reload is a plain GET that
       // asks Home for a fresh session (or its sign-in); no update request is replayed, and the next
       // load starts with runtimeUpdateInProgressSeen false, so a second refusal stops below.
@@ -4471,8 +4571,12 @@ async function pollRuntimeUpdate() {
       return;
     }
     if (++runtimeUpdateReconnects >= runtimeUpdatePollLimit()) {
-      runtimeUpdateButton.disabled = true;
-      showRuntimeUpdateStatus("Home has not reconnected. Open Home again to check the update.");
+      const message = "Home has not reconnected. Open Home again to check the update.";
+      if (runtimeUpdatePending) giveUpRuntimeUpdatePending(message);
+      else {
+        runtimeUpdateButton.disabled = true;
+        showRuntimeUpdateStatus(message);
+      }
       return;
     }
     showRuntimeUpdateStatus(runtimeUpdateInProgressSeen || runtimeUpdateProgressPhase() === "restarting"
@@ -4520,6 +4624,7 @@ async function onRuntimeUpdateApply() {
         if (runtimeUpdatePending !== pending || !runtimeUpdateActive) return;
         if (reply?.id !== intent.request_id || reply?.phase !== "queued") throw new Error("Update queue confirmation is unavailable.");
         pending.dispatched = true;
+        runtimeUpdateReleasedRequestIds = [];
         markRuntimeUpdateInProgress();
         if (pending.phase === "checking") pending.phase = "queued";
         break;
@@ -4543,6 +4648,13 @@ async function onRuntimeUpdateApply() {
         : error.status === 401 || error.status === 403
           ? "Sign in as an admin of this Home to start the update."
           : "The update could not start: the release was refused or verification failed. Select Update again.";
+      runtimeUpdateFeedback = feedback;
+    } else if (!pending.dispatched) {
+      rememberReleasedRuntimeUpdateRequest(pending.intent.request_id);
+      runtimeUpdateInProgressSeen = false;
+      runtimeUpdatePending = null;
+      runtimeUpdateReconnects = 0;
+      feedback = "Home did not confirm the update. Select Update and restart Home again.";
       runtimeUpdateFeedback = feedback;
     } else {
       feedback = runtimeUpdateProgressPhase() === "restarting"
@@ -4609,7 +4721,11 @@ function requestHomePasskeyStepUp(homeToken, parentOrigin, operation, request) {
         resolve(stepUpToken);
         return;
       }
-      reject(new Error(readText(result.error) || "Passkey verification failed."));
+      const error = new Error(readText(result.error) || "Passkey verification failed.");
+      if (/Passkey verification was cancelled/i.test(error.message)) {
+        error.name = "AbortError";
+      }
+      reject(error);
     };
     window.addEventListener("message", onResult);
     window.top.postMessage({
@@ -4649,7 +4765,11 @@ function readText(value) {
 
 function publicSystemError(value, fallback) {
   const message = readText(value && value.message ? value.message : value);
-  if (!message || /\b(schema|projection|provider|adapter|capability|affordance|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(message)) {
+  if (!message) return fallback;
+  if (/recovery kit password|wrong password|password required|incorrect password/i.test(message)) {
+    return message;
+  }
+  if (/\b(schema|projection|provider|adapter|capability|affordance|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(message)) {
     return fallback;
   }
   return message;

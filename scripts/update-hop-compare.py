@@ -2761,7 +2761,10 @@ def cli_coordination(home_path, required=True):
                 need(len(dict(pairs)) == len(pairs), "Runtime coordination metadata repeats a field")
                 return dict(pairs)
             metadata = json.loads(raw, object_pairs_hook=unique_fields)
-            need(isinstance(metadata, dict) and set(metadata) == {"pid", "role", "addr"}
+            birth = metadata.get("process_birth")
+            need(isinstance(metadata, dict)
+                 and set(metadata) in ({"pid", "role", "addr"}, {"pid", "role", "addr", "process_birth"})
+                 and ("process_birth" not in metadata or (type(birth) is str and bool(birth)))
                  and type(metadata["pid"]) is int and 0 < metadata["pid"] <= 0xffffffff
                  and metadata["role"] == "principal-root-upgrade" and metadata["addr"] == "offline",
                  "Runtime coordination metadata differs")

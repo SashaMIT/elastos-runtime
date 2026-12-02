@@ -203,6 +203,7 @@ async fn owner(include_this_home: bool) -> Owner {
         .collect();
     let mut cards = Vec::new();
     if include_this_home {
+        crate::host_trust::seed_wci_host_for_test(&data_dir);
         crate::custody_pool_setup::tests::write_included_node(&data_dir, "Home", "Paris");
         cards.push(CardInput::ThisHome);
     }

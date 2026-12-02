@@ -404,15 +404,15 @@ export function downloadControl(downloading) {
  * downloads and opens here. The wire code stays `custody_elsewhere`.
  */
 export const CUSTODY_ELSEWHERE_COPY =
-  "This item’s pool cannot be reached from this Home yet. Add the pool in Custody.";
+  "This item's host servers are temporarily unreachable. Try again shortly.";
 /** The card's short state for such an item; its title is the copy above. */
-export const CUSTODY_UNRESOLVED_LABEL = "Pool not reachable";
+export const CUSTODY_UNRESOLVED_LABEL = "Host unreachable";
 /** What a completed purchase of such an item says. */
 export const CUSTODY_ELSEWHERE_PURCHASE_COPY =
-  "Bought, but this item’s pool cannot be reached from this Home yet. Add the pool in Custody.";
+  "Bought. This item's host servers are temporarily unreachable. Try again shortly.";
 /** What a buy refused before payment, for the same reason, says. */
 export const CUSTODY_ELSEWHERE_REFUSAL_COPY =
-  "Nothing was paid. This item’s pool cannot be reached from this Home yet. Add the pool in Custody.";
+  "Nothing was paid. This item's host servers are temporarily unreachable. Try again shortly.";
 
 /**
  * What a completed `buy_offer` says, by how far adoption got: only an

@@ -112,12 +112,12 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
   "wallet-walletconnect": new Set(["inbox"]),
   "chat-room": new Set(["library", "people", "inbox"]),
   // META-PUBLIC A4: consent and Stop sharing live in Inbox.
-  creator: new Set(["library", "inbox"]),
+  creator: new Set(["library", "inbox", "system"]),
   "gba-emulator": new Set(["library"]),
   "home-cli": "visible-target",
   "home-gui": "visible-target",
   inbox: "visible-target",
-  library: new Set(["archive-manager", "documents", "elacity-player", "elacity-reader", "gba-emulator", "library"]),
+  library: new Set(["archive-manager", "creator", "documents", "elacity-player", "elacity-reader", "gba-emulator", "library"]),
   marketplace: "runtime-target",
   people: new Set(["chat-room", "inbox", "system"]),
   system: "visible-target",
@@ -1030,6 +1030,43 @@ function replyToShellRequest(event, requestId, result, error = null) {
   }, OPAQUE_FRAME_TARGET);
 }
 
+const HOME_OPEN_TARGET_RESULT_TYPE = "home:open-target-result";
+
+function isBoundedOpenTargetRequestId(requestId) {
+  return typeof requestId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(requestId);
+}
+
+function postOpenTargetResult(event, requestId, target, ok, reason = "") {
+  if (!isBoundedOpenTargetRequestId(requestId) || !event?.source) {
+    return;
+  }
+  const message = {
+    type: HOME_OPEN_TARGET_RESULT_TYPE,
+    requestId,
+    target: typeof target === "string" ? target : "",
+    ok: !!ok,
+  };
+  if (!ok && reason) {
+    message.reason = String(reason).slice(0, 256);
+  }
+  try {
+    event.source.postMessage(message, OPAQUE_FRAME_TARGET);
+  } catch (error) {
+    console.warn("home could not return open-target result", error);
+  }
+}
+
+function openTargetMessageData(data) {
+  if (!data || typeof data !== "object" || data.requestId === undefined) {
+    return data;
+  }
+  if (!isBoundedOpenTargetRequestId(data.requestId)) {
+    return data;
+  }
+  const { requestId, ...rest } = data;
+  return rest;
+}
+
 function rememberLaunchedAppContext(launched, readBackgroundImage, authorityCurrent) {
   const token = homeLaunchTokenFromRoute(launched?.route || "");
   if (!token || !launched?.target) {
@@ -1504,7 +1541,7 @@ async function signOutFromShellHostRecovery() {
     console.error("shell host sign out failed", error);
     showShellHostRecovery(shellState.activeShellRootTarget, error, {
       title: "Could not sign out",
-      copy: `Try reloading Home, then sign out from ${HOME_GUI_SHELL_ID}.`,
+      copy: "Try reloading Home, then sign out from Desktop.",
     });
   } finally {
     if (shellHostRecoverySignOutButton) {
@@ -2136,9 +2173,7 @@ window.addEventListener("message", (event) => {
     };
     requestPasskeyStepUp(context.homeToken, operation, request)
       .then((stepUpToken) => reply({ stepUpToken }))
-      .catch((error) => reply({
-        error: error instanceof Error ? error.message : "Passkey verification failed.",
-      }));
+      .catch((error) => reply(passkeyStepUpResultErrorPayload(error)));
     return;
   }
   if (data.type === "elastos.home.passkey-add.request/v1") {
@@ -2299,24 +2334,40 @@ window.addEventListener("message", (event) => {
     return;
   }
   const target = typeof data.target === "string" ? data.target.trim() : "";
+  const openTargetRequestId = isBoundedOpenTargetRequestId(data.requestId) ? data.requestId : "";
+  if (data.requestId !== undefined && !openTargetRequestId) {
+    return;
+  }
+  const openValidateData = openTargetMessageData(data);
+  const refuseOpenTarget = (reason) => {
+    postOpenTargetResult(event, openTargetRequestId, target, false, reason);
+  };
   if (!target) {
+    refuseOpenTarget("Open target is missing.");
     return;
   }
   if (context.kind === "app-frame" && context.targetId === "system" && target === "wallet") {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || !hasExactMessageKeys(data.query, ["wallet_entry"])
       || typeof data.query.wallet_entry !== "string" || data.query.wallet_entry.length > 256
       || !/^(eip155:[1-9][0-9]*:0x[0-9a-f]{40}|bip122:[a-zA-Z0-9]+:[a-zA-Z0-9]+)$/.test(data.query.wallet_entry)) return;
   }
   if (context.kind === "app-frame" && context.targetId === "wallet" && target === "system") {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || !hasExactMessageKeys(data.query, ["settings"]) || data.query.settings !== "account") return;
+  }
+  if (context.kind === "app-frame" && context.targetId === "creator" && target === "system") {
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
+      || !data.query || !hasExactMessageKeys(data.query, ["settings"]) || data.query.settings !== "security") {
+      refuseOpenTarget("Home refused this System settings open.");
+      return;
+    }
   }
   // Marketplace selects a connection window; Wallet remains its launch owner.
   // Home constructs the payload, so app queries cannot become Wallet commands.
   if (context.kind === "app-frame" && context.targetId === "marketplace" && target === "wallet"
     && Object.hasOwn(data, "query")) {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
       || !hasExactMessageKeys(data.query, ["connect"])
       || !WALLET_CONNECTOR_TARGETS.has(data.query.connect)) return;
@@ -2326,12 +2377,13 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (context.kind === "app-frame" && WALLET_CONNECTOR_TARGETS.has(context.targetId) && target === "wallet") {
-    if (!hasExactMessageKeys(data, ["type", "target", "homeToken"]) || !targetById(shellState.currentSummary, target)) return;
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "homeToken"]) || !targetById(shellState.currentSummary, target)) return;
     openTargetFromHomeGui("wallet", {query:{}}).catch(error => console.error("home Wallet recovery open failed", error));
     return;
   }
   if (!canOpenTargetFromHomeMessage(context, target)) {
     console.warn("home ignored unauthorized open-target message", context.targetId, target);
+    refuseOpenTarget("Home denied this open target.");
     return;
   }
   // An app opens Browser only empty. A web address from an app goes through
@@ -2344,7 +2396,7 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (context.targetId === "browser" && target === "inbox") {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
       || !hasExactMessageKeys(data.query, data.query.browser_request_id === undefined
         ? ["notification_id"] : ["notification_id", "browser_request_id"])
@@ -2358,13 +2410,13 @@ window.addEventListener("message", (event) => {
     }
   }
   if (context.targetId === "wallet-walletconnect" && target === "inbox") {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
       || !hasExactMessageKeys(data.query, ["notification_id"])
       || data.query.notification_id !== "walletconnect-internet:permission") return;
   }
   if (context.targetId === "chat-room" && ["people", "inbox"].includes(target)) {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       || !data.query || typeof data.query !== "object" || Array.isArray(data.query)) return;
     const keys = Object.keys(data.query);
     const peopleDid = target === "people" && keys.length === 1 && keys[0] === "did"
@@ -2374,7 +2426,7 @@ window.addEventListener("message", (event) => {
     if (keys.length !== 0 && !peopleDid) return;
   }
   if (["assistant", "home-agent"].includes(context.targetId)) {
-    if (!hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])) return;
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])) return;
     const marketplace = data.target === "marketplace" && assistantModelsMarketplaceQuery(data.query);
     const settings = data.target === "system" && assistantAiProviderSettingsQuery(data.query);
     const inbox = data.target === "inbox" && data.query && typeof data.query === "object"
@@ -2384,10 +2436,19 @@ window.addEventListener("message", (event) => {
   if (context.targetId === "marketplace" && target === "assistant") {
     // The app card opens Assistant without selecting a model. Model cards use
     // the separate, bounded handoff contract.
-    const plainOpen = hasExactMessageKeys(data, ["type", "target", "homeToken"]);
-    const modelOpen = hasExactMessageKeys(data, ["type", "target", "query", "homeToken"])
+    const plainOpen = hasExactMessageKeys(openValidateData, ["type", "target", "homeToken"]);
+    const modelOpen = hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
       && marketplaceAssistantHandoffQuery(data.query);
     if (!plainOpen && !modelOpen) return;
+  }
+  if (context.targetId === "library" && target === "creator") {
+    const plainOpen = hasExactMessageKeys(openValidateData, ["type", "target", "homeToken"]);
+    const handoffOpen = hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
+      && libraryCreatorHandoffQuery(data.query);
+    if (!plainOpen && !handoffOpen) {
+      refuseOpenTarget("Home refused this Creator handoff.");
+      return;
+    }
   }
   if (
     context.kind === "app-frame" &&
@@ -2395,7 +2456,7 @@ window.addEventListener("message", (event) => {
     WALLET_CONNECTOR_TARGETS.has(target)
   ) {
     const inboxReturn = context.targetId === "inbox";
-    if (!hasExactMessageKeys(data, inboxReturn ? ["type", "target", "homeToken", "query"] : ["type", "target", "homeToken"])
+    if (!hasExactMessageKeys(openValidateData, inboxReturn ? ["type", "target", "homeToken", "query"] : ["type", "target", "homeToken"])
       || inboxReturn && (!data.query || typeof data.query !== "object" || Array.isArray(data.query) || Object.keys(data.query).length !== 0)) {
       console.warn("home ignored malformed Wallet connector launch", target);
       return;
@@ -2414,13 +2475,28 @@ window.addEventListener("message", (event) => {
     });
     return;
   }
+  const acknowledgeOpenTarget = (opened, error = null) => {
+    if (!openTargetRequestId) {
+      return;
+    }
+    if (opened) {
+      postOpenTargetResult(event, openTargetRequestId, target, true);
+      return;
+    }
+    const reason = error instanceof Error ? error.message : String(error || "Open target failed.");
+    postOpenTargetResult(event, openTargetRequestId, target, false, reason);
+  };
   if (context.kind === "shell-frame") {
     if (context.targetId === HOME_GUI_SHELL_ID) {
-      openTargetFromHomeGui(target, { query }).catch((error) => {
-        console.error("home shell open-target failed", error);
-      });
+      openTargetFromHomeGui(target, { query })
+        .then(() => acknowledgeOpenTarget(true))
+        .catch((error) => {
+          console.error("home shell open-target failed", error);
+          acknowledgeOpenTarget(false, error);
+        });
     } else {
       console.warn("home ignored non-graphical shell open-target message", context.targetId, target);
+      acknowledgeOpenTarget(false, "Home denied this open target.");
     }
     return;
   }
@@ -2428,9 +2504,12 @@ window.addEventListener("message", (event) => {
       !targetById(shellState.currentSummary, target)) {
     grantOwnerLaunch(target, query);
   }
-  openTargetFromHomeGui(target, { query }).catch((error) => {
-    console.error("home open-target failed", error);
-  });
+  openTargetFromHomeGui(target, { query })
+    .then(() => acknowledgeOpenTarget(true))
+    .catch((error) => {
+      console.error("home open-target failed", error);
+      acknowledgeOpenTarget(false, error);
+    });
 });
 
 function relayHomeNavigation(context, data) {
@@ -2586,11 +2665,70 @@ function marketplaceAssistantHandoffQuery(query) {
     && MODEL_OFFER_ID.test(query.offer_id);
 }
 
+function libraryHandoffUriWithinBounds(uri) {
+  return creatorHandoffUriWithinBoundsForHost(uri);
+}
+
+function creatorHandoffUriWithinBoundsForHost(uri) {
+  const prefix = "localhost://";
+  if (typeof uri !== "string" || uri.length > 512 || uri.length <= prefix.length) {
+    return false;
+  }
+  if (!uri.startsWith(prefix)) {
+    return false;
+  }
+  if (/[\x00-\x1F\x7F-\u009F]/.test(uri)) {
+    return false;
+  }
+  const path = uri.slice(prefix.length);
+  if (!path || path.startsWith("/") || /(?:^|\/)\.\.(?:\/|$)/.test(path)) {
+    return false;
+  }
+  return true;
+}
+
+function libraryCreatorHandoffQuery(query) {
+  if (!query || typeof query !== "object" || Array.isArray(query)) {
+    return false;
+  }
+  const keys = Object.keys(query);
+  if (keys.length === 0) {
+    return true;
+  }
+  const allowedKeys = new Set(["library_uri", "library_revision", "library_name"]);
+  if (keys.some((key) => !allowedKeys.has(key))) {
+    return false;
+  }
+  if (!libraryHandoffUriWithinBounds(query.library_uri)) {
+    return false;
+  }
+  const revision = typeof query.library_revision === "string" ? query.library_revision.trim() : "";
+  if (!revision || revision.length > 128) {
+    return false;
+  }
+  if (query.library_name !== undefined
+      && (typeof query.library_name !== "string" || query.library_name.length > 256)) {
+    return false;
+  }
+  return true;
+}
+
 function hasExactMessageKeys(message, expectedKeys) {
   const actual = Object.keys(message).sort();
   const expected = [...expectedKeys].sort();
   return actual.length === expected.length
     && actual.every((key, index) => key === expected[index]);
+}
+
+export function passkeyStepUpResultErrorPayload(error) {
+  const name = error instanceof Error ? String(error.name || "") : "";
+  const message = error instanceof Error ? String(error.message || "") : String(error || "");
+  if (name === "NotAllowedError" || name === "AbortError"
+    || /cancelled|canceled|not allowed/i.test(message)
+    || message.includes("w3.org") || message.includes("webauthn")) {
+    return { error: "Passkey verification was cancelled." };
+  }
+  return { error: message || "Passkey verification failed." };
 }
 
 function isBoundedStepUpRequest(request) {

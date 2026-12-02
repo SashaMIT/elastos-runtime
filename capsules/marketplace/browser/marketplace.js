@@ -9,6 +9,8 @@ import {
   parseRuntimeCustodyListings,
   uint256Decimal,
   viewerForListing,
+  marketListingLinkFromInput,
+  runtimeListingStateCopy,
 } from "./src/listing.js";
 // The market listing contract (Runtime's `elastos.marketplace.listing/v1`)
 // and the `buy_offer` answer contract, read exactly as `src/market-listing.js`
@@ -346,7 +348,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // query, no seller -- the same shape `market-listing.js`'s own `ASSET_URI`
   // accepts, checked here before Runtime is asked anything.
   const NATIVE_PAY_TOKEN = "0x0000000000000000000000000000000000000000";
-  const MARKET_LINK_URI = /^(?:elastos|ipfs):\/\/(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{45,95})$/;
 
   boot();
 
@@ -1581,7 +1582,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         ${emptyState(
           "Channels need your approval",
           state.shopsAwaitingApproval
-            ? "Approve “Marketplace requests the channel and sales index” in your Inbox, then choose Check again."
+            ? "Approve “Marketplace requests the channel list” in your Inbox, then choose Check again."
             : "Marketplace can list the channels publishing protected items by reading an on-chain index. Buying and opening work without it.",
           icons.package,
         )}
@@ -1757,6 +1758,34 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return (meta && meta.title) || listing.displayName;
   }
 
+  // While the remote market needs approval, this Home's own mints and purchases
+  // stay on Explore in a section of their own, apart from the index catalog.
+  function exploreSplitListings(listings) {
+    if (state.mediaTab !== "explore" || !state.catalogNeedsApproval) {
+      return { local: [], market: listings };
+    }
+    return {
+      local: listings.filter((listing) => !listing.catalogOnly),
+      market: listings.filter((listing) => listing.catalogOnly),
+    };
+  }
+
+  function exploreLocalSectionMarkup(localListings) {
+    if (!localListings.length) {
+      return "";
+    }
+    return `
+      <section class="section explore-local-section">
+        <div class="section-head">
+          <h2>Your items <span class="n">${localListings.length}</span></h2>
+        </div>
+        <div class="grid videos">
+          ${localListings.map(renderMediaCard).join("")}
+        </div>
+      </section>
+    `;
+  }
+
   function renderExploreSections() {
     if (state.mediaTab === "explore" && !state.catalogReady) {
       renderMarketPending();
@@ -1773,23 +1802,29 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         state.search ? "Try a different search." : "Items listed on this Home appear here.",
         icons.media,
       );
+      bindAppActions(els.storeSections);
       return;
     }
     const sorted = sortExploreListings(listings);
+    const { local: localShelf, market: marketShelf } = exploreSplitListings(sorted);
     const counts = new Map();
     for (const listing of sorted) {
       const id = exploreGroupId(listing);
       counts.set(id, (counts.get(id) || 0) + 1);
     }
     renderExploreChips(counts, sorted.length);
-    const groups = groupExploreListings(sorted)
+    const filteredLocalShelf = state.exploreFilter === "all"
+      ? localShelf
+      : localShelf.filter((listing) => exploreGroupId(listing) === state.exploreFilter);
+    const groups = groupExploreListings(marketShelf)
       .filter((group) => state.exploreFilter === "all" || group.id === state.exploreFilter);
-    if (!groups.length) {
-      els.storeSections.innerHTML = notice + emptyState(
+    if (!groups.length && !filteredLocalShelf.length) {
+      els.storeSections.innerHTML = notice + marketNotice() + emptyState(
         "Nothing of that kind",
         "This shelf holds nothing in the kind you picked.",
         icons.media,
       );
+      bindAppActions(els.storeSections);
       return;
     }
     // A group opened from its own "More" link shows everything it has.
@@ -1813,7 +1848,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     const arriving = state.mediaTab === "explore" && state.catalogLoading;
-    els.storeSections.innerHTML = notice + marketNotice() + groups.map((group) => `
+    const localSection = exploreLocalSectionMarkup(filteredLocalShelf);
+    els.storeSections.innerHTML = notice + marketNotice() + localSection + groups.map((group) => `
       <section class="section">
         <div class="section-head">
           <h2>${escapeHtml(group.title)} <span class="n">${group.listings.length}</span></h2>
@@ -1907,9 +1943,16 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
     if (state.catalogNeedsApproval) {
       return `
-        <p class="store-inline-note">
-          Other people’s items need your approval. Approve “Marketplace requests the channel list” in your Inbox, then refresh.
-        </p>
+        <section class="store-catalog-approval" aria-labelledby="catalog-approval-title">
+          <h2 id="catalog-approval-title" class="store-catalog-approval-title">Allow Elacity Marketplace catalog access</h2>
+          <p class="store-catalog-approval-copy">
+            Approve Marketplace requests the channel list in your Inbox to browse items from other Homes.
+          </p>
+          <div class="store-empty-actions">
+            <button type="button" class="btn btn-primary" data-action="open-inbox">Open Inbox</button>
+            <button type="button" class="store-pill" data-action="retry-market">Check again</button>
+          </div>
+        </section>
       `;
     }
     return "";
@@ -2734,9 +2777,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     return "";
   }
 
-  function availabilitySummary(availability) {
+  function availabilitySummary(availability, { detailed = false } = {}) {
     if (availability.kind === "verified_fetch") {
       return "Manifest checked";
+    }
+    if (!detailed) {
+      return "Host availability checked";
     }
     return `${availability.observedReplicas}/${availability.requiredReplicas} replicas checked`;
   }
@@ -2915,6 +2961,15 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return;
     }
     detailPreviousFocus = document.activeElement;
+    const money = formatMoney(listing);
+    const priceLine = money.title || (money.unit ? `${money.value} ${money.unit}` : money.value);
+    const payTokenLine = abbreviateAddress(listing.payToken);
+    const operative = listing.item?.operative;
+    const sellerAddr = listing.sellerAddress;
+    const operativeLine = operative && operative.toLowerCase() !== String(sellerAddr || "").toLowerCase()
+      ? `<li><span class="permission-icon">${icons.check}</span>Operative ${escapeHtml(abbreviateAddress(operative))}</li>`
+      : "";
+    const quantityLeft = uint256Decimal(listing.quantity);
     els.detailContent.innerHTML = `
       <header class="modal-header">
         <div class="modal-title-section">
@@ -2927,12 +2982,21 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         <section class="modal-section">
           <div class="modal-section-title">What you pay</div>
           <ul class="permissions-list">
-            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(uint256Decimal(listing.price))} base units of ${escapeHtml(abbreviateAddress(listing.payToken))}</li>
-            <li><span class="permission-icon">${icons.check}</span>One copy, of ${escapeHtml(uint256Decimal(listing.quantity))} still listed</li>
-            <li><span class="permission-icon">${icons.check}</span>Sold by ${escapeHtml(abbreviateAddress(listing.sellerAddress))}</li>
+            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(priceLine)} (${escapeHtml(payTokenLine)})</li>
+            <li><span class="permission-icon">${icons.check}</span>One copy, of ${escapeHtml(quantityLeft)} still listed</li>
             <li><span class="permission-icon">${icons.check}</span>${escapeHtml(availabilitySummary(listing.availability))}</li>
           </ul>
         </section>
+        <details class="modal-section store-buy-technical">
+          <summary class="modal-section-title">Technical details</summary>
+          <ul class="permissions-list">
+            <li><span class="permission-icon">${icons.check}</span>Token ID ${escapeHtml(listing.tokenId)}</li>
+            <li><span class="permission-icon">${icons.check}</span>Pay token ${escapeHtml(payTokenLine)}</li>
+            <li><span class="permission-icon">${icons.check}</span>Seller ${escapeHtml(abbreviateAddress(sellerAddr))}</li>
+            ${operativeLine}
+            <li><span class="permission-icon">${icons.check}</span>${escapeHtml(availabilitySummary(listing.availability, { detailed: true }))}</li>
+          </ul>
+        </details>
         <section class="modal-section">
           <div class="modal-section-title">What happens next</div>
           <p class="store-inline-note">Your wallet asks you to approve the payment. The item arrives in your Library once the network confirms it.</p>
@@ -3065,14 +3129,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       if (readyAt !== null) {
         throw Object.assign(new Error(finalityCopy(readyAt, Date.now())), { code, readyAt });
       }
-      throw Object.assign(new Error(marketListingErrorMessage(code)), {
-        code: code === PENDING_FINALITY_CODE ? "malformed" : code,
-      });
+      const errorCode = code === PENDING_FINALITY_CODE ? "malformed" : code;
+      throw Object.assign(new Error(marketListingErrorMessage(errorCode)), { code: errorCode });
     }
     return data;
   }
 
   function marketListingErrorMessage(code) {
+    const typed = runtimeListingStateCopy(code);
+    if (typed) {
+      return typed;
+    }
     if (code === "asset_mismatch") {
       return "That link doesn’t match this item.";
     }
@@ -3085,7 +3152,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (code === "unavailable") {
       return MARKET_UNREACHABLE_COPY;
     }
-    return "That listing could not be loaded.";
+    return "This listing could not be opened right now.";
   }
 
   // What this page actually learned the last time it read a `ListingObject`
@@ -3945,8 +4012,19 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // file inside the folder), is cut back to its folder first. Checked before
   // Runtime is asked anything.
   function marketLinkFromInput(value) {
-    const text = String(value ?? "").trim().replace(/^(ipfs:\/\/[^/]+)\/[^/]+$/, "$1");
-    return MARKET_LINK_URI.test(text) ? text : "";
+    return marketListingLinkFromInput(value);
+  }
+
+  function openInboxFromMarketplace() {
+    if (window.top === window || !homeParentOrigin) {
+      showToast("Open Marketplace from Home to open Inbox.", true);
+      return;
+    }
+    window.top.postMessage({
+      type: "home:open-target",
+      target: "inbox",
+      homeToken,
+    }, homeParentOrigin);
   }
 
   // The old import path only ever recognised `elastos://`. Both schemes name
@@ -4169,6 +4247,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
         if (action === "open-creator") {
           openApp(CREATOR_CAPSULE_ID);
+        }
+        if (action === "open-inbox") {
+          openInboxFromMarketplace();
         }
         if (action === "explore-filter") {
           state.exploreFilter = String(target.dataset.filter || "all");
@@ -4425,7 +4506,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
 
   function publicError(value, fallback) {
     const message = String(value || "").trim();
-    if (!message || /\b(schema|projection|provider|adapter|capability|affordance|runtime|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(message)) {
+    if (!message || /\b(schema|projection|provider|adapter|capability|affordance|runtime|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+|\bcustody\b|\bpool\b|eligible storage|decrypt server/i.test(message)) {
       return fallback;
     }
     return message;

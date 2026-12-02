@@ -23,8 +23,7 @@ struct MarketChannelsCache {
     channels: Vec<MarketChannelEntry>,
 }
 
-/// The Marketplace's directory. Its own request, policy and audit stream: the
-/// Creator's approval does not answer for it, nor it for the Creator's.
+/// The Marketplace's view of the shared read-only public directory grant.
 pub(in crate::api::gateway) const MARKET_DIRECTORY: OnchainDirectory = OnchainDirectory {
     capsule_id: MARKETPLACE_CAPSULE_ID,
     subject: "market directory",
@@ -34,9 +33,21 @@ pub(in crate::api::gateway) const MARKET_DIRECTORY: OnchainDirectory = OnchainDi
     deny_action_suffix: "onchain-graphql",
     source_env: MARKETPLACE_DIRECTORY_SOURCE_ENV,
     approved_env: MARKETPLACE_DIRECTORY_HTTP_APPROVED_ENV,
-    policy_schema: MARKETPLACE_DIRECTORY_POLICY_SCHEMA,
-    policy_root: MARKETPLACE_DIRECTORY_POLICY_ROOT,
-    policy_file: MARKETPLACE_DIRECTORY_POLICY_FILE,
+    policy_schema: PUBLIC_DIRECTORY_POLICY_SCHEMA,
+    policy_root: PUBLIC_DIRECTORY_POLICY_ROOT,
+    policy_file: PUBLIC_DIRECTORY_POLICY_FILE,
+    legacy_policies: &[
+        LegacyOnchainDirectoryPolicy {
+            schema: MARKETPLACE_DIRECTORY_LEGACY_POLICY_SCHEMA,
+            root: MARKETPLACE_DIRECTORY_LEGACY_POLICY_ROOT,
+            file: MARKETPLACE_DIRECTORY_LEGACY_POLICY_FILE,
+        },
+        LegacyOnchainDirectoryPolicy {
+            schema: CREATOR_CHANNELS_LEGACY_POLICY_SCHEMA,
+            root: CREATOR_CHANNELS_LEGACY_POLICY_ROOT,
+            file: CREATOR_CHANNELS_LEGACY_POLICY_FILE,
+        },
+    ],
     audit_prefix: "marketplace.market_directory",
     request_title: "Marketplace requests the channel list",
     request_body: "Marketplace wants approved HTTP access to an on-chain index, to show the channels publishing protected items. Buying, opening and listing all work without it.",
@@ -171,6 +182,9 @@ pub(in crate::api::gateway) async fn marketplace_channel_access(
     headers: HeaderMap,
     Json(request): Json<MarketChannelAccessRequest>,
 ) -> Response {
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
+        return super::gateway_custody::custody_refusal_response("protected_content_off", None);
+    }
     if let Err(err) = require_home_launch_token_for_any_context(
         &state.data_dir,
         &headers,
@@ -247,6 +261,9 @@ pub(in crate::api::gateway) async fn marketplace_pay_tokens(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
+        return super::gateway_custody::custody_refusal_response("protected_content_off", None);
+    }
     if let Err(err) = require_home_launch_token_for_any_context(
         &state.data_dir,
         &headers,
@@ -279,6 +296,9 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
     State(state): State<GatewayState>,
     headers: HeaderMap,
 ) -> Response {
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir) {
+        return super::gateway_custody::custody_refusal_response("protected_content_off", None);
+    }
     let context = match require_home_launch_token_for_any_context(
         &state.data_dir,
         &headers,

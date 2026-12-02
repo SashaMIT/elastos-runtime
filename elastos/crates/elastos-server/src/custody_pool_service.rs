@@ -87,15 +87,19 @@ pub(crate) struct ServerPoolPolicy {
 impl PoolSessionPolicyPort for ServerPoolPolicy {
     fn descriptor(&self, pool: &PoolDidV1) -> Option<VerifiedPoolDescriptorV1> {
         let now = crate::auth::now_ts();
-        crate::custody_pool_descriptor::served_descriptor(&self.data_dir, pool, now)
-            .ok()
-            .flatten()
-            .or_else(|| {
-                crate::custody_pool_descriptor::describe(&self.data_dir, pool, now)
-                    .ok()
-                    .flatten()
-                    .and_then(|descriptor| descriptor.verify(now).ok())
-            })
+        crate::custody_pool_descriptor::served_descriptor_for_release_continuity(
+            &self.data_dir,
+            pool,
+            now,
+        )
+        .ok()
+        .flatten()
+        .or_else(|| {
+            crate::custody_pool_descriptor::describe(&self.data_dir, pool, now)
+                .ok()
+                .flatten()
+                .and_then(|descriptor| descriptor.verify_for_release_continuity(now).ok())
+        })
     }
 
     /// Plan B T2.2: that pool's root key (T3.2's `own_node_key(pool)`).
@@ -943,6 +947,12 @@ pub(crate) async fn register_custody_pool_service(
     registry: &Arc<ProviderRegistry>,
     data_dir: &Path,
 ) -> anyhow::Result<()> {
+    if registry
+        .has_ready_runtime_provider_target(TARGET_CUSTODY_POOL)
+        .await
+    {
+        return Ok(());
+    }
     let (device_key, _) =
         crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
             .context("this Home has no device key")?;
@@ -978,10 +988,22 @@ pub(crate) async fn register_custody_pool_service(
         decrypt_ready,
         Some(weak),
     ));
-    registry
+    match registry
         .register_runtime_provider_target(TARGET_CUSTODY_POOL, provider)
         .await
-        .map_err(|error| anyhow::anyhow!("failed to register the custody-pool target: {error}"))
+    {
+        Ok(()) => Ok(()),
+        Err(_)
+            if registry
+                .has_ready_runtime_provider_target(TARGET_CUSTODY_POOL)
+                .await =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(anyhow::anyhow!(
+            "failed to register the custody-pool target: {error}"
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------

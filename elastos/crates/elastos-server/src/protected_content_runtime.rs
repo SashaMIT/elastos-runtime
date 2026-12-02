@@ -7,6 +7,8 @@
 //! only protected-content authority, and it exposes no provider topology to
 //! capsules.
 
+mod creator_finality_watcher;
+mod creator_recovery_escrow;
 #[cfg(test)]
 mod pool_mint_tests;
 pub mod remote_dash_source;
@@ -14,6 +16,12 @@ pub mod remote_dash_source;
 pub(crate) mod tests;
 mod unfinished_mint;
 
+pub(crate) use creator_finality_watcher::*;
+#[allow(
+    unused_imports,
+    reason = "the Full Recovery Bundle owner consumes this export when its owned file is in scope"
+)]
+pub(crate) use creator_recovery_escrow::export_creator_recovery_wraps_for_principal;
 pub(crate) use unfinished_mint::*;
 
 use std::collections::{BTreeMap, HashMap};

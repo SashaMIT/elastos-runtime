@@ -718,7 +718,10 @@ class CliFixtureTests(unittest.TestCase):
     def test_coordination_refuses_malformed_metadata_and_unsafe_mode(self):
         home, lock = self.coordination_fixture()
         valid = {"pid": 12345, "role": "principal-root-upgrade", "addr": "offline"}
+        observer.write(lock, {**valid, "process_birth": "12345:987654"})
+        self.assertEqual(observer.cli_coordination(home)["status"], "released")
         malformed = [{**valid, "pid": value} for value in (True, 0, -1, "12345", 0x100000000)]
+        malformed += [{**valid, "process_birth": value} for value in ("", None, 123, True)]
         malformed += [{**valid, "role": "gateway"}, {**valid, "addr": "127.0.0.1:1"}, {**valid, "extra": True}, {"pid": 12345}]
         for metadata in malformed:
             with self.subTest(metadata=metadata), self.assertRaisesRegex(ValueError, "metadata differs"):

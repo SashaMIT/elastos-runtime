@@ -3595,16 +3595,13 @@ fn object_framed_chunk_slicing_recovers_every_sealed_chunk() {
     );
 }
 
-/// Object chunk admission must bound the request by the object's own chunk
-/// count, not only by the in-order counter. Without the ceiling an EXHAUSTED
-/// session (`next_media_part_index == chunk_count`) passes the ordering check
-/// for `chunk_index == chunk_count` and is only refused after the whole framed
-/// object has been fetched and re-hashed — media bounds `segment_index`
-/// against `encrypted_segments().len()` before it fetches anything, and the
-/// object path must fail just as early.
+/// Object chunk admission places a fresh or renewed session at its first
+/// requested chunk, then releases strictly in order from there. The object's
+/// own chunk count is checked before placement, so an invalid first request
+/// cannot poison the session cursor.
 #[test]
-fn object_chunk_admission_bounds_the_request_by_the_chunk_count() {
-    const CHUNK_COUNT: u32 = 2;
+fn object_chunk_admission_starts_at_the_first_bounded_request() {
+    const CHUNK_COUNT: u32 = 10;
     let binding = super::super::derive_runtime_custody_session_binding(
         "person:local:object-reader",
         "did:key:zObjectReader",
@@ -3616,7 +3613,7 @@ fn object_chunk_admission_bounds_the_request_by_the_chunk_count() {
         digest(0x31),
     )
     .unwrap();
-    let mut record = super::super::RuntimeCustodyViewerRecord::from_open_pending(
+    let record = super::super::RuntimeCustodyViewerRecord::from_open_pending(
         super::super::RuntimeCustodyOpenPendingInput {
             principal_id: "person:local:object-reader",
             profile_did: "did:key:zObjectReader",
@@ -3631,32 +3628,128 @@ fn object_chunk_admission_bounds_the_request_by_the_chunk_count() {
     )
     .unwrap();
 
-    // Fresh session: chunk 0 is admitted, every other index is not.
-    record.require_object_chunk_index(0, CHUNK_COUNT).unwrap();
-    assert!(record.require_object_chunk_index(1, CHUNK_COUNT).is_err());
-    assert!(
-        record
-            .require_object_chunk_index(CHUNK_COUNT, CHUNK_COUNT)
-            .is_err(),
-        "a chunk index at the ceiling must be refused even on a fresh session"
-    );
+    let mut fresh = record.clone();
+    fresh.require_object_chunk_index(0, CHUNK_COUNT).unwrap();
+    fresh.mark_media_part_read(NOW).unwrap();
+    assert_eq!(fresh.next_media_part_index, 1);
+    assert!(fresh.require_object_chunk_index(0, CHUNK_COUNT).is_err());
+    assert!(fresh.require_object_chunk_index(2, CHUNK_COUNT).is_err());
+    assert!(fresh
+        .require_object_chunk_index(CHUNK_COUNT, CHUNK_COUNT)
+        .is_err());
 
-    record.mark_media_part_read(NOW).unwrap();
-    record.mark_media_part_read(NOW).unwrap();
-
-    // Exhausted session: the counter now equals the chunk count, so ONLY the
-    // ceiling can refuse `chunk_index == chunk_count`.
-    assert!(
-        record
-            .require_object_chunk_index(CHUNK_COUNT, CHUNK_COUNT)
-            .is_err(),
-        "an exhausted session must refuse the one-past-the-end chunk before any content fetch"
-    );
-    assert!(record
+    let mut renewed = record.clone();
+    renewed.require_object_chunk_index(5, CHUNK_COUNT).unwrap();
+    renewed.mark_media_part_read(NOW).unwrap();
+    assert_eq!(renewed.next_media_part_index, 6);
+    assert!(renewed.require_object_chunk_index(7, CHUNK_COUNT).is_err());
+    assert!(renewed.require_object_chunk_index(0, CHUNK_COUNT).is_err());
+    assert!(renewed.require_object_chunk_index(5, CHUNK_COUNT).is_err());
+    assert!(renewed
+        .require_object_chunk_index(CHUNK_COUNT, CHUNK_COUNT)
+        .is_err());
+    assert!(renewed
         .require_object_chunk_index(u32::MAX, CHUNK_COUNT)
         .is_err());
-    // A previously released chunk is still refused by the ordering rule.
-    assert!(record.require_object_chunk_index(0, CHUNK_COUNT).is_err());
+
+    let mut invalid = record;
+    assert!(invalid
+        .require_object_chunk_index(CHUNK_COUNT, CHUNK_COUNT)
+        .is_err());
+    assert_eq!(invalid.next_media_part_index, 0);
+    assert!(invalid
+        .require_object_chunk_index(u32::MAX, CHUNK_COUNT)
+        .is_err());
+    assert_eq!(invalid.next_media_part_index, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn object_mid_file_decrypt_failure_preserves_the_persisted_cursor() {
+    let principal_id = "person:local:object-mid-file-failure";
+    let fixture = object_mint_fixture(principal_id, 10 * 1024 * 1024, None).await;
+    let facts = publish_runtime_custody_library_object_content(
+        &fixture.harness.data_dir,
+        fixture.harness.registry.clone(),
+        fixture.input.clone(),
+    )
+    .await
+    .unwrap();
+    let mint = runtime_mint_journal(&fixture.harness.data_dir)
+        .load(facts.mint_id)
+        .unwrap();
+    let RuntimeContentIdentityV1::Object(identity) = mint.draft().content_identity() else {
+        panic!("the draft must carry an object identity");
+    };
+    assert_eq!(identity.chunk_count(), 10);
+    let listing = media_dash_listing_record(
+        mint.draft(),
+        principal_id,
+        "object-mid-file.pdf",
+        crate::auth::now_ts(),
+    );
+    super::super::persist_runtime_custody_listing(&fixture.harness.data_dir, &listing).unwrap();
+    let proof_binding_id = store_profile_signing_passkey(
+        &fixture.harness.data_dir,
+        principal_id,
+        "credential-protected-content",
+    );
+    let profile_did = load_profile_did_for_test(&fixture.harness.data_dir, principal_id);
+    let purchase = persist_runtime_custody_purchase_for_mint(
+        &fixture.harness.data_dir,
+        &mint,
+        principal_id,
+        &profile_did,
+        crate::auth::now_ts(),
+    );
+    let session = persist_runtime_custody_active_viewer_for_purchase(
+        &fixture.harness.data_dir,
+        &mint,
+        &purchase,
+        &proof_binding_id,
+        "runtime-session:object-mid-file",
+        "grant:object-mid-file",
+        opaque_handle(0x5a),
+        crate::auth::now_ts() + 60,
+    );
+    let record_path = super::super::runtime_viewer_path(
+        &fixture.harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+    );
+    let before = fs::read(&record_path).unwrap();
+
+    let error = super::super::read_runtime_custody_viewer(
+        &fixture.harness.data_dir,
+        fixture.harness.registry.clone(),
+        principal_id,
+        &hex::encode(mint.draft().mint_id().as_bytes()),
+        &hex::encode(session.viewer_session_handle()),
+        TEST_VIEWER_EXECUTABLE_ACTOR,
+        Some(TEST_VIEWER_LAUNCH_ID),
+        Some(&proof_binding_id),
+        Some("runtime-session:object-mid-file"),
+        Some("grant:object-mid-file"),
+        None,
+        Some(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE),
+        "{error}"
+    );
+    assert_eq!(fs::read(&record_path).unwrap(), before);
+    let persisted = super::super::load_runtime_custody_viewer_record(
+        &fixture.harness.data_dir,
+        principal_id,
+        mint.draft().mint_id(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(persisted.next_media_part_index, 0);
 }
 
 /// The kind a listing announces and the viewer the open path admits are two

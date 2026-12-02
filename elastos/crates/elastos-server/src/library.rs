@@ -2468,18 +2468,22 @@ async fn library_publish(
             crate::protected_content_runtime::protected_content_enabled(data_dir),
             "protected content is not available in this release"
         );
+        // Resume must select its current attempt while holding the source
+        // lock. The background finality watcher enters through this same
+        // Library path, so a foreground retry cannot select the same mint and
+        // then wait outside the critical section while the watcher advances it.
         let (loaded, terms_source) = match protection {
             LibraryPublishProtectionRequest::RuntimeCustodyResume {} => (
-                resumed_runtime_custody_publish_input(data_dir, principal_id, &target)?,
+                None,
                 crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Recorded,
             ),
             protection => (
-                validate_runtime_custody_publish_input(
+                Some(validate_runtime_custody_publish_input(
                     data_dir,
                     principal_id,
                     &target,
                     protection,
-                )?,
+                )?),
                 crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Requested,
             ),
         };
@@ -2530,6 +2534,10 @@ async fn library_publish(
             &source_storage,
         )?;
         let _source = source.lock().await;
+        let loaded = match loaded {
+            Some(loaded) => loaded,
+            None => resumed_runtime_custody_publish_input(data_dir, principal_id, &target)?,
+        };
         // An attempt that was sent or mined is not set aside: the publish goes
         // on, and the tail refuses other terms against it, naming them.
         // Boxed: the custody futures are large, and a plain publish shares
@@ -2636,13 +2644,21 @@ async fn library_publish(
                 "object": object,
             }),
         )?;
+        let mut security = record.content_security;
+        if crate::api::gateway::creator_publish_continuation_completed(
+            facts.mint_id,
+            authority,
+            loaded.new_attempt,
+        ) {
+            security["settled_before_this_request"] = json!(false);
+        }
         return Ok(json!({
             "object": object,
             "uri": format!("elastos://{}", record.cid),
             "cid": record.cid,
             "receipt": record.receipt,
             "availability": record.availability,
-            "content_security": record.content_security,
+            "content_security": security,
             "listing_uri": record.listing_uri,
             "published_at": record.published_at,
         }));

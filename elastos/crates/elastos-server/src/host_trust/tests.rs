@@ -135,6 +135,47 @@ fn setting_change_while_running_has_no_effect_until_restart() {
     assert!(!host_trusted(&data_dir));
 }
 
+#[test]
+fn wci_policy_verifier_accepts_only_the_operated_policy() {
+    let (_dir, data_dir) = home();
+    let verifier = WciOperatedPolicyVerifier;
+    assert_eq!(
+        verifier.verify_host_trust(&data_dir),
+        HostTrustVerificationV1::Refused
+    );
+    write_host_trust(&data_dir, HostTrustModeV1::WciOperated, Some(1 << 30)).unwrap();
+    assert_eq!(
+        verifier.verify_host_trust(&data_dir),
+        HostTrustVerificationV1::Trusted
+    );
+    plant(&data_dir, b"{}");
+    assert_eq!(
+        verifier.verify_host_trust(&data_dir),
+        HostTrustVerificationV1::Refused
+    );
+}
+
+#[test]
+fn custom_host_trust_verifier_uses_the_same_seam() {
+    struct FixedVerifier(HostTrustVerificationV1);
+
+    impl HostTrustVerifier for FixedVerifier {
+        fn verify_host_trust(&self, _data_dir: &Path) -> HostTrustVerificationV1 {
+            self.0
+        }
+    }
+
+    let (_dir, data_dir) = home();
+    assert!(host_trusted_by(
+        &data_dir,
+        &FixedVerifier(HostTrustVerificationV1::Trusted)
+    ));
+    assert!(!host_trusted_by(
+        &data_dir,
+        &FixedVerifier(HostTrustVerificationV1::Refused)
+    ));
+}
+
 /// The setting is an operator setup flag only: declared once as a
 /// `Pending173` operator setting, and no route, capsule method, Carrier op
 /// or Inbox action names it.

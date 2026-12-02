@@ -2230,28 +2230,22 @@ async function run() {
     ], "protected publish media menu");
     await clickMenu(page, "Protect and List...");
     await page.locator(".dialog-card").filter({ hasText: "Protect and List" }).first().waitFor();
-    await page.locator('input[name="copies"]').fill("2");
-    await page.locator('input[name="price"]').fill("1000000000000000000");
     await page.locator("[data-protect-and-list-summary]").filter({
-      hasText: "Protect Clip.mp4 and request a listing for 2 copies at 1000000000000000000 base units each.",
+      hasText: "Open Creator for Clip.mp4. Save your Recovery Kit so you can recover protected files if you lose access to Home.",
     }).waitFor();
-    await page.locator(".dialog-card button").filter({ hasText: "Protect and List" }).first().click();
+    assert(
+      (await page.locator('input[name="copies"]').count()) === 0 &&
+      (await page.locator('input[name="price"]').count()) === 0,
+      "Protect and List dialog must hand off to Creator instead of collecting raw copies/price in Library",
+    );
+    const publishCountBeforeProtect = ops.filter((entry) => entry.op === "publish" && entry.payload.uri.endsWith("/Clip.mp4")).length;
+    await page.locator(".dialog-card button").filter({ hasText: "Open Creator" }).first().click();
     await page.waitForFunction(
-      () => document.querySelector("#status-text")?.textContent?.includes("Protection for Clip.mp4 is pending approval or confirmation."),
+      () => document.querySelector("#status-text")?.textContent?.includes("Could not open Creator for Clip.mp4. Open Creator from Home and protect this file there."),
     );
     assert(
-      !(await page.locator("body").textContent()).includes("Runtime custody creator mint is pending exact Wallet or Chain settlement"),
-      "Library must redact the internal Runtime pending message",
-    );
-    assert(
-      ops.some((entry) =>
-        entry.op === "publish" &&
-        entry.payload.uri.endsWith("/Clip.mp4") &&
-        entry.payload.if_revision === "rev:Clip.mp4" &&
-        entry.payload.protection?.mode === "runtime_custody" &&
-        entry.payload.protection?.copies === "0x2" &&
-        entry.payload.protection?.price === "0xde0b6b3a7640000"),
-      "Protect and List must call publish with the exact runtime custody payload",
+      ops.filter((entry) => entry.op === "publish" && entry.payload.uri.endsWith("/Clip.mp4")).length === publishCountBeforeProtect,
+      "Protect and List in Library must hand off to Creator instead of calling publish directly",
     );
     await openItemMenu(page, "Readme.md");
     await clickMenu(page, "Properties");

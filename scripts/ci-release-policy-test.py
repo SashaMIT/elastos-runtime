@@ -1828,6 +1828,7 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {
+            "cargo-audit-diff": ("cargo-audit-diff", "ubuntu-24.04"),
             "source-gate": ("source-gate", "ubuntu-24.04"),
             "engine-llama-arm64": ("engine-llama-arm64", "ubuntu-24.04-arm"),
             "engine-llama-amd64": ("engine-llama-amd64", "ubuntu-24.04"),
@@ -1860,6 +1861,25 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("- os: ubuntu-22.04-arm\n            check_name: ubuntu-24.04-arm",
                       JOBS["source-home-linux-arm64"])
         self.assertIn("python3 scripts/ci-release-policy-test.py", SOURCE_GATE)
+
+    def test_schedule_runs_only_cargo_audit(self):
+        context = {
+            "github.event_name": "schedule",
+            "github.ref": "refs/heads/develop",
+            "github.ref_type": "branch",
+            "inputs.ref": "",
+            "github.repository": "elastos/elastos-runtime",
+            "github.event.pull_request.head.repo.full_name": "",
+        }
+        for job in JOBS:
+            needs = re.search(r"(?m)^    needs: (.*)$", JOBS[job])
+            if job == "cargo-audit":
+                self.assertTrue(job_runs(job, context), job)
+                self.assertIsNone(needs, job)
+            elif not needs:
+                self.assertFalse(job_runs(job, context), f"{job} must be skipped on schedule")
+        self.assertTrue(job_runs("cargo-audit-diff", {"github.event_name": "pull_request"}))
+        self.assertTrue(job_runs("cargo-audit-diff", {"github.event_name": "merge_group"}))
 
     def run_cancel_watcher(self, polls):
         """Run the watcher shell against successive job lists; return (status, cancels, polls used)."""

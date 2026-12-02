@@ -52,6 +52,8 @@ const FULL_RECOVERY_BUNDLE_EXPORT_REQUEST_SCHEMA: &str =
     "elastos.full-recovery-bundle.export.request/v1";
 const FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA: &str =
     "elastos.full-recovery-bundle.import.request/v1";
+const FULL_RECOVERY_BUNDLE_IMPORT_STEP_UP_INTENT_SCHEMA: &str =
+    "elastos.full-recovery-bundle.import.step-up-intent/v1";
 const FULL_RECOVERY_BUNDLE_PACKAGE_SCHEMA: &str = "elastos.full-recovery-bundle.package/v1";
 const FULL_RECOVERY_BUNDLE_IMPORT_RESPONSE_SCHEMA: &str =
     "elastos.full-recovery-bundle.import.response/v2";
@@ -244,6 +246,8 @@ struct RecoveryKitMaterialImport {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FullRecoveryBundleExportRequest {
+    #[serde(default)]
+    pub profile_display_name: Option<String>,
     pub schema: String,
     pub principal_id: String,
     pub localhost_root: String,
@@ -254,7 +258,7 @@ pub struct FullRecoveryBundleExportRequest {
     pub download_password: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FullRecoveryBundleImportRequest {
     pub schema: String,
@@ -483,6 +487,16 @@ pub async fn full_recovery_bundle_export(
     headers: HeaderMap,
     Json(input): Json<FullRecoveryBundleExportRequest>,
 ) -> Response {
+    if let Some(name) = &input.profile_display_name {
+        if let Err(error) = crate::collaboration_profile_authority::clean_profile_display_name(name)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid Profile name: {error}"),
+            )
+                .into_response();
+        }
+    }
     match full_recovery_bundle_export_inner(&state, &headers, input).await {
         Ok(value) => Json(value).into_response(),
         Err(err) => principal_root_migration_required_response(&err)
@@ -493,9 +507,27 @@ pub async fn full_recovery_bundle_export(
 pub async fn full_recovery_bundle_import(
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    Json(input): Json<FullRecoveryBundleImportRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
-    match full_recovery_bundle_import_inner(&state, &headers, input).await {
+    if !request_has_json_content_type(&headers) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "full recovery bundle import requires JSON",
+        )
+            .into_response();
+    }
+    let input = match serde_json::from_slice::<FullRecoveryBundleImportRequest>(&body) {
+        Ok(input) => input,
+        Err(_) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid full recovery bundle import request",
+            )
+                .into_response()
+        }
+    };
+    let intent = full_recovery_bundle_import_intent(&body);
+    match full_recovery_bundle_import_inner(&state, &headers, input, &intent).await {
         Ok(response) => {
             let home_token = response
                 .get("home_token")
@@ -515,6 +547,28 @@ pub async fn full_recovery_bundle_import(
         Err(err) => principal_root_migration_required_response(&err)
             .unwrap_or_else(|| auth_error_response(err)),
     }
+}
+
+fn request_has_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(content_type) = headers
+        .get("content-type")
+        .and_then(|header| header.to_str().ok())
+    else {
+        return false;
+    };
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    let Some((kind, subtype)) = media_type.split_once('/') else {
+        return false;
+    };
+    let kind = kind.trim();
+    let subtype = subtype.trim();
+    kind.eq_ignore_ascii_case("application")
+        && !subtype.contains('/')
+        && (subtype.eq_ignore_ascii_case("json")
+            || subtype
+                .to_ascii_lowercase()
+                .strip_suffix("+json")
+                .is_some_and(|prefix| !prefix.is_empty()))
 }
 
 fn principal_root_migration_required_response(err: &anyhow::Error) -> Option<Response> {
@@ -2124,12 +2178,15 @@ fn full_recovery_bundle_establish_kit(
     input: &FullRecoveryBundleExportRequest,
     now: u64,
 ) -> anyhow::Result<RecoveryKitV1> {
-    let intent = serde_json::json!({
+    let mut intent = serde_json::json!({
         "principal_id": input.principal_id,
         "localhost_root": input.localhost_root,
         "label": input.label,
         "download_password": input.download_password,
     });
+    if let Some(name) = &input.profile_display_name {
+        intent["profile_display_name"] = json!(name);
+    }
     // The approval is validated and consumed before the scan, so a scan of
     // any length cannot outlive it. A refusal after this point costs one
     // more passkey approval: nothing was written yet, and the used approval
@@ -2226,9 +2283,25 @@ async fn full_recovery_bundle_export_inner(
     let now = crate::auth::now_ts();
     let kit =
         full_recovery_bundle_establish_kit(state, &launch, &context, &principal, &input, now)?;
+    if let Some(name) = &input.profile_display_name {
+        crate::collaboration_profile_authority::ensure_initial_profile_authority(
+            &state.data_dir,
+            &principal.principal_id,
+            &principal.localhost_root,
+            &principal.proof_binding_id,
+            name,
+            now,
+        )?;
+    }
     let wallet_recovery_set = export_managed_recovery_set(state, &wallet_authority).await?;
     let wallet_recovery_keys = full_bundle_wallet_recovery_keys(wallet_recovery_set)?;
     let wallet_recovery_key_count = wallet_recovery_keys.len();
+    let creator_recovery_wraps =
+        crate::protected_content_runtime::export_creator_recovery_wraps_for_principal(
+            &state.data_dir,
+            &principal.principal_id,
+        )?;
+    let creator_recovery_wrap_count = creator_recovery_wraps.len();
     let people_identity = people_identity_for_full_bundle(
         &state.data_dir,
         &principal.principal_id,
@@ -2257,9 +2330,11 @@ async fn full_recovery_bundle_export_inner(
         "localhost_root": principal.localhost_root.clone(),
         "data_kit": kit,
         "wallet_recovery_keys": wallet_recovery_keys,
+        "creator_recovery_wraps": creator_recovery_wraps,
         "included": {
             "data_kit": true,
             "wallet_recovery_key_count": wallet_recovery_key_count,
+            "creator_recovery_wrap_count": creator_recovery_wrap_count,
             "people_identity": people_identity_included
         },
         "created_at": now,
@@ -2304,6 +2379,7 @@ async fn full_recovery_bundle_import_inner(
     state: &GatewayState,
     headers: &HeaderMap,
     input: FullRecoveryBundleImportRequest,
+    step_up_intent: &Value,
 ) -> anyhow::Result<Value> {
     if input.schema != FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA {
         anyhow::bail!("unsupported full recovery bundle import request schema");
@@ -2317,6 +2393,25 @@ async fn full_recovery_bundle_import_inner(
         anyhow::bail!("missing proof-bound auth session");
     }
     let context = launch.context.clone();
+    if input.reassign_to_current_principal {
+        let principal = require_active_passkey_principal_for_context(state, &context)?;
+        anyhow::ensure!(
+            crate::auth::is_admin(&principal),
+            "admin passkey required for full recovery bundle reassignment"
+        );
+    }
+    let step_up_token = headers
+        .get("x-elastos-step-up-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    consume_passkey_step_up_token(
+        &state.data_dir,
+        step_up_token,
+        &launch,
+        180,
+        "auth.full-recovery-bundle.import",
+        step_up_intent,
+    )?;
     let verified_actor = launch.launch_context.executable_actor.clone();
     let pre_recovery_wallet_authority = runtime_wallet_authority(&launch)?;
     let bundle = full_recovery_bundle_from_import_request(&input)?;
@@ -2618,6 +2713,13 @@ async fn full_recovery_bundle_import_inner(
         people_identity_restore: Some(people_identity_restore),
         runtime_audit,
     })?)
+}
+
+pub(crate) fn full_recovery_bundle_import_intent(body: &[u8]) -> Value {
+    json!({
+        "schema": FULL_RECOVERY_BUNDLE_IMPORT_STEP_UP_INTENT_SCHEMA,
+        "request_sha256": format!("sha256:{}", hex::encode(Sha256::digest(body))),
+    })
 }
 
 fn full_recovery_bundle_from_import_request(
@@ -5475,8 +5577,503 @@ fn random_hex(bytes_len: usize) -> String {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    #[cfg(unix)]
+    use elastos_protected_content_contracts::{CanonicalContract, CreatorRecoveryWrapV1, Digest32};
+    #[cfg(unix)]
+    use elastos_protected_content_runtime::{RuntimeMintDraft, RuntimeMintJournal};
     use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
+    #[cfg(unix)]
+    use elastos_wallet_contract::{
+        WalletProviderRequestV2, WalletProviderResponseV2, WALLET_BUS_OPERATION,
+    };
     use std::sync::Arc;
+
+    #[cfg(unix)]
+    struct EmptyRecoveryWalletProvider;
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl Provider for EmptyRecoveryWalletProvider {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider(
+                "test Wallet provider only supports raw requests".into(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["wallet"]
+        }
+
+        fn name(&self) -> &'static str {
+            "empty-recovery-wallet-provider"
+        }
+
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, ProviderError> {
+            if request.get("op").and_then(Value::as_str) != Some(WALLET_BUS_OPERATION) {
+                return Err(ProviderError::Provider(
+                    "expected a Wallet Bus recovery request".into(),
+                ));
+            }
+            let request = request
+                .get("request")
+                .ok_or_else(|| ProviderError::Provider("missing Wallet Bus request".into()))?;
+            let request = WalletProviderRequestV2::decode_at(
+                &serde_json::to_vec(request)
+                    .map_err(|error| ProviderError::Provider(error.to_string()))?,
+                crate::auth::now_ts(),
+            )
+            .map_err(|error| ProviderError::Provider(error.to_string()))?;
+            if !matches!(
+                &request.operation,
+                WalletProviderOperationV2::ExportManagedRecoverySet {}
+            ) {
+                return Err(ProviderError::Provider(
+                    "expected managed recovery-set export".into(),
+                ));
+            }
+            Ok(json!({
+                "status": "ok",
+                "data": WalletProviderResponseV2::for_request(
+                    &request,
+                    WalletResultV2::Ok {
+                        data: json!({
+                            "schema": "elastos.wallet.managed-recovery-set/v1",
+                            "keys": [],
+                        }),
+                    },
+                ),
+            }))
+        }
+    }
+
+    #[cfg(unix)]
+    fn seed_creator_recovery_sidecar_for_export(
+        data_dir: &std::path::Path,
+        principal_id: &str,
+        localhost_root: &str,
+    ) -> (Digest32, CreatorRecoveryWrapV1) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let protection = crate::auth::store_test_principal_root_protection(data_dir, principal_id);
+        let kit = crate::auth::recovery_kit_from_archive(
+            data_dir,
+            protection.protectors[0].archive.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kit.localhost_root, localhost_root);
+        let data_key = zeroize::Zeroizing::new(crate::auth::recovery_kit_data_key(&kit).unwrap());
+        let recovery_public_key =
+            elastos_protected_content_custody::derive_creator_recovery_public_key(
+                &data_key,
+                principal_id,
+                localhost_root,
+            )
+            .unwrap();
+        let (mut sealer, framed_prefix) =
+            elastos_protected_content_custody::PayloadSealerV1::open("text/plain", 1).unwrap();
+        sealer.seal_chunk(0, b"x").unwrap();
+        let sealed = sealer.finish_unprovisioned().unwrap();
+        let commitment = Digest32::new(
+            framed_prefix[framed_prefix.len() - 32..]
+                .try_into()
+                .unwrap(),
+        );
+        let wrap = elastos_protected_content_custody::wrap_creator_backup_cek_with_os_rng(
+            sealed.content_key(),
+            commitment,
+            &recovery_public_key,
+        )
+        .unwrap();
+        let template =
+            crate::protected_content_runtime::tests::mint_draft_for_composition_journal_test();
+        let draft = RuntimeMintDraft::new_from_identity(
+            template.content_identity().clone(),
+            template.content_access_id(),
+            template.key_envelope().clone(),
+            template.policy().clone(),
+            commitment,
+            template.threshold(),
+            template.nodes().to_vec(),
+        )
+        .unwrap();
+        let mint_id = draft.mint_id();
+        RuntimeMintJournal::new(data_dir.join("protected-content/runtime-mint"))
+            .persist_bound(&draft)
+            .unwrap();
+
+        let sidecar_root = data_dir.join("protected-content/creator-recovery-wraps");
+        std::fs::create_dir_all(&sidecar_root).unwrap();
+        std::fs::set_permissions(&sidecar_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sidecar = sidecar_root.join(format!("{}.bin", hex::encode(mint_id.as_bytes())));
+        std::fs::write(&sidecar, wrap.canonical_bytes().unwrap()).unwrap();
+        std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (mint_id, wrap)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_recovery_export_handler_includes_encrypted_creator_recovery_wrap() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = passkey_add_account(
+            temp.path(),
+            "creator-recovery-export",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let (mint_id, expected_wrap) = seed_creator_recovery_sidecar_for_export(
+            temp.path(),
+            &owner.principal_id,
+            &owner.localhost_root,
+        );
+        let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+        registry
+            .register_sub_provider("wallet", Arc::new(EmptyRecoveryWalletProvider))
+            .await
+            .unwrap();
+        let mut state = test_gateway_state(temp.path());
+        state.provider_registry = Some(registry);
+        let intent = json!({
+            "principal_id": owner.principal_id.clone(),
+            "localhost_root": owner.localhost_root.clone(),
+            "label": "Creator recovery export",
+            "download_password": null,
+        });
+        let step_up_token = super::super::gateway::issue_passkey_step_up_token_for_test(
+            temp.path(),
+            &owner.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.export",
+            &intent,
+        )
+        .unwrap();
+        let bundle = full_recovery_bundle_export_inner(
+            &state,
+            &home_token_headers(&owner.system_token),
+            FullRecoveryBundleExportRequest {
+                profile_display_name: None,
+                schema: FULL_RECOVERY_BUNDLE_EXPORT_REQUEST_SCHEMA.to_string(),
+                principal_id: owner.principal_id,
+                localhost_root: owner.localhost_root,
+                label: Some("Creator recovery export".to_string()),
+                step_up_token,
+                download_password: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let entries = bundle["creator_recovery_wraps"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(bundle["included"]["creator_recovery_wrap_count"], 1);
+        let entry = entries[0].as_object().unwrap();
+        assert_eq!(entry.len(), 2);
+        assert_eq!(entry["mint_id"], hex::encode(mint_id.as_bytes()));
+        let canonical = URL_SAFE_NO_PAD
+            .decode(entry["canonical_creator_recovery_wrap"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(canonical, expected_wrap.canonical_bytes().unwrap());
+        let exported_wrap = CreatorRecoveryWrapV1::from_canonical_bytes(&canonical).unwrap();
+        assert_eq!(exported_wrap, expected_wrap);
+        let recorded = RuntimeMintJournal::new(temp.path().join("protected-content/runtime-mint"))
+            .load(mint_id)
+            .unwrap();
+        assert_eq!(
+            exported_wrap.envelope_commitment(),
+            recorded.draft().content_key_commitment()
+        );
+        assert!(!exported_wrap.encrypted_backup_cek().is_empty());
+        let serialized = serde_json::to_string(&bundle).unwrap();
+        for plaintext_marker in [
+            "ContentEncryptionKeyV1",
+            "content_encryption_key",
+            "content_key_bytes",
+            "plaintext_cek",
+        ] {
+            assert!(!serialized.contains(plaintext_marker));
+            assert!(!canonical
+                .windows(plaintext_marker.len())
+                .any(|window| window == plaintext_marker.as_bytes()));
+        }
+    }
+
+    fn full_recovery_import_authorization_request(
+        account: &PasskeyAddAccount,
+        reassign_to_current_principal: bool,
+    ) -> FullRecoveryBundleImportRequest {
+        FullRecoveryBundleImportRequest {
+            schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
+            principal_id: account.principal_id.clone(),
+            localhost_root: account.localhost_root.clone(),
+            bundle: Some(json!({"schema": "unsupported-test-bundle"})),
+            package: None,
+            password: None,
+            reassign_to_current_principal,
+            did_recovery_proof: None,
+        }
+    }
+
+    fn full_recovery_import_body(request: &FullRecoveryBundleImportRequest) -> Vec<u8> {
+        serde_json::to_vec(request).unwrap()
+    }
+
+    fn full_recovery_import_headers(home_token: &str) -> HeaderMap {
+        let mut headers = home_token_headers(home_token);
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers
+    }
+
+    #[test]
+    fn full_recovery_import_intent_binds_exact_wire_bytes() {
+        let original = br#"{"schema":"elastos.full-recovery-bundle.import.request/v1","principal_id":"person:owner","localhost_root":"localhost://owner","bundle":{"schema":"elastos.full-recovery-bundle/v1","bundle_id":"fixture","amount":100},"package":null,"password":null,"reassign_to_current_principal":false,"did_recovery_proof":null}"#;
+        let reordered = br#"{"principal_id":"person:owner","schema":"elastos.full-recovery-bundle.import.request/v1","localhost_root":"localhost://owner","bundle":{"amount":100,"bundle_id":"fixture","schema":"elastos.full-recovery-bundle/v1"},"package":null,"password":null,"reassign_to_current_principal":false,"did_recovery_proof":null}"#;
+        let alternate_number = br#"{"schema":"elastos.full-recovery-bundle.import.request/v1","principal_id":"person:owner","localhost_root":"localhost://owner","bundle":{"schema":"elastos.full-recovery-bundle/v1","bundle_id":"fixture","amount":1e2},"package":null,"password":null,"reassign_to_current_principal":false,"did_recovery_proof":null}"#;
+        let mut trailing_space = original.to_vec();
+        trailing_space.push(b' ');
+
+        for body in [
+            original.as_slice(),
+            reordered.as_slice(),
+            alternate_number.as_slice(),
+        ] {
+            serde_json::from_slice::<FullRecoveryBundleImportRequest>(body).unwrap();
+        }
+        serde_json::from_slice::<FullRecoveryBundleImportRequest>(&trailing_space).unwrap();
+
+        let intent = full_recovery_bundle_import_intent(original);
+        assert_ne!(intent, full_recovery_bundle_import_intent(reordered));
+        assert_ne!(intent, full_recovery_bundle_import_intent(alternate_number));
+        assert_ne!(intent, full_recovery_bundle_import_intent(&trailing_space));
+    }
+
+    #[test]
+    fn full_recovery_import_accepts_only_json_media_types() {
+        for content_type in [
+            "application/json",
+            "Application/JSON; Charset=UTF-8",
+            "application/problem+json",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", content_type.parse().unwrap());
+            assert!(request_has_json_content_type(&headers), "{content_type}");
+        }
+        for content_type in [
+            "application/jsonp",
+            "text/json",
+            "application/json/extra",
+            "application/+json",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", content_type.parse().unwrap());
+            assert!(!request_has_json_content_type(&headers), "{content_type}");
+        }
+        assert!(!request_has_json_content_type(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn full_recovery_import_intent_matches_browser_digest_vector() {
+        let body = br#"{"schema":"elastos.full-recovery-bundle.import.request/v1","principal_id":"person:owner","localhost_root":"localhost://owner","bundle":{"schema":"elastos.full-recovery-bundle/v1","bundle_id":"fixture"},"package":null,"password":null,"reassign_to_current_principal":false,"did_recovery_proof":null}"#;
+
+        assert_eq!(
+            full_recovery_bundle_import_intent(body),
+            json!({
+                "schema": FULL_RECOVERY_BUNDLE_IMPORT_STEP_UP_INTENT_SCHEMA,
+                "request_sha256": "sha256:fd0fc10eedf101f1007c54da28c907e14ec14dc1996c28ebcf436a1041ca59d2",
+            })
+        );
+    }
+
+    #[test]
+    fn full_recovery_import_intent_stays_small_for_large_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = passkey_add_account(
+            temp.path(),
+            "full-recovery-import-large-intent",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let mut request = full_recovery_import_authorization_request(&owner, true);
+        request.bundle = Some(json!({
+            "schema": "unsupported-test-bundle",
+            "payload": "x".repeat(128 * 1024),
+        }));
+
+        let request_bytes = full_recovery_import_body(&request);
+        let intent = full_recovery_bundle_import_intent(&request_bytes);
+        let intent_bytes = serde_json::to_vec(&intent).unwrap();
+
+        assert!(request_bytes.len() > 96 * 1024);
+        assert!(intent_bytes.len() < 256, "{} bytes", intent_bytes.len());
+        assert_eq!(intent.as_object().unwrap().len(), 2);
+        assert_eq!(
+            intent["request_sha256"].as_str().unwrap().len(),
+            "sha256:".len() + 64
+        );
+    }
+
+    #[tokio::test]
+    async fn full_recovery_import_requires_exact_fresh_step_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = passkey_add_account(
+            temp.path(),
+            "full-recovery-import-step-up",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+
+        let missing = full_recovery_import_authorization_request(&owner, true);
+        let missing_body = full_recovery_import_body(&missing);
+        let response = full_recovery_bundle_import(
+            State(test_gateway_state(temp.path())),
+            full_recovery_import_headers(&owner.system_token),
+            axum::body::Bytes::from(missing_body),
+        )
+        .await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "full recovery import without fresh approval returned {}",
+            response.status()
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("missing passkey step-up token"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let approved = full_recovery_import_authorization_request(&owner, true);
+        let approved_body = full_recovery_import_body(&approved);
+        let approved_intent = full_recovery_bundle_import_intent(&approved_body);
+        let wrong_operation_token = super::super::gateway::issue_passkey_step_up_token_for_test(
+            temp.path(),
+            &owner.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.export",
+            &approved_intent,
+        )
+        .unwrap();
+        let mut wrong_operation_headers = full_recovery_import_headers(&owner.system_token);
+        wrong_operation_headers.insert(
+            "x-elastos-step-up-token",
+            wrong_operation_token.parse().unwrap(),
+        );
+        let response = full_recovery_bundle_import(
+            State(test_gateway_state(temp.path())),
+            wrong_operation_headers,
+            axum::body::Bytes::from(approved_body.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("passkey step-up intent mismatch"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let exact_token = super::super::gateway::issue_passkey_step_up_token_for_test(
+            temp.path(),
+            &owner.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.import",
+            &approved_intent,
+        )
+        .unwrap();
+        let mut substituted_body = approved_body.clone();
+        substituted_body.push(b' ');
+        let mut substituted_headers = full_recovery_import_headers(&owner.system_token);
+        substituted_headers.insert("x-elastos-step-up-token", exact_token.parse().unwrap());
+        let response = full_recovery_bundle_import(
+            State(test_gateway_state(temp.path())),
+            substituted_headers,
+            axum::body::Bytes::from(substituted_body),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("passkey step-up intent mismatch"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let mut approved_headers = full_recovery_import_headers(&owner.system_token);
+        approved_headers.insert("x-elastos-step-up-token", exact_token.parse().unwrap());
+        let response = full_recovery_bundle_import(
+            State(test_gateway_state(temp.path())),
+            approved_headers,
+            axum::body::Bytes::from(approved_body),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("unsupported full recovery bundle schema"),
+            "fresh approval did not reach bundle validation: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            super::super::gateway::consumed_passkey_step_up_count_for_test(temp.path()),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn full_recovery_import_refuses_guest_reassignment_with_forbidden() {
+        let temp = tempfile::tempdir().unwrap();
+        let guest = passkey_add_account(
+            temp.path(),
+            "full-recovery-import-guest",
+            crate::auth::RuntimePrincipalRole::Guest,
+        );
+        let request = full_recovery_import_authorization_request(&guest, true);
+        let body = full_recovery_import_body(&request);
+        let intent = full_recovery_bundle_import_intent(&body);
+        let step_up_token = super::super::gateway::issue_passkey_step_up_token_for_test(
+            temp.path(),
+            &guest.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.import",
+            &intent,
+        )
+        .unwrap();
+        let mut headers = full_recovery_import_headers(&guest.system_token);
+        headers.insert("x-elastos-step-up-token", step_up_token.parse().unwrap());
+
+        let response = full_recovery_bundle_import(
+            State(test_gateway_state(temp.path())),
+            headers,
+            axum::body::Bytes::from(body),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("admin passkey required"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            super::super::gateway::consumed_passkey_step_up_count_for_test(temp.path()),
+            0,
+            "guest refusal must not spend the approval"
+        );
+    }
 
     #[test]
     fn password_recovery_package_preserves_exact_profile_inclusion() {
@@ -9364,7 +9961,7 @@ mod tests {
             &state,
             &test_credential_2(),
             "https://elastos.elacitylabs.com",
-            crate::auth::RuntimePrincipalRole::Guest,
+            crate::auth::RuntimePrincipalRole::Admin,
         );
         let old = issue_passkey_session_grant(
             &state,
@@ -9424,26 +10021,39 @@ mod tests {
 
         let bundle_principal_id = kit.principal_id.clone();
         let bundle_localhost_root = kit.localhost_root.clone();
+        let import_request = FullRecoveryBundleImportRequest {
+            schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
+            principal_id: current_principal.principal_id,
+            localhost_root: current_principal.localhost_root,
+            reassign_to_current_principal: true,
+            bundle: Some(serde_json::json!({
+                "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
+                "bundle_id": "bundle:cookie-test",
+                "principal_id": bundle_principal_id,
+                "localhost_root": bundle_localhost_root,
+                "data_kit": kit,
+                "wallet_recovery_keys": [],
+            })),
+            package: None,
+            password: None,
+            did_recovery_proof: None,
+        };
+        let import_body = full_recovery_import_body(&import_request);
+        let intent = full_recovery_bundle_import_intent(&import_body);
+        let step_up_token = super::super::gateway::issue_passkey_step_up_token_for_test(
+            temp.path(),
+            &current.home_token,
+            HOME_CAPSULE_ID,
+            "auth.full-recovery-bundle.import",
+            &intent,
+        )
+        .unwrap();
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers.insert("x-elastos-step-up-token", step_up_token.parse().unwrap());
         let response = full_recovery_bundle_import(
             State(state),
             headers,
-            Json(FullRecoveryBundleImportRequest {
-                schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
-                principal_id: current_principal.principal_id,
-                localhost_root: current_principal.localhost_root,
-                reassign_to_current_principal: true,
-                bundle: Some(serde_json::json!({
-                    "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
-                    "bundle_id": "bundle:cookie-test",
-                    "principal_id": bundle_principal_id,
-                    "localhost_root": bundle_localhost_root,
-                    "data_kit": kit,
-                    "wallet_recovery_keys": [],
-                })),
-                package: None,
-                password: None,
-                did_recovery_proof: None,
-            }),
+            axum::body::Bytes::from(import_body),
         )
         .await;
         let cookies: Vec<_> = response
@@ -9686,21 +10296,20 @@ mod tests {
 
     struct RecoveryImportHome {
         temp: tempfile::TempDir,
-        guest: PasskeyVerifyResponse,
-        guest_principal: crate::auth::PrincipalRecord,
+        actor: PasskeyVerifyResponse,
+        actor_principal: crate::auth::PrincipalRecord,
         device_principal: String,
     }
 
-    /// A Home with two passkey people and its own DID.
+    /// A Home with two passkey administrators and its own DID.
     fn recovery_import_home() -> RecoveryImportHome {
         let temp = tempfile::tempdir().unwrap();
         let state = test_gateway_state(temp.path());
         let origin = "https://elastos.elacitylabs.com";
         let admin = crate::auth::RuntimePrincipalRole::Admin;
-        let guest = crate::auth::RuntimePrincipalRole::Guest;
         seed_test_passkey_principal(&state, &test_credential(), origin, admin);
-        seed_test_passkey_principal(&state, &test_credential_2(), origin, guest);
-        let guest = issue_passkey_session_grant(
+        seed_test_passkey_principal(&state, &test_credential_2(), origin, admin);
+        let actor = issue_passkey_session_grant(
             &state,
             "identity-test",
             &test_credential_2(),
@@ -9709,12 +10318,12 @@ mod tests {
             "fixture grant",
         )
         .unwrap();
-        let guest_principal =
-            crate::auth::load_principal_for_proof_binding(temp.path(), &guest.proof_binding_id)
+        let actor_principal =
+            crate::auth::load_principal_for_proof_binding(temp.path(), &actor.proof_binding_id)
                 .unwrap();
         assert_eq!(
-            guest_principal.role,
-            crate::auth::RuntimePrincipalRole::Guest
+            actor_principal.role,
+            crate::auth::RuntimePrincipalRole::Admin
         );
         let (_, did) = elastos_identity::load_or_create_did(temp.path()).unwrap();
         let device_principal = elastos_runtime::auth::PrincipalId::device_did(&did)
@@ -9722,8 +10331,8 @@ mod tests {
             .to_string();
         RecoveryImportHome {
             temp,
-            guest,
-            guest_principal,
+            actor,
+            actor_principal,
             device_principal,
         }
     }
@@ -9753,26 +10362,39 @@ mod tests {
         home: &RecoveryImportHome,
         kit: &RecoveryKitV1,
     ) -> (StatusCode, String) {
+        let import_request = FullRecoveryBundleImportRequest {
+            schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
+            principal_id: home.actor_principal.principal_id.clone(),
+            localhost_root: home.actor_principal.localhost_root.clone(),
+            reassign_to_current_principal: true,
+            bundle: Some(serde_json::json!({
+                "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
+                "bundle_id": "bundle:person-principal-fixture",
+                "principal_id": kit.principal_id,
+                "localhost_root": kit.localhost_root,
+                "data_kit": kit,
+                "wallet_recovery_keys": [],
+            })),
+            package: None,
+            password: None,
+            did_recovery_proof: None,
+        };
+        let import_body = full_recovery_import_body(&import_request);
+        let intent = full_recovery_bundle_import_intent(&import_body);
+        let step_up_token = super::super::gateway::issue_passkey_step_up_token_for_test(
+            home.temp.path(),
+            &home.actor.home_token,
+            HOME_CAPSULE_ID,
+            "auth.full-recovery-bundle.import",
+            &intent,
+        )
+        .unwrap();
+        let mut headers = full_recovery_import_headers(&home.actor.home_token);
+        headers.insert("x-elastos-step-up-token", step_up_token.parse().unwrap());
         let response = full_recovery_bundle_import(
             State(test_gateway_state(home.temp.path())),
-            home_token_headers(&home.guest.home_token),
-            Json(FullRecoveryBundleImportRequest {
-                schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
-                principal_id: home.guest_principal.principal_id.clone(),
-                localhost_root: home.guest_principal.localhost_root.clone(),
-                reassign_to_current_principal: true,
-                bundle: Some(serde_json::json!({
-                    "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
-                    "bundle_id": "bundle:person-principal-fixture",
-                    "principal_id": kit.principal_id,
-                    "localhost_root": kit.localhost_root,
-                    "data_kit": kit,
-                    "wallet_recovery_keys": [],
-                })),
-                package: None,
-                password: None,
-                did_recovery_proof: None,
-            }),
+            headers,
+            axum::body::Bytes::from(import_body),
         )
         .await;
         let status = response.status();
@@ -9814,14 +10436,14 @@ mod tests {
             body.contains(PERSON_PRINCIPAL_REQUIREMENT),
             "{principal_id}: {body}"
         );
-        let headers = home_token_headers(&home.guest.home_token);
+        let headers = home_token_headers(&home.actor.home_token);
         let state = test_gateway_state(data_dir);
         let err = recovery_kit_import_inner(
             &state,
             &headers,
             RecoveryKitMaterialImport {
-                principal_id: home.guest_principal.principal_id.clone(),
-                localhost_root: home.guest_principal.localhost_root.clone(),
+                principal_id: home.actor_principal.principal_id.clone(),
+                localhost_root: home.actor_principal.localhost_root.clone(),
                 reassign_to_current_principal: true,
                 kit,
                 did_recovery_proof: None,
@@ -9835,16 +10457,28 @@ mod tests {
         );
 
         let after = recovery_import_snapshot(data_dir);
+        let consumed_root = data_dir.join("ElastOS/System/Auth/passkey-step-up/consumed");
+        let consumed_receipts = after
+            .keys()
+            .filter(|path| path.starts_with(&consumed_root))
+            .count();
         assert_eq!(
-            after.keys().collect::<Vec<_>>(),
-            before.keys().collect::<Vec<_>>()
+            consumed_receipts, 1,
+            "a refused HTTP import must consume exactly one step-up token"
         );
-        assert!(after == before, "a refused Kit changed a file's bytes");
+        let after_without_consumed_receipt = after
+            .into_iter()
+            .filter(|(path, _)| !path.starts_with(&consumed_root))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            after_without_consumed_receipt, before,
+            "a refused Kit changed data other than its one-time step-up receipt"
+        );
         assert_eq!(crate::auth::principal_root_scan_probes(data_dir), scans);
         assert_eq!(crate::auth::principal_root_object_opens(data_dir), opens);
         // Status still answers for the signed-in person.
         let status = recovery_status_inner(&state, &headers).await.unwrap();
-        assert_eq!(status.principal_id, home.guest_principal.principal_id);
+        assert_eq!(status.principal_id, home.actor_principal.principal_id);
     }
 
     #[tokio::test]
@@ -9884,7 +10518,7 @@ mod tests {
         assert_recovery_import_person_requirement(&recovery_import_home(), agent, false).await;
     }
 
-    /// Control: the same Guest, route and request with a Kit that names a
+    /// Control: the same administrator, route and request with a Kit that names a
     /// person id of the minted form still reassigns.
     #[tokio::test]
     async fn recovery_kit_import_accepts_a_minted_person_principal() {
@@ -9904,11 +10538,11 @@ mod tests {
         assert_eq!(body["localhost_root"], root.as_str());
         let rebound = crate::auth::load_principal_for_proof_binding(
             home.temp.path(),
-            &home.guest.proof_binding_id,
+            &home.actor.proof_binding_id,
         )
         .unwrap();
         assert_eq!(rebound.principal_id, person);
-        assert_eq!(rebound.role, crate::auth::RuntimePrincipalRole::Guest);
+        assert_eq!(rebound.role, crate::auth::RuntimePrincipalRole::Admin);
     }
 
     #[tokio::test]

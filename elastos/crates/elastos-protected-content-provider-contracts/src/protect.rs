@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 
 use elastos_protected_content_contracts::{
-    ContentAccessIdV1, ContractError, CustodyCommitteeAuthorizationIdentityV1, CustodyEnvelopeV1,
-    CustodyEpochIdentityV1, CustodyPoolIdentityV1, Digest32, EncryptedContentIdentityV1,
-    NodeCustodyPublicKeyV1, NodePublicKey, ThresholdV1, MAX_ENCRYPTED_CONTENT_BYTES,
-    PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
+    ContentAccessIdV1, ContractError, CreatorRecoveryWrapV1,
+    CustodyCommitteeAuthorizationIdentityV1, CustodyEnvelopeV1, CustodyEpochIdentityV1,
+    CustodyPoolIdentityV1, Digest32, EncryptedContentIdentityV1, NodeCustodyPublicKeyV1,
+    NodePublicKey, ThresholdV1, MAX_ENCRYPTED_CONTENT_BYTES, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
 };
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 
@@ -55,6 +55,7 @@ type EncryptedContentBlobV1 = CanonicalBlob<MAX_ENCRYPTED_CONTENT_IDENTITY_BYTES
 type ExtraPsshBoxListV2 = CanonicalBlobList<MAX_EXTRA_PSSH_BOXES_V2, MAX_PSSH_BOX_BYTES_V2>;
 type ProtectedInitListV2 = CanonicalBlobList<2, MAX_PROTECT_MEDIA_PART_BYTES_V1>;
 type MediaIdentityBlobV2 = CanonicalBlob<MAX_CENC_DASH_MEDIA_IDENTITY_BYTES_V2>;
+type CreatorRecoveryWrapBlobV1 = CanonicalBlob<MAX_CUSTODY_ENVELOPE_BYTES_V1>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -223,6 +224,8 @@ enum ProtectProviderRequestKindV1 {
         representations: Option<Vec<ProtectionRepresentationV2>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         extra_pssh_boxes: Option<ExtraPsshBoxListV2>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        creator_recovery_public_key: Option<Vec<u8>>,
     },
     ProtectMediaSegment {
         schema: String,
@@ -256,6 +259,8 @@ enum ProtectProviderRequestKindV1 {
         content_type: String,
         plaintext_bytes: u64,
         nodes: Vec<ProtectionSessionNodeV1>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        creator_recovery_public_key: Option<Vec<u8>>,
     },
     ProtectObjectChunk {
         schema: String,
@@ -334,6 +339,7 @@ impl ProtectProviderRequestV1 {
             nodes,
             representations: None,
             extra_pssh_boxes: None,
+            creator_recovery_public_key: None,
         });
         value.validate_structure()?;
         Ok(value)
@@ -381,6 +387,7 @@ impl ProtectProviderRequestV1 {
             nodes,
             representations: Some(representations),
             extra_pssh_boxes,
+            creator_recovery_public_key: None,
         });
         value.validate_structure()?;
         Ok(value)
@@ -484,9 +491,35 @@ impl ProtectProviderRequestV1 {
             content_type: content_type.into(),
             plaintext_bytes,
             nodes,
+            creator_recovery_public_key: None,
         });
         value.validate_structure()?;
         Ok(value)
+    }
+
+    /// Adds the creator's Recovery Kit-derived X-Wing public key to an open
+    /// request. Constructors omit it so existing wire bytes stay unchanged.
+    pub fn with_creator_recovery_public_key(
+        mut self,
+        creator_recovery_public_key: [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES],
+    ) -> Result<Self, ContractError> {
+        NodeCustodyPublicKeyV1::new(creator_recovery_public_key)
+            .map_err(|_| ContractError::InvalidField("creator_recovery_public_key"))?;
+        match &mut self.0 {
+            ProtectProviderRequestKindV1::OpenProtectionSession {
+                creator_recovery_public_key: key,
+                ..
+            }
+            | ProtectProviderRequestKindV1::OpenObjectProtectionSession {
+                creator_recovery_public_key: key,
+                ..
+            } => *key = Some(creator_recovery_public_key.to_vec()),
+            _ => {
+                return Err(ContractError::InvalidField("creator_recovery_public_key"));
+            }
+        }
+        self.validate_structure()?;
+        Ok(self)
     }
 
     pub fn new_protect_object_chunk(
@@ -734,6 +767,31 @@ impl ProtectProviderRequestV1 {
         }
     }
 
+    pub fn creator_recovery_public_key(
+        &self,
+    ) -> Result<Option<[u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES]>, ContractError> {
+        let bytes = match &self.0 {
+            ProtectProviderRequestKindV1::OpenProtectionSession {
+                creator_recovery_public_key,
+                ..
+            }
+            | ProtectProviderRequestKindV1::OpenObjectProtectionSession {
+                creator_recovery_public_key,
+                ..
+            } => creator_recovery_public_key.as_deref(),
+            _ => None,
+        };
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let key: [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] = bytes
+            .try_into()
+            .map_err(|_| ContractError::InvalidField("creator_recovery_public_key"))?;
+        NodeCustodyPublicKeyV1::new(key)
+            .map_err(|_| ContractError::InvalidField("creator_recovery_public_key"))?;
+        Ok(Some(key))
+    }
+
     pub fn protection_session_handle(
         &self,
     ) -> Result<Option<[u8; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1]>, ContractError> {
@@ -865,6 +923,7 @@ impl ProtectProviderRequestV1 {
                         .ok_or(ContractError::InvalidField(
                             "custody_committee_authorization",
                         ))?;
+                let _ = self.creator_recovery_public_key()?;
                 Ok(())
             }
             ProtectProviderRequestKindV1::ProtectMediaSegment {
@@ -947,6 +1006,7 @@ impl ProtectProviderRequestV1 {
                         .ok_or(ContractError::InvalidField(
                             "custody_committee_authorization",
                         ))?;
+                let _ = self.creator_recovery_public_key()?;
                 Ok(())
             }
             ProtectProviderRequestKindV1::ProtectObjectChunk {
@@ -1032,6 +1092,8 @@ enum ProtectProviderResponseKindV1 {
         custody_envelope: CustodyEnvelopeBlobV1,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         media_identity_v2: Option<MediaIdentityBlobV2>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        creator_recovery_wrap: Option<CreatorRecoveryWrapBlobV1>,
     },
     ProtectionSessionCancelled {
         schema: String,
@@ -1058,6 +1120,8 @@ enum ProtectProviderResponseKindV1 {
         object_identity: ObjectIdentityBlobV1,
         content_key_commitment: [u8; 32],
         custody_envelope: CustodyEnvelopeBlobV1,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        creator_recovery_wrap: Option<CreatorRecoveryWrapBlobV1>,
     },
     Failure {
         schema: String,
@@ -1163,6 +1227,7 @@ impl ProtectProviderResponseV1 {
             media_identity: Some(CanonicalBlob::from_contract(media_identity)?),
             custody_envelope: CanonicalBlob::from_contract(custody_envelope)?,
             media_identity_v2: None,
+            creator_recovery_wrap: None,
         });
         value.validate_structure()?;
         Ok(value)
@@ -1179,6 +1244,7 @@ impl ProtectProviderResponseV1 {
             media_identity: None,
             custody_envelope: CanonicalBlob::from_contract(custody_envelope)?,
             media_identity_v2: Some(CanonicalBlob::from_contract(media_identity)?),
+            creator_recovery_wrap: None,
         });
         value.validate_structure()?;
         Ok(value)
@@ -1250,10 +1316,33 @@ impl ProtectProviderResponseV1 {
                 object_identity: CanonicalBlob::from_contract(object_identity)?,
                 content_key_commitment: *content_key_commitment.as_bytes(),
                 custody_envelope: CanonicalBlob::from_contract(custody_envelope)?,
+                creator_recovery_wrap: None,
             },
         );
         value.validate_structure()?;
         Ok(value)
+    }
+
+    /// Adds a creator recovery sidecar to a finalized media or object reply.
+    /// Finalize constructors omit it so old callers and wire bytes remain valid.
+    pub fn with_creator_recovery_wrap(
+        mut self,
+        creator_recovery_wrap: &CreatorRecoveryWrapV1,
+    ) -> Result<Self, ContractError> {
+        let blob = CanonicalBlob::from_contract(creator_recovery_wrap)?;
+        match &mut self.0 {
+            ProtectProviderResponseKindV1::ProtectionSessionFinalized {
+                creator_recovery_wrap: wrap,
+                ..
+            }
+            | ProtectProviderResponseKindV1::ObjectProtectionSessionFinalized {
+                creator_recovery_wrap: wrap,
+                ..
+            } => *wrap = Some(blob),
+            _ => return Err(ContractError::InvalidField("creator_recovery_wrap")),
+        }
+        self.validate_structure()?;
+        Ok(self)
     }
 
     pub fn new_failure(failure_code: ProviderFailureCodeV1) -> Result<Self, ContractError> {
@@ -1398,6 +1487,20 @@ impl ProtectProviderResponseV1 {
         }
     }
 
+    pub fn creator_recovery_wrap(&self) -> Result<Option<CreatorRecoveryWrapV1>, ContractError> {
+        match &self.0 {
+            ProtectProviderResponseKindV1::ProtectionSessionFinalized {
+                creator_recovery_wrap: Some(wrap),
+                ..
+            }
+            | ProtectProviderResponseKindV1::ObjectProtectionSessionFinalized {
+                creator_recovery_wrap: Some(wrap),
+                ..
+            } => Ok(Some(wrap.decode()?)),
+            _ => Ok(None),
+        }
+    }
+
     pub fn framed_header(&self) -> Option<&[u8]> {
         match &self.0 {
             ProtectProviderResponseKindV1::ObjectProtectionSessionOpened {
@@ -1481,6 +1584,7 @@ impl ProtectProviderResponseV1 {
             media_identity,
             custody_envelope,
             media_identity_v2,
+            creator_recovery_wrap,
             ..
         } = &self.0
         {
@@ -1499,6 +1603,7 @@ impl ProtectProviderResponseV1 {
             if custody_envelope.manifest().encrypted_content() != &encrypted_content {
                 return Err(ContractError::InvalidField("custody_envelope"));
             }
+            validate_creator_recovery_wrap(creator_recovery_wrap, &custody_envelope)?;
         }
         if let ProtectProviderResponseKindV1::Failure {
             failure_code,
@@ -1514,6 +1619,7 @@ impl ProtectProviderResponseV1 {
             object_identity,
             content_key_commitment,
             custody_envelope,
+            creator_recovery_wrap,
             ..
         } = &self.0
         {
@@ -1529,9 +1635,24 @@ impl ProtectProviderResponseV1 {
             {
                 return Err(ContractError::InvalidField("content_key_commitment"));
             }
+            validate_creator_recovery_wrap(creator_recovery_wrap, &custody_envelope)?;
         }
         Ok(())
     }
+}
+
+fn validate_creator_recovery_wrap(
+    creator_recovery_wrap: &Option<CreatorRecoveryWrapBlobV1>,
+    custody_envelope: &CustodyEnvelopeV1,
+) -> Result<(), ContractError> {
+    let Some(wrap) = creator_recovery_wrap else {
+        return Ok(());
+    };
+    let wrap = wrap.decode::<CreatorRecoveryWrapV1>()?;
+    if wrap.envelope_commitment() != custody_envelope.manifest().content_key_commitment() {
+        return Err(ContractError::InvalidField("creator_recovery_wrap"));
+    }
+    Ok(())
 }
 
 fn validate_representations_v2(
@@ -1603,6 +1724,8 @@ impl<'de> Deserialize<'de> for ProtectProviderResponseV1 {
 
 #[cfg(test)]
 mod tests {
+    use elastos_protected_content_contracts::CanonicalContract as _;
+
     use crate::test_support::{
         custody_envelope_for_encrypted_content, custody_envelope_for_media, digest,
         media_components, media_identity, node_custody_public_key, node_public_key,
@@ -1643,6 +1766,19 @@ mod tests {
         ContentAccessIdV1::new([0x41; 16]).unwrap()
     }
 
+    fn creator_recovery_public_key() -> [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
+        *node_custody_public_key(0x44).as_bytes()
+    }
+
+    fn creator_recovery_wrap_for(envelope: &CustodyEnvelopeV1) -> CreatorRecoveryWrapV1 {
+        CreatorRecoveryWrapV1::new(
+            creator_recovery_public_key(),
+            envelope.manifest().content_key_commitment(),
+            envelope.stored_shares()[0].envelope().to_vec(),
+        )
+        .unwrap()
+    }
+
     fn open_request_with(
         mime_type: &str,
         codecs: &str,
@@ -1678,6 +1814,59 @@ mod tests {
             decoded.content_access_id().unwrap(),
             Some(content_access_id())
         );
+    }
+
+    #[test]
+    fn creator_recovery_public_key_is_optional_on_every_open_form() {
+        let (init_segment, _, _, _) = media_components(0x11);
+        let representation = ProtectionRepresentationV2::new(
+            CencDashRenditionKindV2::Video,
+            "video/mp4",
+            "avc1.640028",
+            1,
+            &[0x11; 64],
+        )
+        .unwrap();
+        let requests = [
+            open_request_with("video/mp4", "avc1.640028,mp4a.40.2", 2, &init_segment).unwrap(),
+            ProtectProviderRequestV1::new_open_protection_session_v2(
+                digest(0xa2),
+                content_access_id(),
+                custody_pool_identity(),
+                custody_epoch_identity(),
+                custody_committee_authorization_identity(),
+                vec![representation],
+                &[],
+                nodes(),
+            )
+            .unwrap(),
+            open_object_request_with("application/octet-stream", 4096, nodes(), 2, 3).unwrap(),
+        ];
+
+        for request in requests {
+            assert_eq!(request.creator_recovery_public_key().unwrap(), None);
+            let value: serde_json::Value =
+                serde_json::from_slice(&request.to_json_vec().unwrap()).unwrap();
+            assert!(value.get("creator_recovery_public_key").is_none());
+
+            let request = request
+                .with_creator_recovery_public_key(creator_recovery_public_key())
+                .unwrap();
+            let json = request.to_json_vec().unwrap();
+            let decoded = ProtectProviderRequestV1::from_json_slice(&json).unwrap();
+            assert_eq!(decoded, request);
+            assert_eq!(
+                decoded.creator_recovery_public_key().unwrap(),
+                Some(creator_recovery_public_key())
+            );
+
+            let mut malformed: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            malformed["creator_recovery_public_key"] = serde_json::json!([1, 2, 3]);
+            assert!(ProtectProviderRequestV1::from_json_slice(
+                &serde_json::to_vec(&malformed).unwrap()
+            )
+            .is_err());
+        }
     }
 
     #[test]
@@ -1827,6 +2016,63 @@ mod tests {
         let decoded =
             ProtectProviderResponseV1::from_json_slice(&response.to_json_vec().unwrap()).unwrap();
         assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn creator_recovery_wrap_is_optional_and_bound_to_the_manifest_commitment() {
+        let media_envelope = custody_envelope_for_media(0x11);
+        let media_response = ProtectProviderResponseV1::new_finalized(
+            handle(0x33),
+            &media_identity(0x11),
+            &media_envelope,
+        )
+        .unwrap();
+        let object_identity = object_identity_for(0x21, 4096);
+        let object_envelope = custody_envelope_for_encrypted_content(
+            object_identity.encrypted_content().clone(),
+            0x21,
+        );
+        let object_response = ProtectProviderResponseV1::new_object_finalized(
+            &object_identity,
+            object_envelope.manifest().content_key_commitment(),
+            &object_envelope,
+        )
+        .unwrap();
+
+        for (response, envelope) in [
+            (media_response, media_envelope),
+            (object_response, object_envelope),
+        ] {
+            let canonical_envelope = envelope.canonical_bytes().unwrap();
+            assert_eq!(response.creator_recovery_wrap().unwrap(), None);
+            let value: serde_json::Value =
+                serde_json::from_slice(&response.to_json_vec().unwrap()).unwrap();
+            assert!(value.get("creator_recovery_wrap").is_none());
+
+            let wrap = creator_recovery_wrap_for(&envelope);
+            let response = response.with_creator_recovery_wrap(&wrap).unwrap();
+            let decoded =
+                ProtectProviderResponseV1::from_json_slice(&response.to_json_vec().unwrap())
+                    .unwrap();
+            assert_eq!(decoded.creator_recovery_wrap().unwrap(), Some(wrap.clone()));
+            assert_eq!(
+                decoded
+                    .custody_envelope()
+                    .unwrap()
+                    .unwrap()
+                    .canonical_bytes()
+                    .unwrap(),
+                canonical_envelope
+            );
+
+            let mismatched = CreatorRecoveryWrapV1::new(
+                creator_recovery_public_key(),
+                digest(0x71),
+                wrap.encrypted_backup_cek().to_vec(),
+            )
+            .unwrap();
+            assert!(response.with_creator_recovery_wrap(&mismatched).is_err());
+        }
     }
 
     #[test]
@@ -2634,6 +2880,18 @@ mod tests {
             assert_eq!(decoded, response);
             assert_eq!(decoded.media_identity_v2().unwrap(), Some(head.clone()));
             assert_eq!(decoded.custody_envelope().unwrap(), Some(envelope.clone()));
+            let recovery_wrap = creator_recovery_wrap_for(&envelope);
+            let with_recovery = response
+                .clone()
+                .with_creator_recovery_wrap(&recovery_wrap)
+                .unwrap();
+            let decoded_with_recovery =
+                ProtectProviderResponseV1::from_json_slice(&with_recovery.to_json_vec().unwrap())
+                    .unwrap();
+            assert_eq!(
+                decoded_with_recovery.creator_recovery_wrap().unwrap(),
+                Some(recovery_wrap)
+            );
             // A v1 caller fails closed.
             assert_eq!(decoded.media_identity().unwrap(), None);
             let value: serde_json::Value = serde_json::from_slice(&json).unwrap();

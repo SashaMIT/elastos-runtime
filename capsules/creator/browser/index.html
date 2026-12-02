@@ -24,6 +24,15 @@
       <p class="subtitle">Protect a file and list it for sale in one flow.</p>
     </header>
 
+    <section id="recovery-bundle-nudge" class="card recovery-bundle-nudge hidden" aria-live="polite">
+      <p class="eyebrow">Before your first mint</p>
+      <p id="recovery-bundle-nudge-text" class="nudge-text">Save your Recovery Kit before your first sale. Creator protects your files on this Home. The Recovery Kit is how you get those files back if you lose access to Home.</p>
+      <div class="success-actions nudge-actions">
+        <button id="recovery-bundle-open-system" class="btn btn-primary" type="button">Open Recovery settings</button>
+        <button id="recovery-bundle-dismiss" class="btn btn-secondary" type="button">I've backed up</button>
+      </div>
+    </section>
+
     <section id="public-ipfs-gate" class="card public-ipfs-gate" aria-live="polite">
       <p class="eyebrow">Public metadata on IPFS</p>
       <p id="public-ipfs-gate-text" class="gate-text">Checking public metadata sharing…</p>
@@ -229,7 +238,9 @@
         <p id="success-title" class="success-title">Listed for sale.</p>
         <p id="success-detail" class="hint" hidden></p>
         <p id="mint-id-text" class="mint-id"></p>
+        <p id="listing-uri-text" class="hint listing-uri hidden" hidden></p>
         <div class="success-actions">
+          <button id="copy-listing-link-button" class="btn btn-primary hidden" type="button" disabled>Copy link</button>
           <button id="open-library-button" class="btn" type="button">Open in Library</button>
           <button id="reset-button" class="btn btn-secondary" type="button">Protect another file</button>
         </div>
@@ -245,6 +256,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="creator.js?v=creator-20261113c"></script>
+  <script type="module" src="creator.js?v=creator-20261128a"></script>
 </body>
 </html>

@@ -185,7 +185,9 @@ assert(
     && js.includes('postObjectProvider("import_runtime_custody", { listing_uri: legacyListingUriFromLink(link) }, actionId)')
     && js.includes("function marketLinkFromInput(value) {")
     && js.includes("function legacyListingUriFromLink(link) {")
-    && js.includes("const MARKET_LINK_URI = ")
+    && js.includes("return marketListingLinkFromInput(value);")
+    && listingJs.includes("export function marketListingLinkFromInput(value) {")
+    && listingJs.includes("const MARKET_LINK_FOLDER_URI =")
     && js.includes("result.legacy")
     && html.includes('id="import-listing-uri"')
     && html.includes('id="import-listing"')
@@ -312,7 +314,8 @@ assert(
     && js.includes("Your wallet asks you to approve the payment.")
     && js.includes("uint256Decimal(listing.price)")
     && js.includes("uint256Decimal(listing.quantity)")
-    && js.includes("abbreviateAddress(listing.sellerAddress)")
+    && js.includes("Seller ${escapeHtml(abbreviateAddress(sellerAddr))}")
+    && js.includes("money.title")
     && js.includes("showBuyConfirmation(target.dataset.mint)"),
   "Marketplace must show a purchase's terms, and what follows them, before it spends anything.",
 );
@@ -489,7 +492,7 @@ assert(
 assert(
   marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder"];')
     && marketListingJs.includes('export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];')
-    && marketListingJs.includes('"This item’s pool cannot be reached from this Home yet. Add the pool in Custody."')
+    && marketListingJs.includes('"This item\'s host servers are temporarily unreachable. Try again shortly."')
     && js.includes('const elsewhere = listing.custodyRoute === "unresolved";')
     && js.includes("notes.push(CUSTODY_ELSEWHERE_COPY);")
     && js.includes("owned: Boolean(ownership) || elsewhere,")

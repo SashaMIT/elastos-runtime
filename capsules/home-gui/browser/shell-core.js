@@ -380,6 +380,11 @@ export function targetById(summary, targetId) {
   return allVisibleTargets(summary).find((target) => target.target === targetId) || null;
 }
 
+/** Operator capsules such as Custody appear only when Runtime lists them. */
+export function catalogListsTarget(summary, targetId) {
+  return Boolean(targetById(summary, targetId));
+}
+
 export function shellAppId(summary) {
   return normalizeText(summary && summary.app && summary.app.id) || HOME_GUI_SHELL_ID;
 }

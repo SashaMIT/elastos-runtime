@@ -41,6 +41,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use url::form_urlencoded;
 
+use super::gateway_public_web_viewer;
+
 #[path = "gateway_assistant.rs"]
 mod gateway_assistant;
 #[path = "gateway_assistant_workspace_v2.rs"]
@@ -123,6 +125,8 @@ mod gateway_passkey_step_up;
 mod gateway_provider_proxy;
 #[path = "gateway_public_ipfs.rs"]
 mod gateway_public_ipfs;
+#[path = "gateway_public_web_viewer_backend.rs"]
+mod gateway_public_web_viewer_backend;
 #[path = "gateway_room.rs"]
 mod gateway_room;
 #[path = "gateway_server.rs"]
@@ -241,11 +245,11 @@ pub(super) use gateway_passkey_step_up::{
 };
 use gateway_provider_proxy::*;
 pub(crate) use gateway_provider_proxy::{
-    bus_model_provider_request, place_runtime_custody_listing_copies,
-    resolve_runtime_custody_creator_publish_binding, runtime_custody_buy_via_gateway,
-    runtime_custody_download_owned_copy_via_gateway, runtime_custody_publish_object_via_gateway,
-    runtime_custody_publish_via_gateway, ResolvedProtectedContentMintReceipt,
-    ResolvedProtectedContentVerifiedListing,
+    bus_model_provider_request, creator_publish_continuation_completed,
+    place_runtime_custody_listing_copies, resolve_runtime_custody_creator_publish_binding,
+    runtime_custody_buy_via_gateway, runtime_custody_download_owned_copy_via_gateway,
+    runtime_custody_publish_object_via_gateway, runtime_custody_publish_via_gateway,
+    ResolvedProtectedContentMintReceipt, ResolvedProtectedContentVerifiedListing,
 };
 #[cfg(test)]
 pub(crate) use gateway_provider_proxy::{
@@ -282,14 +286,64 @@ pub(crate) async fn blocking_capsule_inventory<T: Send + 'static>(
 }
 
 pub(crate) async fn capsule_is_offered_async(data_dir: &std::path::Path, name: &str) -> bool {
-    name != SERVICES_CAPSULE_ID
+    capsule_visibility_policy(data_dir, name)
         && ensure_wallet_connector_configured_async(data_dir, name)
             .await
             .is_ok()
 }
 
 pub(crate) fn capsule_is_offered(data_dir: &std::path::Path, name: &str) -> bool {
-    name != SERVICES_CAPSULE_ID && ensure_wallet_connector_configured(data_dir, name).is_ok()
+    capsule_visibility_policy(data_dir, name)
+        && ensure_wallet_connector_configured(data_dir, name).is_ok()
+}
+
+fn capsule_visibility_policy(data_dir: &std::path::Path, name: &str) -> bool {
+    if name == SERVICES_CAPSULE_ID {
+        return false;
+    }
+    if name != CUSTODY_CAPSULE_ID {
+        return true;
+    }
+    let wci_operated = crate::host_trust::host_trusted(data_dir);
+    let pool_installed = match crate::custody_pool_setup::pool_installed(data_dir) {
+        Ok(installed) => installed,
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "Custody installation state is unreadable; keeping Custody visible"
+            );
+            return true;
+        }
+    };
+    let pool_served =
+        match crate::protected_content_config::served_custody_pool_configured_read_only(data_dir) {
+            Ok(served) => served,
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "Custody served-pool state is unreadable; keeping Custody visible"
+                );
+                return true;
+            }
+        };
+    let operator_enabled = std::env::var("ELASTOS_CUSTODY_UI")
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "enabled"
+            )
+        });
+    custody_capsule_visible(wci_operated, pool_installed, pool_served, operator_enabled)
+}
+
+fn custody_capsule_visible(
+    wci_operated: bool,
+    pool_installed: bool,
+    pool_served: bool,
+    operator_enabled: bool,
+) -> bool {
+    wci_operated || pool_installed || pool_served || operator_enabled
 }
 pub(super) use gateway_wallet_adapter::RuntimeWalletAdapter;
 
@@ -333,32 +387,36 @@ const CREATOR_CHANNELS_SOURCE_ENV: &str = "ELASTOS_CREATOR_CHANNELS_SOURCE";
 /// Named for what it is rather than for the first question asked of it or for
 /// whoever runs it today: the channel list is one query at this endpoint, and
 /// anything else this Runtime later reads about chain state is the same
-/// address. Each such use keeps its OWN approval -- one endpoint is not one
-/// consent.
+/// address. Creator and Marketplace share its read-only public-directory
+/// grant; wallet, signing and write authority stay separate.
 ///
 /// It indexes ONE chain, so a Home minting somewhere else must point this at
 /// that chain's index; the default is the one this deployment settles on.
 const ONCHAIN_GRAPHQL_URL_ENV: &str = "ELASTOS_ONCHAIN_GRAPHQL_URL";
 const ONCHAIN_GRAPHQL_DEFAULT_URL: &str = "https://base.ela.city/api/2.0/graphql";
 const CREATOR_CHANNELS_HTTP_APPROVED_ENV: &str = "ELASTOS_CREATOR_CHANNELS_HTTP_APPROVED";
-const CREATOR_CHANNELS_POLICY_SCHEMA: &str = "elastos.creator.channel-directory-policy/v1";
-const CREATOR_CHANNELS_POLICY_ROOT: &str = "localhost://Local/Shared/System/Creator";
-const CREATOR_CHANNELS_POLICY_FILE: &str = "channel-directory-policy.json";
+const PUBLIC_DIRECTORY_POLICY_SCHEMA: &str = "elastos.public-directory-policy/v1";
+const PUBLIC_DIRECTORY_POLICY_ROOT: &str = "localhost://Local/Shared/System/Catalog";
+const PUBLIC_DIRECTORY_POLICY_FILE: &str = "public-directory-policy.json";
+const CREATOR_CHANNELS_LEGACY_POLICY_SCHEMA: &str = "elastos.creator.channel-directory-policy/v1";
+const CREATOR_CHANNELS_LEGACY_POLICY_ROOT: &str = "localhost://Local/Shared/System/Creator";
+const CREATOR_CHANNELS_LEGACY_POLICY_FILE: &str = "channel-directory-policy.json";
 const CREATOR_CHANNELS_HTTP_REQUEST_ID: &str = "creator-channels";
 const CREATOR_CHANNELS_HTTP_APPROVE_ACTION_ID: &str =
     "creator-channels-http-approve:onchain-graphql";
 const CREATOR_CHANNELS_HTTP_DENY_ACTION_PREFIX: &str = "creator-channels-http-deny:";
 
 // The Marketplace reads the same index the Creator's picker reads, to list
-// the channels that publish protected items. Its approval is separate from the
-// Creator's, for the reason that comment states: one endpoint is not one
-// consent, and approving a picker in one app must not quietly enable another.
+// the channels that publish protected items. Either surface may request the
+// shared read-only directory grant; their requests and audit streams remain
+// distinct.
 const MARKETPLACE_DIRECTORY_CACHE_TTL_SECS: u64 = 5 * 60;
 const MARKETPLACE_DIRECTORY_SOURCE_ENV: &str = "ELASTOS_MARKETPLACE_DIRECTORY_SOURCE";
 const MARKETPLACE_DIRECTORY_HTTP_APPROVED_ENV: &str = "ELASTOS_MARKETPLACE_DIRECTORY_HTTP_APPROVED";
-const MARKETPLACE_DIRECTORY_POLICY_SCHEMA: &str = "elastos.marketplace.directory-policy/v1";
-const MARKETPLACE_DIRECTORY_POLICY_ROOT: &str = "localhost://Local/Shared/System/Marketplace";
-const MARKETPLACE_DIRECTORY_POLICY_FILE: &str = "market-directory-policy.json";
+const MARKETPLACE_DIRECTORY_LEGACY_POLICY_SCHEMA: &str = "elastos.marketplace.directory-policy/v1";
+const MARKETPLACE_DIRECTORY_LEGACY_POLICY_ROOT: &str =
+    "localhost://Local/Shared/System/Marketplace";
+const MARKETPLACE_DIRECTORY_LEGACY_POLICY_FILE: &str = "market-directory-policy.json";
 const MARKETPLACE_DIRECTORY_HTTP_REQUEST_ID: &str = "marketplace-directory";
 const MARKETPLACE_DIRECTORY_HTTP_APPROVE_ACTION_ID: &str =
     "marketplace-directory-http-approve:onchain-graphql";
@@ -716,6 +774,40 @@ fn apply_capsule_cors_headers(headers: &mut HeaderMap, origin: &HeaderValue) {
 }
 
 fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> Router {
+    let public_viewer_config =
+        crate::protected_content_config::load_public_web_viewer_config(&state.data_dir)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    error = ?error,
+                    "public web viewer configuration failed closed"
+                );
+                gateway_public_web_viewer::PublicWebViewerConfig::default()
+            });
+    let public_viewer_backend: Arc<dyn gateway_public_web_viewer::PublicWebViewerBackend> =
+        Arc::new(
+            gateway_public_web_viewer_backend::GatewayPublicWebViewerBackend::new(
+                state.data_dir.clone(),
+                state.provider_registry.clone(),
+            ),
+        );
+    let public_viewer =
+        gateway_public_web_viewer::router(public_viewer_config, public_viewer_backend.clone())
+            .unwrap_or_else(|error| {
+                tracing::warn!(error = ?error, "public web viewer failed closed");
+                gateway_public_web_viewer::router(
+                    gateway_public_web_viewer::PublicWebViewerConfig::default(),
+                    public_viewer_backend,
+                )
+                .expect("the safe-off public web viewer configuration is valid")
+            });
+    gateway_router_with_public_viewer(state, gateway_api_url, public_viewer)
+}
+
+fn gateway_router_with_public_viewer(
+    state: GatewayState,
+    gateway_api_url: String,
+    public_viewer: Router,
+) -> Router {
     let frontdoor = gateway_frontdoor::GatewayFrontDoor::load(&state.data_dir, &gateway_api_url)
         .unwrap_or_default();
     let admission_state = state.clone();
@@ -734,7 +826,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route("/*path", get(serve_public_site_path))
         .layer(axum::middleware::map_response(sandbox_content_response));
 
-    Router::new()
+    let home_router = Router::new()
         .merge(user_content)
         .route(
             "/api/apps/browser/internet",
@@ -1616,7 +1708,11 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             admission_state,
             gateway_frontdoor::gateway_admission,
         ))
-        .layer(Extension(frontdoor))
+        .layer(Extension(frontdoor));
+
+    Router::new()
+        .nest("/public/viewer", public_viewer)
+        .merge(home_router)
         // Terminal policy also gates browser preflight before its early response.
         .layer(axum::middleware::from_fn_with_state(
             state.data_dir.clone(),
@@ -1911,6 +2007,329 @@ fn home_error_response(err: anyhow::Error) -> Response {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod buyer_gateway_policy_tests {
+    use super::*;
+
+    struct CustodyUiEnvRestore(Option<std::ffi::OsString>);
+
+    impl CustodyUiEnvRestore {
+        fn clear() -> Self {
+            let previous = std::env::var_os("ELASTOS_CUSTODY_UI");
+            std::env::remove_var("ELASTOS_CUSTODY_UI");
+            Self(previous)
+        }
+    }
+
+    impl Drop for CustodyUiEnvRestore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                std::env::set_var("ELASTOS_CUSTODY_UI", previous);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custody_capsule_visibility_matches_home_ownership() {
+        let _custody_ui = CustodyUiEnvRestore::clear();
+        assert!(!custody_capsule_visible(false, false, false, false));
+        assert!(custody_capsule_visible(true, false, false, false));
+        assert!(custody_capsule_visible(false, true, false, false));
+        assert!(custody_capsule_visible(false, false, true, false));
+        assert!(custody_capsule_visible(false, false, false, true));
+
+        let data_dir = tempfile::tempdir().unwrap();
+        assert!(!capsule_is_offered(data_dir.path(), "custody"));
+        for capsule in ["creator", "elacity-player", "elacity-reader"] {
+            assert!(capsule_is_offered(data_dir.path(), capsule));
+        }
+
+        let corrupt = tempfile::tempdir().unwrap();
+        let protected = corrupt.path().join("protected-content");
+        std::fs::create_dir(&protected).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let served = protected.join(crate::custody_consent::SERVED_POOLS_FILE);
+        std::fs::write(&served, b"{not-json").unwrap();
+        std::fs::set_permissions(&served, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            capsule_is_offered(corrupt.path(), "custody"),
+            "corrupt custody state must keep Custody visible for repair"
+        );
+
+        let legacy_grants = tempfile::tempdir().unwrap();
+        let protected = legacy_grants.path().join("protected-content");
+        std::fs::create_dir(&protected).unwrap();
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let served = protected.join(crate::custody_consent::SERVED_POOLS_FILE);
+        std::fs::write(
+            &served,
+            br#"{"schema":"elastos.protected-content.custody-served-pools/v2","entries":{},"replica_grant_owners":["did:example:legacy-owner"]}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&served, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let before = std::fs::read(&served).unwrap();
+        assert!(!capsule_is_offered(legacy_grants.path(), "custody"));
+        assert_eq!(
+            std::fs::read(&served).unwrap(),
+            before,
+            "a visibility read must not migrate legacy replica grants"
+        );
+
+        let unreadable = tempfile::tempdir().unwrap();
+        let data_file = unreadable.path().join("data-file");
+        std::fs::write(&data_file, b"not a data directory").unwrap();
+        assert!(
+            capsule_is_offered(&data_file, "custody"),
+            "unreadable installation state must keep Custody visible for repair"
+        );
+    }
+}
+
+#[cfg(test)]
+mod public_web_viewer_gateway_tests {
+    use super::*;
+
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Method, Request};
+    use k256::ecdsa::SigningKey;
+    use serde_json::{json, Value};
+    use sha3::Keccak256;
+    use tower::ServiceExt as _;
+
+    const ORIGIN: &str = "https://base.ela.city";
+    const MINT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn test_state(data_dir: &FsPath) -> GatewayState {
+        GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Arc::new(OnceLock::new()),
+            cache_dir: data_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+
+    fn wallet_key(byte: u8) -> (SigningKey, String) {
+        let key = SigningKey::from_bytes((&[byte; 32]).into()).unwrap();
+        let point = key.verifying_key().to_encoded_point(false);
+        let wallet = format!(
+            "0x{}",
+            hex::encode(&Keccak256::digest(&point.as_bytes()[1..])[12..])
+        );
+        (key, wallet)
+    }
+
+    fn sign(key: &SigningKey, message: &str) -> String {
+        let hash = elastos_runtime::auth::ethereum_signed_message_hash(message.as_bytes());
+        let (signature, recovery_id) = key.sign_prehash_recoverable(&hash).unwrap();
+        let mut bytes = signature.to_bytes().to_vec();
+        bytes.push(recovery_id.to_byte() + 27);
+        format!("0x{}", hex::encode(bytes))
+    }
+
+    fn request(method: Method, uri: &str, origin: Option<&str>, body: Value) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost:61180");
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        request
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    async fn json_body(response: Response) -> Value {
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn safe_off_mount_is_hidden_and_home_health_is_unchanged() {
+        let data = tempfile::tempdir().unwrap();
+        let app = gateway_router_with_api_url(
+            test_state(data.path()),
+            "http://localhost:61180".to_string(),
+        );
+        for (method, path) in [
+            (Method::GET, "/public/viewer/health"),
+            (Method::POST, "/public/viewer/siwe/challenge"),
+            (Method::POST, "/public/viewer/custody/prepare"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request(method, path, None, json!({})))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        }
+        let health = app
+            .oneshot(request(Method::GET, "/healthz", None, json!({})))
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn custody_routes_bypass_only_viewer_admission_and_close_revokes_reads() {
+        let data = tempfile::tempdir().unwrap();
+        let config = gateway_public_web_viewer::PublicWebViewerConfig {
+            enabled: true,
+            allowed_web_origins: vec![ORIGIN.to_string()],
+            ..gateway_public_web_viewer::PublicWebViewerConfig::default()
+        };
+        let backend = gateway_public_web_viewer::tests::MockBackend::new(true);
+        let public_viewer = gateway_public_web_viewer::router(config, backend).unwrap();
+        let app = gateway_router_with_public_viewer(
+            test_state(data.path()),
+            "http://localhost:61180".to_string(),
+            public_viewer,
+        );
+        let (key, wallet) = wallet_key(24);
+
+        let health = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/public/viewer/health",
+                Some(ORIGIN),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let evil = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/public/viewer/custody/prepare",
+                Some("https://evil.example"),
+                json!({ "wallet": wallet, "mint_id": MINT }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(evil.status(), StatusCode::FORBIDDEN);
+
+        let prepared = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/public/viewer/custody/prepare",
+                Some(ORIGIN),
+                json!({ "wallet": wallet, "mint_id": MINT }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(prepared.status(), StatusCode::OK);
+        let prepared = json_body(prepared).await;
+        let signing_message = prepared["signing_message"].as_str().unwrap();
+        let opened = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/public/viewer/custody/open",
+                Some(ORIGIN),
+                json!({
+                    "prepare_id": prepared["prepare_id"],
+                    "signature": sign(&key, signing_message),
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(opened.status(), StatusCode::OK);
+        let opened = json_body(opened).await;
+        let token = opened["token"].as_str().unwrap();
+
+        let object = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/public/viewer/object/{MINT}/2"))
+                    .header("host", "localhost:61180")
+                    .header("origin", ORIGIN)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(object.status(), StatusCode::OK);
+        assert_eq!(object.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(object.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(to_bytes(object.into_body(), 64).await.unwrap(), "chunk-2");
+
+        let media = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/public/viewer/media/{MINT}?part=init"))
+                    .header("host", "localhost:61180")
+                    .header("origin", ORIGIN)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header(RANGE, "bytes=1-3")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(media.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(media.headers()[CONTENT_RANGE], "bytes 1-3/8");
+        assert_eq!(to_bytes(media.into_body(), 64).await.unwrap(), "bcd");
+
+        let home_cross_origin = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/apps/marketplace/catalog",
+                Some(ORIGIN),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(home_cross_origin.status(), StatusCode::FORBIDDEN);
+
+        let close = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/public/viewer/custody/close")
+                    .header("host", "localhost:61180")
+                    .header("origin", ORIGIN)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(close.status(), StatusCode::NO_CONTENT);
+        let revoked = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/public/viewer/object/{MINT}/2"))
+                    .header("host", "localhost:61180")
+                    .header("origin", ORIGIN)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+    }
+}
 
 #[cfg(test)]
 #[path = "gateway_browser_tests.rs"]

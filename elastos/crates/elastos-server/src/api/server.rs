@@ -273,6 +273,7 @@ pub async fn start_server_with_sessions(config: ServerConfig) -> anyhow::Result<
 
     // Shell-only routes (require shell session)
     let shell_routes = Router::new()
+        .merge(routes::custody_share_probe_router(data_dir.clone()))
         .route("/api/capability/pending", get(handlers::list_pending))
         .route("/api/capability/grant", post(handlers::grant_request))
         .route("/api/capability/deny", post(handlers::deny_request))

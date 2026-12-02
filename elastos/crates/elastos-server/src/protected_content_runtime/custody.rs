@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context as _;
 
 pub(crate) const CUSTODY_PROVIDER_ID: &str = crate::custody_surface::TARGET_CUSTODY;
 
@@ -1210,7 +1211,7 @@ pub enum CustodyProviderStartup {
 /// and an error reading the custody folder is returned, so both still warn.
 pub async fn start_custody_provider_at_boot(
     registry: &Arc<ProviderRegistry>,
-    binary_path: &Path,
+    binary_path: Option<&Path>,
     data_dir: &Path,
 ) -> anyhow::Result<CustodyProviderStartup> {
     // A present root does not start the provider while protected content is
@@ -1218,9 +1219,18 @@ pub async fn start_custody_provider_at_boot(
     if !protected_content_enabled(data_dir) {
         return Ok(CustodyProviderStartup::NotProvisioned);
     }
+    let pool_service = if crate::custody_pool_setup::pool_installed(data_dir)? {
+        crate::custody_pool_service::register_custody_pool_service(registry, data_dir).await
+    } else {
+        Ok(())
+    };
     if custody_never_provisioned(data_dir)? {
+        pool_service?;
         return Ok(CustodyProviderStartup::NotProvisioned);
     }
+    // A running local share also registers the pool service after startup.
+    let binary_path = binary_path
+        .context("This Home needs a verified custody-provider to serve its local share")?;
     register_custody_provider(registry, binary_path, data_dir).await?;
     Ok(CustodyProviderStartup::Registered)
 }
@@ -1323,6 +1333,7 @@ pub(crate) struct CustodyRootStatus {
     pub(crate) path: Option<String>,
     pub(crate) configured: bool,
     pub(crate) shares_held: Option<u64>,
+    pub(crate) node_public_key: Option<String>,
 }
 
 /// Plan B T2.2 (S2-Q1): sends the running custody provider a fresh `init`
@@ -1365,6 +1376,7 @@ fn custody_root_statuses(status: &Value) -> Vec<CustodyRootStatus> {
                     path: root["path"].as_str().map(str::to_owned),
                     configured: root["configured"].as_bool() == Some(true),
                     shares_held: root["shares_held"].as_u64(),
+                    node_public_key: root["node_public_key"].as_str().map(str::to_owned),
                 })
                 .collect()
         })

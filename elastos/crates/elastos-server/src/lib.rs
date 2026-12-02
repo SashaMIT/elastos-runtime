@@ -44,6 +44,7 @@ pub(crate) mod collaboration_transport;
 pub(crate) mod component;
 pub mod content;
 pub mod crypto;
+pub mod custody_cmd;
 pub(crate) mod custody_consent;
 pub(crate) mod custody_consent_protocol;
 pub(crate) mod custody_node_card;

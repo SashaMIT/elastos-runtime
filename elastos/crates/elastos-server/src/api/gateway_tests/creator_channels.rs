@@ -103,7 +103,7 @@ fn test_creator_channel_directory_requires_its_own_explicit_approval() {
         .source_decision(
             |_| None,
             || Some(OnchainDirectoryPolicy {
-                schema: "elastos.creator.channel-directory-policy/v1".to_string(),
+                schema: PUBLIC_DIRECTORY_POLICY_SCHEMA.to_string(),
                 source: "onchain_graphql".to_string(),
                 external_http_approved: true,
                 approved_by_principal_id: "did:example:someone".to_string(),
@@ -116,7 +116,7 @@ fn test_creator_channel_directory_requires_its_own_explicit_approval() {
         .source_decision(
             |_| None,
             || Some(OnchainDirectoryPolicy {
-                schema: "elastos.creator.channel-directory-policy/v1".to_string(),
+                schema: PUBLIC_DIRECTORY_POLICY_SCHEMA.to_string(),
                 source: "somewhere-else".to_string(),
                 external_http_approved: true,
                 approved_by_principal_id: "did:example:someone".to_string(),

@@ -71,6 +71,18 @@ apt/dpkg, no shell beyond busybox ash. See the Dockerfile and the task
 report for the full build-strategy rationale (stripped binaries, BuildKit
 cache mounts, the image-as-source-of-truth pattern for the data volume).
 
+## Host setup on a production Home (outside this harness)
+
+On a Home that will host WCI-operated content, run once from an operator shell
+with Home stopped or before first serve that needs host storage limits:
+
+```sh
+elastos custody host init --wci-operated --max-storage-bytes <BYTES>
+```
+
+Restart Home after this command. Custody in the browser reads the updated host
+trust and storage maximum from the summary.
+
 ## Env contract
 
 Three variables are required on **first boot** (the node's provisioning of
@@ -144,13 +156,13 @@ and a custody node that could not pin would wedge a mint indefinitely.
 settles every release through its own chain rights evidence, so a node without
 the chain plane fails closed on release.
 
-**Replicas in this release.** `ipfs-provider` runs Kubo offline as a local
-store and Carrier accepts no pushed replicas, so a `storage` node holds no
-copy. A mint needs only the publisher's own verified pin
-(`PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET = 1` in
-`elastos/crates/elastos-server/src/protected_content_runtime.rs`), and the
-creator's Home serves the protected copy. The text below describes the
-storage role the pool redesign brings back.
+**Replicas in this release.** A `storage` node accepts protected uploads through
+the pool's authenticated remote-seal protocol and keeps them in its private
+content store. A new mint requires the publisher's verified pin and two proven
+remote replicas
+(`PROTECTED_CONTENT_NEW_MINT_REPLICA_TARGET = 3` in
+`elastos/crates/elastos-server/src/protected_content_runtime/creator.rs`). A
+custody-only node holds custody shares and does not count as a content replica.
 
 **Why the harness asked for storage.** A protected-content mint needed
 the publisher's own local pin *plus two proven remote replicas*. These three
@@ -277,8 +289,13 @@ The second is `/shared/ipfs-peering.json` — see [IPFS peering](#ipfs-peering).
 
 ## IPFS peering
 
-In this release `ipfs-provider` runs Kubo offline and ignores the peering
-list, so nothing below takes effect until the pool redesign.
+In this release `ipfs-provider` runs Kubo in offline mode. The provider ignores
+`peering` and `gateways` entries in its launch config on every Home, including
+production installs and this simulation harness. It logs
+`ipfs-provider: ignoring peering; provider is local-IPFS only` when those keys
+are present. Peering files and operator `node peer add` lines still matter for
+other Kubo nodes and publisher gateways that pin ciphertext; they do not change
+what this provider binary does.
 
 A `storage`-role node is a ciphertext replica, so the ciphertext has to reach
 it. Left alone, kubo would find it the slow way: the publishing client

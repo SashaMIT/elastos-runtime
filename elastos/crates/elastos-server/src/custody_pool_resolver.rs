@@ -345,8 +345,8 @@ pub(crate) fn known_pool_descriptors(data_dir: &Path) -> Vec<SignedPoolDescripto
 pub(crate) const MAX_KNOWN_POOL_CONTENT_HOLDERS: usize = 8;
 
 /// The peer DIDs of the members of the pools this Home uses, from the kept
-/// descriptors that verify at `now` (signature and term); an expired,
-/// unreadable or unverified one contributes nobody. In kept order, unique,
+/// descriptors that verify for release continuity at `now`; an unreadable or
+/// unverified one contributes nobody. In kept order, unique,
 /// at most [`MAX_KNOWN_POOL_CONTENT_HOLDERS`]. A buyer Home asks them for a
 /// pool item's content; the bytes are still checked against their CIDs.
 pub(crate) fn known_pool_member_peer_dids(data_dir: &Path, now: u64) -> Vec<String> {
@@ -370,7 +370,7 @@ pub(crate) fn known_pool_member_peer_dids_for(
     bounded_unique_peer_dids(
         descriptors
             .into_iter()
-            .filter_map(|descriptor| descriptor.verify(now).ok())
+            .filter_map(|descriptor| descriptor.verify_for_release_continuity(now).ok())
             .flat_map(|verified| {
                 verified
                     .members()
@@ -714,14 +714,17 @@ impl PoolResolverSource for ServedPoolSource {
         &self,
         _key_envelope: &KeyEnvelopeIdentityV1,
     ) -> Vec<SignedPoolDescriptorAnyV1> {
-        crate::custody_pool_descriptor::served_descriptors(&self.data_dir, crate::auth::now_ts())
-            .unwrap_or_else(|error| {
-                tracing::debug!(
-                    error = %format!("{error:#}"),
-                    "served pool descriptors unavailable"
-                );
-                Vec::new()
-            })
+        crate::custody_pool_descriptor::served_descriptors_for_release_continuity(
+            &self.data_dir,
+            crate::auth::now_ts(),
+        )
+        .unwrap_or_else(|error| {
+            tracing::debug!(
+                error = %format!("{error:#}"),
+                "served pool descriptors unavailable"
+            );
+            Vec::new()
+        })
     }
 }
 

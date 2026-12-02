@@ -1059,13 +1059,14 @@ async fn stalled_apply_carrier_close_fails_and_accepts_retry() {
     controller.publish("ready", "Home is ready.").unwrap();
     queue_update(&fixture.data, request.clone()).unwrap();
     let (started, starting) = tokio::sync::oneshot::channel();
-    let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (dropped, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let (release_close, wait_close) = tokio::sync::oneshot::channel::<()>();
     let mut applying = tokio::spawn(async move {
         let result = crate::carrier::with_test_client_close(
             async move {
                 let _lifetime = dropped;
                 let _ = started.send(());
-                std::future::pending::<()>().await;
+                let _ = wait_close.await;
             },
             controller.process_request(),
         )
@@ -1092,11 +1093,19 @@ async fn stalled_apply_carrier_close_fails_and_accepts_retry() {
     assert!(result.unwrap(), "the unchanged Home must keep serving");
     assert!(controller.carrier_close.is_none());
     assert!(
+        matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "timed-out close must stay running instead of aborting iroh endpoint shutdown"
+    );
+    let _ = release_close.send(());
+    assert!(
         tokio::time::timeout(Duration::from_secs(1), stopped)
             .await
             .unwrap()
             .is_err(),
-        "the stalled drain must be aborted and joined"
+        "retained close task must finish and release its endpoint handle once unblocked"
     );
     let status = status(&fixture.data).unwrap().unwrap();
     assert_eq!(status.phase, "failed");
@@ -2774,12 +2783,13 @@ async fn shutdown_joins_cancelled_apply_carrier_close_within_original_deadline()
     let fixture = PrivateFixture::new();
     let mut controller = download_progress_controller(&fixture);
     let (started, starting) = tokio::sync::oneshot::channel();
-    let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (dropped, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let (release_close, wait_close) = tokio::sync::oneshot::channel::<()>();
     controller.carrier_close = Some(tokio::spawn(crate::carrier::update_check_close_fixture(
         async move {
             let _lifetime = dropped;
             let _ = started.send(());
-            std::future::pending::<()>().await;
+            let _ = wait_close.await;
         },
     )));
     let task_id = controller.carrier_close.as_ref().unwrap().id();
@@ -2805,11 +2815,22 @@ async fn shutdown_joins_cancelled_apply_carrier_close_within_original_deadline()
         ApplyFailure::SourceUnavailable
     );
     assert!(
-        stopped.await.is_err(),
-        "shutdown must join the aborted drain"
+        matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "timed-out close must stay running instead of aborting iroh endpoint shutdown"
     );
     assert!(controller.carrier_close.is_none());
     controller.close_carrier().await.unwrap();
+    let _ = release_close.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), stopped)
+            .await
+            .unwrap()
+            .is_err(),
+        "retained close task must finish and release its endpoint handle once unblocked"
+    );
 }
 
 #[test]
@@ -3985,7 +4006,7 @@ async fn real_controller_restart_failure(failure: &str, previous_delay: u64) {
     assert_eq!(projected.host_pid, Some(restored_pid));
     assert_eq!(
         projected.message,
-        "The update could not start. Your previous release is ready. Check the update again."
+        "The updated Home could not start. Your previous release is ready. Check the update again."
     );
     assert_eq!(
         fs::read(fixture.data.join("previous-starts")).unwrap(),
@@ -4190,6 +4211,46 @@ async fn stalled_apply_carrier_close_keeps_completed_update_successful() {
     assert_eq!(status.current_version, "0.7.1");
     assert_eq!(status.phase, "updated");
     assert!(!fixture.directory.join(ACTIVE_REQUEST).exists());
+}
+
+#[test]
+fn failed_carrier_cleanup_keeps_a_completed_update_successful() {
+    let fixture = PrivateFixture::new();
+    publish_retained_receipt(&fixture);
+    fixture.publish_installed_release_on_channel(
+        br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
+        json!({}),
+        "stable",
+        "0.7.1",
+    );
+    let (_, request, _) = choice_fixture();
+    let controller = Controller {
+        receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+        directory: fixture.directory.clone(),
+        child: None,
+        request: Some(request.clone()),
+        previous_binary_sha256: String::new(),
+        previous_version: request.current_version.clone(),
+        generation: "a".repeat(32),
+        host_ready: true,
+        carrier: None,
+        carrier_close: None,
+        download_meter: Default::default(),
+        test_readiness: None,
+    };
+    controller
+        .publish("restarting", "Installing the update and restarting Home.")
+        .unwrap();
+    let result = settled_apply_result(
+        Ok(()),
+        Err(anyhow::anyhow!("fixture Carrier cleanup task failed")),
+    );
+    assert!(result.is_ok());
+    controller.publish_apply_result(&result).unwrap();
+    let status = status(&fixture.data).unwrap().unwrap();
+    assert_eq!(status.phase, "updated");
+    assert_eq!(status.current_version, request.new_version);
+    assert_eq!(status.message, "Home is up to date.");
 }
 
 #[tokio::test]
@@ -4866,16 +4927,22 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
     let owned = child::OwnedChild::spawn(&mut command).unwrap();
     let pid = owned.pid();
     let birth = process_start(pid).expect("live owned child has a kernel identity");
+    let mut unreconciled_command = tokio::process::Command::new("/bin/sleep");
+    unreconciled_command.arg("60");
+    let mut unreconciled = child::OwnedChild::spawn(&mut unreconciled_command).unwrap();
+    let unreconciled_pid = unreconciled.pid();
+    let unreconciled_birth =
+        process_start(unreconciled_pid).expect("live unreconciled child has a kernel identity");
     let generation = "e".repeat(32);
-    let records = fixture
-        .data
-        .join("gateway-owned-runtimes")
-        .join("a".repeat(64));
+    let records_root = fixture.data.join("gateway-owned-runtimes");
+    let records = records_root.join("a".repeat(64));
     fs::create_dir_all(&records).unwrap();
-    let record = records.join(format!("{pid}.json"));
+    fs::set_permissions(&records_root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&records, fs::Permissions::from_mode(0o700)).unwrap();
+    let record = records.join(format!("{unreconciled_pid}.json"));
     write_private(
         &record,
-        &json!({"pid":pid, "process_start":birth,
+        &json!({"pid":unreconciled_pid, "process_start":unreconciled_birth,
         "coords_path":fixture.data.join("retained-child-coords.json")}),
     )
     .unwrap();
@@ -4921,9 +4988,12 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
     assert!(queue_update(&fixture.data, next_request).is_err());
     assert!(!fixture.directory.join(REQUEST).exists());
     assert_eq!(fs::read(&active).unwrap(), active_bytes);
-    // Once the test-owned record is reconciled, retry releases the already reaped host.
-    fs::remove_file(&record).unwrap();
+    // Once the live unreconciled child exits, retry reconciles the stale record and releases the already reaped host.
+    unreconciled.stop().await.unwrap();
+    assert!(child::generation_gone(unreconciled_pid, &unreconciled_birth).unwrap());
     controller.stop_child().await.unwrap();
+    assert!(!record.exists());
+    assert!(!records.exists());
     assert!(controller.child.is_none());
     assert!(!controller.host_ready);
     assert!(controller.generation.is_empty());

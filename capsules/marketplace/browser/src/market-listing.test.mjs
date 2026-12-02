@@ -743,22 +743,20 @@ test("a completed purchase of an item whose pool cannot be reached says so as it
   assert.equal(answer.adoption, "custody_elsewhere");
 });
 
-test("unresolved_copy_points_to_custody", () => {
+test("unresolved_copy_names_unreachable_hosts_for_buyers", () => {
   const failure = Object.assign(new Error("Your items could not be loaded."), {
     answer: {
       status: "error",
       code: "custody_elsewhere",
-      message: "This item's pool cannot be reached from this Home yet. Add the pool in Custody.",
+      message: "Runtime custody open is denied",
     },
   });
   assert.equal(downloadRefusalCopy(failure), CUSTODY_ELSEWHERE_COPY);
-  assert.equal(CUSTODY_ELSEWHERE_COPY, "This item’s pool cannot be reached from this Home yet. Add the pool in Custody.");
-  // Every place the refusal shows names the one thing the person can do.
   for (const copy of [CUSTODY_ELSEWHERE_COPY, CUSTODY_ELSEWHERE_PURCHASE_COPY, CUSTODY_ELSEWHERE_REFUSAL_COPY]) {
-    assert.match(copy, /Add the pool in Custody\.$/u);
-    assert.doesNotMatch(copy, /another Home/u);
+    assert.match(copy, /host servers/i);
+    assert.doesNotMatch(copy, /Custody|pool cannot be reached/i);
   }
-  assert.equal(CUSTODY_UNRESOLVED_LABEL, "Pool not reachable");
+  assert.equal(CUSTODY_UNRESOLVED_LABEL, "Host unreachable");
 });
 
 // --- downloadControl ------------------------------------------------------
@@ -781,8 +779,8 @@ test("with no download in flight the control is Download copy and says nothing",
 
 test("a completed purchase of an item whose pool cannot be reached says it was bought and what to do", () => {
   assert.equal(offerCompletionMessage("custody_elsewhere"), CUSTODY_ELSEWHERE_PURCHASE_COPY);
-  assert.match(CUSTODY_ELSEWHERE_PURCHASE_COPY, /^Bought, but /);
-  assert.match(CUSTODY_ELSEWHERE_PURCHASE_COPY, /pool cannot be reached/);
+  assert.match(CUSTODY_ELSEWHERE_PURCHASE_COPY, /^Bought\./);
+  assert.match(CUSTODY_ELSEWHERE_PURCHASE_COPY, /host servers/i);
   assert.equal(offerCompletionMessage("adopted"), "Bought. The item is in your Library.");
   assert.equal(offerCompletionMessage("foreign"), "Bought. It opens on ela.city.");
   assert.equal(offerCompletionMessage("pending"), "Bought. Use Download copy to add it to your Library here.");

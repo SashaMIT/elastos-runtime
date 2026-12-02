@@ -12,6 +12,85 @@ pub(super) const RUNTIME_CUSTODY_CREATOR_UNAVAILABLE_MESSAGE: &str =
 pub(in crate::api::gateway) const RUNTIME_CUSTODY_CREATOR_APPROVAL_REASON: &str =
     "Create protected-content creator listing";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RuntimeCustodyCreatorApprovalPolicy {
+    #[default]
+    Interactive,
+    ExistingAuthorizationOnly,
+}
+
+tokio::task_local! {
+    /// The background watcher crosses Library's normal Resume boundary, but
+    /// carries less authority than an interactive Resume. Keeping this policy
+    /// task-local makes that distinction survive the existing Library call
+    /// without widening its public request wire format.
+    static RUNTIME_CUSTODY_CREATOR_APPROVAL_POLICY: RuntimeCustodyCreatorApprovalPolicy;
+}
+
+fn runtime_custody_creator_approval_policy() -> RuntimeCustodyCreatorApprovalPolicy {
+    RUNTIME_CUSTODY_CREATOR_APPROVAL_POLICY
+        .try_with(|policy| *policy)
+        .unwrap_or_default()
+}
+
+/// The watcher and Creator serialize on the Library source lock. Keep one
+/// acknowledgement for the originating launch after Library records a listing.
+/// A new attempt, another launch, or a later replay sees the journal's normal
+/// duplicate result. Losing this display-only state on restart is harmless.
+pub(crate) fn creator_publish_continuation_completed(
+    mint_id: Digest32,
+    authority: &RuntimeWalletAuthority,
+    new_attempt: bool,
+) -> bool {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    struct Completion {
+        mint: Digest32,
+        launch: String,
+        at: Instant,
+    }
+    static COMPLETIONS: Mutex<VecDeque<Completion>> = Mutex::new(VecDeque::new());
+    let mut completed = COMPLETIONS.lock().unwrap_or_else(|err| err.into_inner());
+    let now = Instant::now();
+    // Creator polls every three seconds. Allow a delayed poll without making
+    // an old publication appear fresh after the creator has left the page.
+    while completed
+        .front()
+        .is_some_and(|c| now.duration_since(c.at) > Duration::from_secs(60))
+    {
+        completed.pop_front();
+    }
+    let launch = authority.verified_context().launch_id();
+    let prior = completed
+        .iter()
+        .position(|c| c.mint == mint_id && c.launch == launch);
+    if let Some(index) = prior {
+        completed.remove(index);
+    }
+    if runtime_custody_creator_approval_policy()
+        == RuntimeCustodyCreatorApprovalPolicy::ExistingAuthorizationOnly
+    {
+        if completed.len() == 1024 {
+            completed.pop_front();
+        }
+        completed.push_back(Completion {
+            mint: mint_id,
+            launch: launch.to_owned(),
+            at: now,
+        });
+        return false;
+    }
+    prior.is_some() && !new_attempt
+}
+
+fn runtime_custody_creator_may_issue_approval(reissue: bool) -> bool {
+    reissue
+        && runtime_custody_creator_approval_policy()
+            == RuntimeCustodyCreatorApprovalPolicy::Interactive
+}
+
 /// Raise the creator tail's non-terminal waiting state, typed.
 ///
 /// The stable sentence stays outermost so nothing matching on it breaks; the
@@ -247,6 +326,69 @@ pub(super) struct RuntimeCustodyCreatorChainPlan {
     pub(super) value: String,
 }
 
+fn runtime_custody_creator_finality_watch(
+    authority: &RuntimeWalletAuthority,
+    input: &crate::protected_content_runtime::RuntimeCustodyCreatorTailInput,
+    facts: &crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
+    chain_plan: &RuntimeCustodyCreatorChainPlan,
+    request: &RuntimeTransactionRequest,
+    effect: &elastos_protected_content_runtime::RuntimeMintCreatorEffectBinding,
+) -> crate::protected_content_runtime::CreatorFinalityWatchV1 {
+    let context = authority.verified_context();
+    crate::protected_content_runtime::CreatorFinalityWatchV1 {
+        schema: crate::protected_content_runtime::CREATOR_FINALITY_WATCH_SCHEMA_V1.to_string(),
+        mint_id: hex::encode(facts.mint_id.as_bytes()),
+        principal_id: input.principal_id.clone(),
+        object_uri: input.object_uri.clone(),
+        source_storage: input.source_storage.clone(),
+        creator_mint_source_digest: hex::encode(input.creator_mint_source_digest.as_bytes()),
+        recorded_at: crate::auth::now_ts(),
+        generation: 0,
+        attempt_count: 0,
+        authority: crate::protected_content_runtime::CreatorFinalityAuthorityV1 {
+            principal_id: context.principal_id().to_string(),
+            session_id: context.session_id().to_string(),
+            proof_binding_id: context.proof_binding_id().map(ToString::to_string),
+            grant_id: context.grant_id().to_string(),
+            actor: context.actor().to_string(),
+            launch_id: context.launch_id().to_string(),
+        },
+        chain_plan: crate::protected_content_runtime::CreatorFinalityChainPlanV1 {
+            network: chain_plan.network.clone(),
+            chain_namespace: chain_plan.chain_namespace.clone(),
+            ledger: chain_plan.ledger.clone(),
+            pay_token: chain_plan.pay_token.clone(),
+            to: chain_plan.to.clone(),
+            data: chain_plan.data.clone(),
+            value: chain_plan.value.clone(),
+        },
+        request: crate::protected_content_runtime::CreatorFinalityRequestV1 {
+            effect_id: request.effect_id.clone(),
+            approval_request_id: effect.approval_request_id().to_string(),
+            request_sha256: request.request_sha256.clone(),
+            account_id: request.account_id.clone(),
+            address: request.address.clone(),
+            chain_namespace: request.chain_namespace.clone(),
+            network: request.network.clone(),
+            to: request.to.clone(),
+            value: request.value.clone(),
+            data: request.data.clone(),
+            approval_reason: request.approval_reason.clone(),
+            metadata: request.metadata.clone(),
+        },
+        facts: crate::protected_content_runtime::CreatorFinalityFactsV1 {
+            content_cid: facts.content_cid.clone(),
+            content_id: facts.content_id.clone(),
+            display_name: facts.display_name.clone(),
+            availability: facts.availability.clone(),
+            receipt: facts.receipt.clone(),
+            content_security: facts.content_security.clone(),
+            listing_uri: facts.listing_uri.clone(),
+            capsule_uri: facts.capsule_uri.clone(),
+        },
+    }
+}
+
 /// The deployment a mint is bound to.
 ///
 /// The channel and the pay token used to be in here, back when a Home had
@@ -287,6 +429,16 @@ pub(super) async fn gateway_provider_proxy_inner(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if !crate::protected_content_runtime::protected_content_enabled(&state.data_dir)
+        && scheme == "object"
+        && (protected_content_object_operation(&op)
+            || protected_content_publish_request(&op, &body))
+    {
+        return super::super::gateway_custody::custody_refusal_response(
+            "protected_content_off",
+            None,
+        );
+    }
     let allowed_apps: &[&str] = match scheme.as_str() {
         "documents" => match op.as_str() {
             "summary" | "get" => &[DOCUMENTS_CAPSULE_ID, LIBRARY_CAPSULE_ID],
@@ -948,6 +1100,30 @@ pub(super) async fn gateway_provider_proxy_inner(
     http_response
 }
 
+fn protected_content_object_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "publish_progress"
+            | "unfinished_protections"
+            | "discard_protection"
+            | "list_runtime_custody"
+            | "import_runtime_custody"
+            | "buy"
+            | "buy_offer"
+            | "download_owned_copy"
+            | "open_viewer"
+            | "read_viewer"
+            | "close_viewer"
+    )
+}
+
+fn protected_content_publish_request(operation: &str, body: &[u8]) -> bool {
+    operation == "publish"
+        && serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .is_some_and(|request| request.get("protection").is_some())
+}
+
 async fn resolve_runtime_custody_creator_account(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
@@ -1537,12 +1713,12 @@ async fn publish_runtime_custody_creator_listing(
     String,
     crate::protected_content_runtime::RuntimePortableListingPackage,
 )> {
-    // A retry of a published v1 mint must keep the published CID. A new
-    // listing (including a retry after chain settlement) requires its seal.
     let existing = crate::protected_content_runtime::load_runtime_custody_listing(
         data_dir,
         mint.draft().mint_id(),
     )?;
+    // A retry of a published v1 mint must keep the published CID. A new
+    // listing (including a retry after chain settlement) requires its seal.
     let preserve_published_v1 = existing.as_ref().is_some_and(|record| {
         record.package.sealed_rights_policy_base64.is_none()
             && matches!(
@@ -2331,12 +2507,92 @@ pub(crate) async fn runtime_custody_publish_object_via_gateway(
         .await
 }
 
+struct RuntimeCustodyCreatorOwnedCopy<'a> {
+    creator_account: &'a RuntimeCustodyCreatorAccount,
+    request: &'a RuntimeTransactionRequest,
+    completion: RuntimeTransactionCompletion,
+}
+
+/// Publish the terminal listing and restore the creator's owned copy. Both a
+/// foreground completion and a restart replay use this one terminal writer.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the terminal writer binds one mint, listing, creator, and optional fresh completion"
+)]
+async fn publish_runtime_custody_creator_terminal(
+    state: &GatewayState,
+    registry: &ProviderRegistry,
+    principal_id: &str,
+    mut facts: crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
+    mint: &elastos_protected_content_runtime::PersistedRuntimeMint,
+    terminal: &elastos_protected_content_runtime::RuntimeMintCreatorTerminalEvidence,
+    owned_copy: Option<RuntimeCustodyCreatorOwnedCopy<'_>>,
+    settled_before_request: bool,
+) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts> {
+    let (listing_uri, package) = publish_runtime_custody_creator_listing(
+        registry,
+        &state.data_dir,
+        mint,
+        &facts,
+        principal_id,
+        terminal,
+    )
+    .await?;
+    facts.listing_uri = Some(listing_uri);
+    if let Some(owned_copy) = owned_copy {
+        // The `.ddrm` the creator opens. Written only now, because a capsule
+        // states the `tokenId` the mint produced and that does not exist until
+        // it has.
+        facts.capsule_uri = write_runtime_custody_owned_capsule(
+            state,
+            registry,
+            &package,
+            principal_id,
+            crate::protected_content_runtime::RuntimeCustodyAcquisitionV1::Minted,
+        )
+        .await;
+        record_runtime_custody_minted_owned_copy(
+            state,
+            &package,
+            owned_copy.creator_account,
+            principal_id,
+            mint.draft().content_access_id().as_bytes(),
+            mint.content_availability()
+                .map(runtime_custody_purchase_availability_receipt_digest),
+            owned_copy.request,
+            owned_copy.completion,
+            facts.mint_id,
+            facts.capsule_uri.clone(),
+        )
+        .await;
+    } else {
+        repair_runtime_custody_minted_owned_copy(state, principal_id, facts.mint_id).await;
+        facts.capsule_uri = crate::protected_content_runtime::load_runtime_custody_purchase(
+            &state.data_dir,
+            principal_id,
+            facts.mint_id,
+        )
+        .ok()
+        .flatten()
+        .and_then(|owned| owned.capsule_uri);
+    }
+    if settled_before_request {
+        facts.content_security["settled_before_this_request"] = serde_json::Value::Bool(true);
+        facts.content_security["settled_at"] = serde_json::Value::from(terminal.published_at());
+        facts.content_security["transaction_hash"] =
+            serde_json::Value::from(terminal.transaction_hash());
+        facts.content_security["settled_seller_address"] =
+            serde_json::Value::from(terminal.seller());
+    }
+    Ok(facts)
+}
+
 async fn runtime_custody_publish_creator_tail_from_facts(
     state: &GatewayState,
     authority: &RuntimeWalletAuthority,
     registry: Arc<ProviderRegistry>,
     input: crate::protected_content_runtime::RuntimeCustodyCreatorTailInput,
-    mut facts: crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
+    facts: crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
 ) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts> {
     let mint_journal = crate::protected_content_runtime::runtime_mint_journal(&state.data_dir);
     // Held from reading this attempt until its approval is raised, so an
@@ -2345,7 +2601,7 @@ async fn runtime_custody_publish_creator_tail_from_facts(
         &state.data_dir,
         facts.mint_id,
     );
-    let attempt_guard = attempt.lock().await;
+    let _attempt_guard = attempt.lock().await;
     let mut mint = mint_journal
         .load(facts.mint_id)
         .map_err(creator_mint_unavailable!())?;
@@ -2522,29 +2778,6 @@ async fn runtime_custody_publish_creator_tail_from_facts(
             {
                 return Err(creator_mint_unavailable_missing!()());
             }
-            facts.listing_uri = Some(
-                publish_runtime_custody_creator_listing(
-                    registry.as_ref(),
-                    &state.data_dir,
-                    &mint,
-                    &facts,
-                    &input.principal_id,
-                    terminal,
-                )
-                .await?
-                .0,
-            );
-            drop(attempt_guard);
-            repair_runtime_custody_minted_owned_copy(state, &input.principal_id, facts.mint_id)
-                .await;
-            facts.capsule_uri = crate::protected_content_runtime::load_runtime_custody_purchase(
-                &state.data_dir,
-                &input.principal_id,
-                facts.mint_id,
-            )
-            .ok()
-            .flatten()
-            .and_then(|owned| owned.capsule_uri);
             // This request settled nothing: the mint was already terminal, so
             // no effect was raised and no transaction was sent. Without saying
             // so the answer is indistinguishable from a fresh mint, and the
@@ -2554,18 +2787,23 @@ async fn runtime_custody_publish_creator_tail_from_facts(
             //
             // Additive: `mint_id` and every other field a caller already reads
             // are unchanged, so an older client behaves exactly as before.
-            facts.content_security["settled_before_this_request"] = serde_json::Value::Bool(true);
-            facts.content_security["settled_at"] = serde_json::Value::from(terminal.published_at());
-            facts.content_security["transaction_hash"] =
-                serde_json::Value::from(terminal.transaction_hash());
             // Which account it actually minted on. A settled mint is never
             // refused over a changed transaction default -- the chain effect is
             // done and refusing would leave the listing unpublishable -- so
             // naming the seller is the only way a creator who has since
             // switched wallets can see that this listing is not on the account
             // they would choose today.
-            facts.content_security["settled_seller_address"] =
-                serde_json::Value::from(terminal.seller());
+            let facts = publish_runtime_custody_creator_terminal(
+                state,
+                registry.as_ref(),
+                &input.principal_id,
+                facts,
+                &mint,
+                terminal,
+                None,
+                true,
+            )
+            .await?;
             return Ok(facts);
         }
     }
@@ -2638,11 +2876,33 @@ async fn runtime_custody_publish_creator_tail_from_facts(
         creator_state.token_uri(),
     )?;
     let effect_binding = runtime_custody_creator_effect_binding(&request)?;
-    if let Some(existing) = mint.creator_state().and_then(|state| state.effect()) {
+    let existing_effect = mint
+        .creator_state()
+        .and_then(|state| state.effect())
+        .cloned();
+    if let Some(existing) = existing_effect.as_ref() {
         if existing != &effect_binding {
             return Err(creator_mint_unavailable_missing!()());
         }
-    } else {
+    }
+    let finality_watch = runtime_custody_creator_finality_watch(
+        authority,
+        &input,
+        &facts,
+        &chain_plan,
+        &request,
+        &effect_binding,
+    );
+    crate::protected_content_runtime::persist_creator_finality_watch(
+        &state.data_dir,
+        &finality_watch,
+        existing_effect.is_none(),
+        existing_effect.is_some()
+            && runtime_custody_creator_approval_policy()
+                == RuntimeCustodyCreatorApprovalPolicy::Interactive,
+    )
+    .map_err(creator_mint_unavailable!())?;
+    if existing_effect.is_none() {
         mint_journal
             .bind_creator_effect(facts.mint_id, &creator_state, effect_binding.clone())
             .map_err(creator_mint_unavailable!())?;
@@ -2678,7 +2938,7 @@ async fn runtime_custody_publish_creator_tail_from_facts(
         | RuntimeTransactionEffectProgress::Signed
         | RuntimeTransactionEffectProgress::Mined => false,
     };
-    if reissue {
+    if runtime_custody_creator_may_issue_approval(reissue) {
         // A5 (binding O2): while sharing is not offered the tail is develop's:
         // no publication, no consent check, and the approval is raised.
         if crate::public_metadata_consent::public_metadata_offered(&state.data_dir) {
@@ -2716,22 +2976,63 @@ async fn runtime_custody_publish_creator_tail_from_facts(
         tracing::trace!(
             effect_id = %effect_binding.effect_id(),
             existing = ?existing,
-            "runtime custody creator tail: settling the existing wallet effect"
+            approval_policy = ?runtime_custody_creator_approval_policy(),
+            "runtime custody creator tail: settling without issuing a new wallet effect"
         );
     }
-    // The approval is out (or was already): from here a drop is decided by
-    // what the Wallet says about it, so the attempt no longer needs holding.
-    drop(attempt_guard);
+    // The watcher uses this attempt's same per-mint lock. Keep it through the
+    // terminal and publication writes, so foreground and headless completion
+    // cannot both assemble the listing or owned-copy record at once.
+    let facts = complete_runtime_custody_creator_finality(
+        state,
+        authority,
+        registry.as_ref(),
+        &input.principal_id,
+        facts,
+        mint,
+        creator_state,
+        &creator_account,
+        &chain_plan,
+        &request,
+        &effect_binding,
+    )
+    .await?;
+    Ok(facts)
+}
+
+/// Complete an effect that already exists, resolve its chain evidence, and
+/// write the terminal listing and creator-owned copy. This function creates no
+/// approval; callers decide separately whether an approval may be raised.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "finality binds the persisted mint, effect, chain plan, creator, and publication facts"
+)]
+async fn complete_runtime_custody_creator_finality(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    registry: &ProviderRegistry,
+    principal_id: &str,
+    facts: crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
+    mut mint: elastos_protected_content_runtime::PersistedRuntimeMint,
+    creator_state: elastos_protected_content_runtime::RuntimeMintCreatorState,
+    creator_account: &RuntimeCustodyCreatorAccount,
+    chain_plan: &RuntimeCustodyCreatorChainPlan,
+    request: &RuntimeTransactionRequest,
+    effect_binding: &elastos_protected_content_runtime::RuntimeMintCreatorEffectBinding,
+) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts> {
     let completion = match complete_runtime_transaction_effect(
         state,
         authority,
         RuntimeTransactionLookup::ApprovalId(effect_binding.approval_request_id()),
-        Some(&request),
+        Some(request),
         None,
     )
     .await
     {
         Ok(completion) => completion,
+        // Finished, and not successfully. Neither outcome produced a
+        // signature, so no transaction can result and there is nothing left
+        // for either foreground or watcher completion to wait for.
         Err((status, message))
             if status == StatusCode::BAD_REQUEST
                 && message == "transaction approval is not completed" =>
@@ -2750,10 +3051,6 @@ async fn runtime_custody_publish_creator_tail_from_facts(
                 line!(),
             ));
         }
-        // Finished, and not successfully. Neither of these ever produced a
-        // signature, so no transaction can result and there is nothing left to
-        // wait for -- which is precisely what the shared "not completed"
-        // answer could not say.
         Err((status, message))
             if status == StatusCode::BAD_REQUEST
                 && (message
@@ -2806,8 +3103,8 @@ async fn runtime_custody_publish_creator_tail_from_facts(
             return Err(anyhow::anyhow!(message));
         }
     };
-    // Approved, and the chain has not produced the evidence yet. Nobody need
-    // act, which is exactly what the old shared "pending" could not say.
+    // Approved, and the chain has not produced the evidence yet. Nobody needs
+    // to act; the same durable effect remains eligible for a later retry.
     if completion.receipt.is_none() || completion.completion_pending {
         return Err(runtime_custody_creator_effect_pending(
             crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_chain_settlement()
@@ -2844,7 +3141,7 @@ async fn runtime_custody_publish_creator_tail_from_facts(
         facts.mint_id,
         &creator_state,
         &creator_account.address,
-        &chain_plan,
+        chain_plan,
         mint.draft().content_access_id(),
         &completion.transaction_hash,
     )
@@ -2853,49 +3150,300 @@ async fn runtime_custody_publish_creator_tail_from_facts(
         state,
         &creator_state,
         &creator_account.address,
-        &chain_plan,
+        chain_plan,
         &receipt,
         &completion.transaction_hash,
     )
     .await?;
+    let mint_journal = crate::protected_content_runtime::runtime_mint_journal(&state.data_dir);
     mint = mint_journal
         .mark_creator_completed(facts.mint_id, terminal.clone())
         .map_err(creator_mint_unavailable!())?;
-    let (listing_uri, package) = publish_runtime_custody_creator_listing(
-        registry.as_ref(),
-        &state.data_dir,
+    publish_runtime_custody_creator_terminal(
+        state,
+        registry,
+        principal_id,
+        facts,
         &mint,
-        &facts,
-        &input.principal_id,
         &terminal,
+        Some(RuntimeCustodyCreatorOwnedCopy {
+            creator_account,
+            request,
+            completion,
+        }),
+        false,
     )
-    .await?;
-    facts.listing_uri = Some(listing_uri);
-    // The `.ddrm` the creator opens. Written only now, because a capsule states
-    // the `tokenId` the mint produced and that does not exist until it has.
-    facts.capsule_uri = write_runtime_custody_owned_capsule(
-        state,
-        registry.as_ref(),
-        &package,
-        &input.principal_id,
-        crate::protected_content_runtime::RuntimeCustodyAcquisitionV1::Minted,
+    .await
+}
+
+/// Complete a pre-authorized watcher attempt through Library's normal Resume
+/// boundary. That boundary records the publication and starts listing-copy
+/// placement after the creator tail returns, so the watch is complete only
+/// after the whole creator journey is durable.
+async fn resume_runtime_custody_creator_finality_through_library(
+    state: &GatewayState,
+    authority: &RuntimeWalletAuthority,
+    registry: Arc<ProviderRegistry>,
+    watch: &crate::protected_content_runtime::CreatorFinalityWatchV1,
+) -> anyhow::Result<()> {
+    let request = serde_json::json!({
+        "op": "publish",
+        "principal_id": watch.principal_id,
+        "uri": watch.object_uri,
+        "protection": { "mode": "runtime_custody_resume" },
+    });
+    let response = RUNTIME_CUSTODY_CREATOR_APPROVAL_POLICY
+        .scope(
+            RuntimeCustodyCreatorApprovalPolicy::ExistingAuthorizationOnly,
+            crate::library::handle_object_provider_runtime_request_with_gateway(
+                crate::library::ObjectProviderRuntimeRequest {
+                    data_dir: &state.data_dir,
+                    registry,
+                    request: &request,
+                    gateway_authority: Some((state, authority)),
+                    route: crate::library::LibraryRequestRoute::UnverifiedCaller,
+                },
+            ),
+        )
+        .await;
+    let failure = response["message"]
+        .as_str()
+        .unwrap_or("Library returned an invalid response");
+    let failure_detail = response["detail"].as_str().unwrap_or(failure);
+    anyhow::ensure!(
+        response["status"] == "ok",
+        "creator finality Library resume did not complete: {failure}: {failure_detail}"
+    );
+    let listing_uri = response["data"]["listing_uri"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("creator finality Library resume returned no listing"))?;
+    anyhow::ensure!(
+        response["data"]["cid"].as_str() == Some(watch.facts.content_cid.as_str())
+            && crate::library::listing_publication_recorded(
+                &state.data_dir,
+                &watch.principal_id,
+                listing_uri,
+            ),
+        "creator finality Library publication is incomplete"
+    );
+    Ok(())
+}
+
+/// Advance one durable creator finality record without creating or reissuing a
+/// Wallet approval. Once the recorded effect is signed, mined, or settled,
+/// Library Resume takes the normal source lock and the same per-mint lock as a
+/// foreground retry before it changes the journal or publication state.
+pub(crate) async fn advance_runtime_custody_creator_finality_watch(
+    state: &GatewayState,
+    watch: &crate::protected_content_runtime::CreatorFinalityWatchV1,
+) -> anyhow::Result<crate::protected_content_runtime::CreatorFinalityAdvance> {
+    let registry = Arc::clone(state.provider_registry.as_ref().ok_or_else(|| {
+        anyhow::anyhow!("creator finality watcher requires the provider registry")
+    })?);
+    let mint_id = watch.mint_id()?;
+    let expected_source_digest =
+        crate::protected_content_runtime::parse_mint_id_hex(&watch.creator_mint_source_digest)?;
+    let source = resolve_runtime_custody_creator_mint_source(state).await?;
+    anyhow::ensure!(
+        runtime_custody_creator_mint_source_digest_for_source(&source) == expected_source_digest,
+        "creator finality watch names a different creator mint source"
+    );
+    let authority_context = elastos_wallet_contract::VerifiedWalletInvocationContext::new(
+        watch.authority.principal_id.clone(),
+        watch.authority.session_id.clone(),
+        watch.authority.proof_binding_id.clone(),
+        watch.authority.grant_id.clone(),
+        watch.authority.actor.clone(),
+        watch.authority.launch_id.clone(),
     )
-    .await;
-    record_runtime_custody_minted_owned_copy(
-        state,
-        &package,
+    .map_err(|error| anyhow::anyhow!("creator finality authority is invalid: {error:?}"))?;
+    let authority = RuntimeWalletAuthority::from_persisted_transaction_authority(authority_context);
+    let mint_journal = crate::protected_content_runtime::runtime_mint_journal(&state.data_dir);
+    let mint = match mint_journal.load(mint_id) {
+        Ok(mint) => mint,
+        Err(elastos_protected_content_runtime::RuntimeMintJournalError::NotFound) => {
+            return Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Deactivated)
+        }
+        Err(error) => return Err(creator_mint_unavailable!()(error)),
+    };
+    let Some(creator_state) = mint.creator_state().cloned() else {
+        return Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Deactivated);
+    };
+    let chain_plan = RuntimeCustodyCreatorChainPlan {
+        network: watch.chain_plan.network.clone(),
+        chain_namespace: watch.chain_plan.chain_namespace.clone(),
+        ledger: watch.chain_plan.ledger.clone(),
+        pay_token: watch.chain_plan.pay_token.clone(),
+        to: watch.chain_plan.to.clone(),
+        data: watch.chain_plan.data.clone(),
+        value: watch.chain_plan.value.clone(),
+    };
+    let creator_account = RuntimeCustodyCreatorAccount {
+        account_id: watch.request.account_id.clone(),
+        address: watch.request.address.clone(),
+        external_signer: false,
+        connector_id: None,
+    };
+    let request = RuntimeTransactionRequest {
+        source: NATIVE_TRANSACTION_SOURCE,
+        effect_id: watch.request.effect_id.clone(),
+        request_sha256: watch.request.request_sha256.clone(),
+        account_id: watch.request.account_id.clone(),
+        address: watch.request.address.clone(),
+        chain_namespace: watch.request.chain_namespace.clone(),
+        network: watch.request.network.clone(),
+        to: watch.request.to.clone(),
+        value: watch.request.value.clone(),
+        data: watch.request.data.clone(),
+        approval_reason: watch.request.approval_reason.clone(),
+        metadata: watch.request.metadata.clone(),
+    };
+    let expected_request = runtime_custody_creator_transaction_request(
+        &watch.principal_id,
         &creator_account,
-        &input.principal_id,
-        mint.draft().content_access_id().as_bytes(),
-        mint.content_availability()
-            .map(runtime_custody_purchase_availability_receipt_digest),
-        &request,
-        completion,
-        facts.mint_id,
-        facts.capsule_uri.clone(),
+        &creator_state,
+        &chain_plan,
+        mint_id,
+        creator_state.token_uri(),
+    )?;
+    anyhow::ensure!(
+        request.effect_id == expected_request.effect_id
+            && request.request_sha256 == expected_request.request_sha256
+            && request.account_id == expected_request.account_id
+            && request.address == expected_request.address
+            && request.chain_namespace == expected_request.chain_namespace
+            && request.network == expected_request.network
+            && request.to == expected_request.to
+            && request.value == expected_request.value
+            && request.data == expected_request.data
+            && request.approval_reason == expected_request.approval_reason
+            && request.metadata == expected_request.metadata,
+        "creator finality watch transaction binding disagrees with the mint journal"
+    );
+    let effect_binding = runtime_custody_creator_effect_binding(&request)?;
+    anyhow::ensure!(
+        effect_binding.approval_request_id() == watch.request.approval_request_id,
+        "creator finality watch approval binding disagrees"
+    );
+    if let Some(disposition) =
+        creator_finality_effect_disposition(creator_state.effect(), &effect_binding)?
+    {
+        return Ok(disposition);
+    }
+    if let Some(terminal) = creator_state.terminal() {
+        anyhow::ensure!(
+            terminal.seller().eq_ignore_ascii_case(&request.address),
+            "creator finality watch seller disagrees with the settled mint"
+        );
+        if crate::protected_content_runtime::creator_finality_publication_recorded(
+            &state.data_dir,
+            mint_id,
+            Some(&watch.principal_id),
+        )? {
+            return Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Completed);
+        }
+        resume_runtime_custody_creator_finality_through_library(state, &authority, registry, watch)
+            .await?;
+        return Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Completed);
+    }
+    let observed = if let Some(settled) = settled_transaction_effect(
+        state,
+        &watch.principal_id,
+        effect_binding.approval_request_id(),
+    ) {
+        anyhow::ensure!(
+            settled.effect_id == request.effect_id
+                && settled.approval_request_id == watch.request.approval_request_id
+                && settled.request_sha256 == request.request_sha256
+                && settled.chain_namespace == request.chain_namespace
+                && settled.network == request.network
+                && settled.to == request.to
+                && settled.value == request.value
+                && settled.data == request.data,
+            "creator finality watch settled transaction binding disagrees"
+        );
+        crate::protected_content_runtime::CreatorFinalityObservedState::Settled
+    } else {
+        let progress =
+            runtime_transaction_effect_progress(state, &authority, effect_binding.effect_id())
+                .await
+                .map_err(|(_, message)| anyhow::anyhow!(message))?;
+        creator_finality_observed_state(&progress)
+    };
+    match crate::protected_content_runtime::creator_finality_action(observed) {
+        crate::protected_content_runtime::CreatorFinalityAction::Wait => {
+            return Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Pending)
+        }
+        crate::protected_content_runtime::CreatorFinalityAction::Deactivate => {
+            return Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Deactivated)
+        }
+        crate::protected_content_runtime::CreatorFinalityAction::Advance => {}
+    }
+    match resume_runtime_custody_creator_finality_through_library(
+        state, &authority, registry, watch,
     )
-    .await;
-    Ok(facts)
+    .await
+    {
+        Ok(_) => Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Completed),
+        Err(error)
+            if error
+                .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyApprovalClosed>()
+                .is_some() =>
+        {
+            Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Deactivated)
+        }
+        Err(error)
+            if error
+                .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyEffectPending>()
+                .is_some() =>
+        {
+            Ok(crate::protected_content_runtime::CreatorFinalityAdvance::Pending)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn creator_finality_effect_disposition(
+    recorded_effect: Option<&elastos_protected_content_runtime::RuntimeMintCreatorEffectBinding>,
+    expected_effect: &elastos_protected_content_runtime::RuntimeMintCreatorEffectBinding,
+) -> anyhow::Result<Option<crate::protected_content_runtime::CreatorFinalityAdvance>> {
+    let Some(recorded_effect) = recorded_effect else {
+        // The foreground writer persists the watch before it binds the effect,
+        // under the same per-mint lock that this path enters through Library.
+        // Once the watcher can observe the mint without an effect, that write
+        // was interrupted. Drop the orphan so it cannot consume a bounded
+        // queue slot forever; a foreground retry will create a fresh watch.
+        return Ok(Some(
+            crate::protected_content_runtime::CreatorFinalityAdvance::Deactivated,
+        ));
+    };
+    anyhow::ensure!(
+        recorded_effect == expected_effect,
+        "creator finality watch effect disagrees with the mint journal"
+    );
+    Ok(None)
+}
+
+fn creator_finality_observed_state(
+    progress: &RuntimeTransactionEffectProgress,
+) -> crate::protected_content_runtime::CreatorFinalityObservedState {
+    match progress {
+        RuntimeTransactionEffectProgress::AwaitingApproval
+        | RuntimeTransactionEffectProgress::InConnector(_)
+        | RuntimeTransactionEffectProgress::HandoffExpired
+        | RuntimeTransactionEffectProgress::Unknown => {
+            crate::protected_content_runtime::CreatorFinalityObservedState::Awaiting
+        }
+        RuntimeTransactionEffectProgress::ClosedWithoutSignature => {
+            crate::protected_content_runtime::CreatorFinalityObservedState::ClosedWithoutSignature
+        }
+        RuntimeTransactionEffectProgress::Signed => {
+            crate::protected_content_runtime::CreatorFinalityObservedState::Signed
+        }
+        RuntimeTransactionEffectProgress::Mined => {
+            crate::protected_content_runtime::CreatorFinalityObservedState::Mined
+        }
+    }
 }
 
 /// The digest a listing record states as its own, recomputed over the package.
@@ -3350,6 +3898,53 @@ pub(crate) async fn runtime_custody_resume_creator_tail_for_test(
 mod chain_has_not_seen_transaction_tests {
     use super::*;
 
+    fn finality_effect(
+        suffix: &str,
+    ) -> elastos_protected_content_runtime::RuntimeMintCreatorEffectBinding {
+        elastos_protected_content_runtime::RuntimeMintCreatorEffectBinding::new(
+            format!("effect-{suffix}"),
+            format!("approval-{suffix}"),
+            format!("request-{suffix}"),
+            format!("account-{suffix}"),
+            "0x1111111111111111111111111111111111111111",
+            "eip155:8453",
+            "base-mainnet",
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn headless_finality_policy_cannot_issue_or_reissue_an_approval() {
+        assert!(runtime_custody_creator_may_issue_approval(true));
+        RUNTIME_CUSTODY_CREATOR_APPROVAL_POLICY
+            .scope(
+                RuntimeCustodyCreatorApprovalPolicy::ExistingAuthorizationOnly,
+                async {
+                    assert!(!runtime_custody_creator_may_issue_approval(true));
+                    assert!(!runtime_custody_creator_may_issue_approval(false));
+                },
+            )
+            .await;
+    }
+
+    #[test]
+    fn finality_watch_without_a_bound_effect_is_deactivated() {
+        let expected = finality_effect("expected");
+        assert_eq!(
+            creator_finality_effect_disposition(None, &expected).unwrap(),
+            Some(crate::protected_content_runtime::CreatorFinalityAdvance::Deactivated)
+        );
+        assert_eq!(
+            creator_finality_effect_disposition(Some(&expected), &expected).unwrap(),
+            None
+        );
+        assert!(creator_finality_effect_disposition(
+            Some(&finality_effect("different")),
+            &expected,
+        )
+        .is_err());
+    }
+
     #[test]
     fn only_a_clean_not_yet_seen_answer_is_a_wait() {
         let connector = format!(
@@ -3370,5 +3965,23 @@ mod chain_has_not_seen_transaction_tests {
             StatusCode::BAD_GATEWAY,
             connector
         )));
+    }
+
+    #[test]
+    fn finality_watcher_keeps_an_expired_external_handoff_uncertain() {
+        let observed =
+            creator_finality_observed_state(&RuntimeTransactionEffectProgress::HandoffExpired);
+        assert_eq!(
+            crate::protected_content_runtime::creator_finality_action(observed),
+            crate::protected_content_runtime::CreatorFinalityAction::Wait
+        );
+        assert_eq!(
+            crate::protected_content_runtime::creator_finality_action(
+                creator_finality_observed_state(
+                    &RuntimeTransactionEffectProgress::ClosedWithoutSignature,
+                ),
+            ),
+            crate::protected_content_runtime::CreatorFinalityAction::Deactivate
+        );
     }
 }

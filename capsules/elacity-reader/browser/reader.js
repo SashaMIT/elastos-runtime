@@ -53,8 +53,10 @@ const PART_RESPONSE_KEYS = [
 const FORBIDDEN_FIELDS = new Set(["cek", "content_key", "iv", "share"]);
 const MAX_SCAN_NODES = 10000;
 
-const FILE_UNAVAILABLE = "This file is unavailable.";
+const FILE_UNAVAILABLE = "Could not open this item right now. Try again shortly.";
 const PART_UNAVAILABLE = "Part of this file is unavailable.";
+const HOST_RETRY_COPY = "Reconnecting to another host server...";
+const BUYER_INTERNAL_MESSAGE = /\b(runtime|custody|pool|decrypt server|eligible storage|add the pool)\b/i;
 const SESSION_UNAVAILABLE = "This file could not be closed.";
 const WRONG_KIND = "This file plays in Elacity Player.";
 const TOO_LARGE = "This file is too large for this reader to open.";
@@ -87,6 +89,29 @@ export const OPEN_PROGRESS_SCHEMA = "elastos.protected-content.open-progress/v1"
  * other read refusal is answered as before.
  */
 export const POOL_SESSION_RENEWAL_REQUIRED = "pool_session_renewal_required";
+/** Runtime's typed answer for a pool read that got no part (J3-F10, D6). */
+export const POOL_READ_UNAVAILABLE = "pool_read_unavailable";
+
+/**
+ * What everyday Buyers see from a provider message: no custody or Runtime
+ * jargon, and a distinct line for transient host retries.
+ */
+export function buyerFacingReaderMessage(message, fallback, { code, hostRetryActive } = {}) {
+  const text = String(message || "").trim();
+  if (code === POOL_READ_UNAVAILABLE && hostRetryActive) {
+    return HOST_RETRY_COPY;
+  }
+  if (!text || BUYER_INTERNAL_MESSAGE.test(text)) {
+    return fallback;
+  }
+  return text;
+}
+
+// J3-F10 (D6): a read the pool dropped before the rights expire is asked
+// again on its own, this many times at this interval, before the stall holds
+// until the rights expiry. Try again stays offered the whole time.
+export const EARLY_READ_RETRIES = 3;
+export const EARLY_READ_RETRY_MS = 5_000;
 
 /**
  * Runs `run` once for every caller that asks while it is in flight: they all
@@ -589,8 +614,9 @@ export function createReaderController({
     }
   }
 
-  function messageOf(error, fallback) {
-    return error instanceof Error && error.message ? error.message : fallback;
+  function messageOf(error, fallback, { hostRetryActive } = {}) {
+    const raw = error instanceof Error && error.message ? error.message : fallback;
+    return buyerFacingReaderMessage(raw, fallback, { code: error?.code, hostRetryActive });
   }
 
   async function postProvider(op, body, options = {}) {
@@ -649,8 +675,10 @@ export function createReaderController({
   }
 
   /** An explicit retry after a terminal failure, asked for by the person. */
+  let restartInFlight = false;
   async function restart() {
-    if (disposed) return;
+    if (disposed || restartInFlight) return;
+    restartInFlight = true;
     failed = false;
     closed = false;
     closePromise = null;
@@ -659,7 +687,11 @@ export function createReaderController({
     attempts = 0;
     resumeStage = "";
     retryButton = null;
-    await attemptOpen();
+    try {
+      await attemptOpen();
+    } finally {
+      restartInFlight = false;
+    }
   }
 
   /**
@@ -790,8 +822,10 @@ export function createReaderController({
         }
         resumeStage = progress.stage;
         attempts = tries;
-        setStatus(waitingMessage(progress, nowSeconds()));
-        showEmpty(waitingMessage(progress, nowSeconds()));
+        const waiting = waitingMessage(progress, nowSeconds());
+        setStatus(waiting);
+        // Mid-read renewal: keep an active rendered document on the stage.
+        if (!view) showEmpty(waiting);
         await waitBeforeReopen(policy.intervalMs);
       }
     }
@@ -809,7 +843,7 @@ export function createReaderController({
    * it at most `LATE_READ_RETRIES` times, and only the Runtime's typed
    * `pool_session_renewal_required` reopens.
    */
-  function stallRead(error, wakeInMs) {
+  function stallRead(error, wakeInMs, { hostRetryActive = false } = {}) {
     return new Promise((resolve) => {
       reopenWake = resolve;
       cancelResume();
@@ -819,15 +853,21 @@ export function createReaderController({
           wakeReopen();
         }, wakeInMs);
       }
-      const message = messageOf(error, PART_UNAVAILABLE);
-      showEmpty(message, { label: RETRY_LABEL, run: wakeReopen });
-      setStatus(message, "error");
+      const message = messageOf(error, PART_UNAVAILABLE, { hostRetryActive });
+      if (view) {
+        setStatus(message, "error");
+      } else {
+        showEmpty(message, { label: RETRY_LABEL, run: wakeReopen });
+        setStatus(message, "error");
+      }
     });
   }
 
   /** Reads part `chunkIndex`, through one reopen if the session ended. */
   async function readChunk(chunkIndex) {
     let renewed = false;
+    let stalled = false;
+    let earlyWakes = 0;
     let lateWakes = 0;
     for (;;) {
       const current = session;
@@ -837,12 +877,18 @@ export function createReaderController({
           viewer_session_handle: current.viewerSessionHandle,
           chunk_index: chunkIndex,
         });
-        return parseViewerPartData(data, {
+        const part = parseViewerPartData(data, {
           mintId: current.mintId,
           viewerSessionHandle: current.viewerSessionHandle,
           chunkIndex,
           chunkBytes: chunkByteLength(current, chunkIndex),
         });
+        if (stalled) {
+          const progress = `Reading part ${chunkIndex + 1} of ${session.chunkCount}...`;
+          setStatus(progress);
+          if (!view) showEmpty(progress);
+        }
+        return part;
       } catch (error) {
         if (error?.final === true) throw error;
         if (disposed || closed || failed) throw stopped();
@@ -855,16 +901,29 @@ export function createReaderController({
         }
         const untilExpiry = current.expiresAt - nowSeconds();
         let wakeInMs = null;
+        let hostRetryActive = false;
         if (untilExpiry > 0) {
+          // J3-F10 (D6): a read the pool dropped (Runtime's typed transient
+          // code) is asked again within seconds, a few times; then, and for
+          // every other early failure, the stall holds until the rights
+          // expire (C3).
           wakeInMs = untilExpiry * 1000;
+          if (error?.code === POOL_READ_UNAVAILABLE && earlyWakes < EARLY_READ_RETRIES) {
+            hostRetryActive = true;
+            earlyWakes += 1;
+            wakeInMs = Math.min(wakeInMs, EARLY_READ_RETRY_MS);
+          }
         } else if (lateWakes < LATE_READ_RETRIES) {
           lateWakes += 1;
           wakeInMs = LATE_READ_RETRY_MS;
         }
-        await stallRead(error, wakeInMs);
+        stalled = true;
+        await stallRead(error, wakeInMs, { hostRetryActive });
         cancelResume();
         if (disposed || closed || failed) throw stopped();
-        showEmpty(`Reading part ${chunkIndex + 1} of ${session.chunkCount}...`);
+        const progress = `Reading part ${chunkIndex + 1} of ${session.chunkCount}...`;
+        setStatus(progress);
+        if (!view) showEmpty(progress);
       }
     }
   }
@@ -935,6 +994,8 @@ export function createReaderController({
       session = parseViewerOpenData(reply, mintId);
       const kind = kindFor(session.contentType);
       kindLabel.textContent = describeKind(kind);
+      setStatus("Downloading your file...");
+      showEmpty("Downloading your file...");
       const bytes = await assembleBytes(await readAllBlob());
       setStatus("Preparing the view...");
       view = await render(session.contentType)({
