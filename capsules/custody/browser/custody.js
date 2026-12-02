@@ -63,7 +63,7 @@ import {
   validLabel,
   verifyFailure,
 } from "./src/model.js?v=custody-20261113e";
-import { createView } from "./src/view.js?v=custody-20261201a";
+import { createView } from "./src/view.js?v=custody-20261202a";
 
 export {
   COPY_FINGERPRINT,
@@ -148,7 +148,7 @@ export {
   verifyFailure,
   HOST_TRUST_REQUIRED_LINE,
 } from "./src/model.js?v=custody-20261113e";
-export { createView } from "./src/view.js?v=custody-20261201a";
+export { createView } from "./src/view.js?v=custody-20261202a";
 
 const API = "/api/apps/custody";
 // A card is about 4 KB; the parser refuses anything over 16 KiB anyway.

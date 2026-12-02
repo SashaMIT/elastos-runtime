@@ -76,10 +76,10 @@ textarea {
   width: 100%;
   max-width: 560px;
   margin: 0 auto;
-  padding: 40px 24px 64px;
+  padding: 14px 24px 64px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 10px;
 }
 
 .creator-header h1 {
@@ -94,7 +94,7 @@ textarea {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  padding: 18px;
+  padding: 14px 16px;
 }
 
 .form-card {
@@ -433,7 +433,7 @@ textarea {
   gap: 10px;
   font-size: 0.82rem;
   color: var(--muted);
-  padding: 6px 2px;
+  padding: 4px 2px;
 }
 
 .steps li .dot {
@@ -603,15 +603,27 @@ textarea {
   margin: 0 0 12px;
 }
 
+.recovery-bundle-nudge {
+  padding: 14px 16px;
+}
+
 .recovery-bundle-nudge .nudge-text {
-  margin: 0 0 12px;
-  line-height: 1.5;
+  margin: 0 0 10px;
+  font-size: 0.85rem;
+  line-height: 1.42;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
 
 .recovery-bundle-nudge .nudge-actions {
   flex-wrap: wrap;
+  align-items: center;
+}
+
+.recovery-bundle-nudge .btn-primary {
+  width: auto;
+  padding: 8px 14px;
+  font-size: 0.86rem;
 }
 
 .success-actions .btn-primary#copy-listing-link-button {

@@ -3,7 +3,7 @@
 // tests.
 import { createHomeClipboardClient } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js";
-import { bootCustodyApp } from "./custody.js?v=custody-20261201a";
+import { bootCustodyApp } from "./custody.js?v=custody-20261202a";
 
 bootCustodyApp({
   createClipboard({ homeOrigin, homeToken }) {
