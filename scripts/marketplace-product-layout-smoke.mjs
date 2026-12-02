@@ -1201,9 +1201,9 @@ function startServer() {
           });
           return;
         }
-        // The page cuts `ipfs://<cid>/<file>` back to its folder before it
-        // asks, so only the bare folder form is answered here.
-        if (start.token_uri === `ipfs://${marketAssetLinkCid}`) {
+        // The page normalizes `ipfs://<cid>/<file>` to `elastos://<cid>` before
+        // it asks, so only the canonical `elastos://` folder form is answered here.
+        if (start.token_uri === `elastos://${marketAssetLinkCid}`) {
           json(response, marketListingFixture());
           return;
         }
@@ -3006,9 +3006,10 @@ async function run() {
     );
     const buyTermsText = await frame.locator("#detail-content").textContent();
     assert(
-      /base units/.test(buyTermsText || "")
+      /0\.000123 USDC/.test(buyTermsText || "")
+        && /0x111111\.\.\.111111/.test(buyTermsText || "")
         && /still listed/.test(buyTermsText || "")
-        && /Sold by/.test(buyTermsText || "")
+        && /Seller 0x222222\.\.\.222222/.test(buyTermsText || "")
         && /Your wallet asks you to approve the payment/.test(buyTermsText || ""),
       "Marketplace must show what a purchase costs and what happens next before it spends anything",
       { buyTermsText },
@@ -3379,8 +3380,8 @@ async function run() {
     const ipfsListingRequest = requestLog.filter((entry) => entry.path === "/api/apps/marketplace/listing").at(-1);
     assert(
       requestLog.filter((entry) => entry.path === "/api/apps/marketplace/listing").length === listingCountBeforeIpfs + 1
-        && JSON.stringify(ipfsListingRequest?.body) === JSON.stringify({ start: { token_uri: `ipfs://${marketAssetLinkCid}` } }),
-      "An ipfs:// link naming a file in the folder must be read as the folder",
+        && JSON.stringify(ipfsListingRequest?.body) === JSON.stringify({ start: { token_uri: `elastos://${marketAssetLinkCid}` } }),
+      "An ipfs:// link naming a file in the folder must be normalized to the folder elastos:// link",
       ipfsListingRequest,
     );
     await closeSheet();
@@ -3390,7 +3391,7 @@ async function run() {
       [marketMismatchLink, "That link doesn’t match this item."],
       [marketUnboundLink, "This isn’t an item this market can sell."],
       [marketUnavailableLink, "The market couldn’t be reached. Try again."],
-      [marketInvalidStartLink, "That listing could not be loaded."],
+      [marketInvalidStartLink, "This listing could not be opened right now."],
     ]) {
       await pasteLink(link);
       await waitForToast(toast);

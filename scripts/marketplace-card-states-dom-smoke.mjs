@@ -152,13 +152,13 @@ const cases = [
     name: "a pool this Home cannot reach",
     listing: { accessState: "available" },
     ctx: { access: "elsewhere" },
-    expect: { text: "Pool not reachable", enabled: null, action: null },
+    expect: { text: "Host unreachable", enabled: null, action: null },
   },
   {
     name: "a bought item whose pool this Home cannot reach",
     listing: { accessState: "purchased" },
     ctx: { access: "elsewhere", readability: "verified", hasItem: true },
-    expect: { text: "Pool not reachable", enabled: null, action: null },
+    expect: { text: "Host unreachable", enabled: null, action: null },
   },
   {
     name: "a bought item with no copy here",
