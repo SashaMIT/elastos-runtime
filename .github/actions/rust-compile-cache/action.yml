@@ -1,13 +1,25 @@
 name: Rust compile cache
 description: Content-addressed Rust compile cache for test jobs
+inputs:
+  cache-size:
+    description: Maximum local sccache directory size (e.g. 850M or 1G)
+    required: false
+    default: '1G'
 runs:
   using: composite
   steps:
     - name: install checksummed sccache
       continue-on-error: true
       shell: bash
+      env:
+        CACHE_SIZE: ${{ inputs.cache-size }}
       run: |
         set -euo pipefail
+        cache_size="${CACHE_SIZE:-1G}"
+        if [[ ! "$cache_size" =~ ^[1-9][0-9]*[MG]$ ]]; then
+          echo "::error::invalid cache-size: $cache_size"
+          exit 1
+        fi
         checksum=(sha256sum)
         case "$RUNNER_OS/$RUNNER_ARCH" in
           Linux/X64)
@@ -37,12 +49,12 @@ runs:
         # credential and uses no remote backend.
         cache="$directory/objects"
         # Keep the daemon that compiles every later step alive for its check.
-        if SCCACHE_DIR="$cache" SCCACHE_CACHE_SIZE=2G SCCACHE_IDLE_TIMEOUT=0 \
+        if SCCACHE_DIR="$cache" SCCACHE_CACHE_SIZE="$cache_size" SCCACHE_IDLE_TIMEOUT=0 \
             "$directory/$archive/sccache" --start-server; then
           echo "$directory/$archive" >> "$GITHUB_PATH"
           {
             echo "SCCACHE_DIR=$cache"
-            echo "SCCACHE_CACHE_SIZE=2G"
+            echo "SCCACHE_CACHE_SIZE=$cache_size"
             echo "RUSTC_WRAPPER=sccache"
             echo "CARGO_INCREMENTAL=0"
           } >> "$GITHUB_ENV"

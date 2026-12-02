@@ -27,8 +27,10 @@ SOURCE = WORKFLOW.read_text()
 SOURCE_GATE = (WORKFLOW.parents[2] / "scripts/test-source-gate.sh").read_text()
 CACHE_ACTION = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
 LOCAL_CACHE_ACTION = "./.github/actions/rust-compile-cache"
-UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules"}
+UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules-rust"}
 SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux"}
+AGGREGATOR_JOBS = {"test-behaviour": ("test-behaviour-shard",),
+                   "test-capsules": ("test-capsules-rust", "test-capsules-browser")}
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
 def jobs(source):
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
@@ -890,6 +892,11 @@ class ReleasePolicyTests(unittest.TestCase):
         for job in JOBS:
             if job == "cancel-on-failure":
                 continue
+            if job in AGGREGATOR_JOBS:
+                for dep in AGGREGATOR_JOBS[job]:
+                    self.assertIn(dep, JOBS[job], f"{job} must depend on {dep}")
+                    self.assertIn(f"needs.{dep}.result", JOBS[job], f"{job} must check {dep} result")
+                continue
             guard = re.search(r"(?m)^    if: (.*)$", JOBS[job])
             if job == "release-upstream-assets":
                 self.assertTrue(upstream_assets_run(SOURCE, context, ""), job)
@@ -922,7 +929,7 @@ class ReleasePolicyTests(unittest.TestCase):
             setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
             self.assertEqual(field(setup, "if"), "env.CI_USE_CACHE == 'true'")
             self.assertLess(JOBS[job].index(setup), JOBS[job].index("run: cargo")
-                            if job != "test-capsules" else JOBS[job].index("name: lint and test"))
+                            if job != "test-capsules-rust" else JOBS[job].index("name: lint and test"))
             self.assertIn("run: sccache --show-stats", JOBS[job])
         uncached = SOURCE.split("\njobs:\n", 1)[0] + "\n".join(
             JOBS[job] for job in JOBS if job not in expected)
@@ -1112,7 +1119,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertEqual(packages, host_packages(job, release_jobs, release_row))
 
     def test_sccache_jobs_keep_registry_caches_without_target_artifacts(self):
-        for job in ("source-gate", "lint", "test-elastos", "test-capsules"):
+        for job in ("source-gate", "lint", "test-elastos", "test-capsules-rust", "test-capsules-browser"):
             for step in steps(job):
                 if "Swatinem/rust-cache@" in step:
                     self.assertEqual(field(step, "cache-targets"), "false", job)
@@ -1125,6 +1132,17 @@ class ReleasePolicyTests(unittest.TestCase):
             # The trusted registry cache restores and saves the action's local objects.
             self.assertLess(setup, registry, job)
             self.assertEqual(field(job_steps[registry], "cache-directories"), "${{ env.SCCACHE_DIR }}", job)
+
+    def test_sccache_cache_budget_fits_github_10gb_cap(self):
+        """Combined sccache budgets must leave room for Cargo registries and non-Rust caches under GitHub's 10 GB cap."""
+        total_mib = 0
+        for job in UNIT_CACHE_JOBS | SOURCE_HOME_CACHE_JOBS:
+            setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
+            size = field(setup, "cache-size")
+            match = re.fullmatch(r"([1-9][0-9]*)([MG])", size)
+            self.assertIsNotNone(match, f"{job} invalid cache-size: {size}")
+            total_mib += int(match[1]) * (1024 if match[2] == "G" else 1)
+        self.assertLessEqual(total_mib, 6500, f"combined sccache budget {total_mib} MiB risks evicting macOS/test-elastos under GitHub's 10 GB cap")
 
     def test_sccache_failures_leave_normal_builds_enabled(self):
         source = CACHE_ACTION.read_text()
@@ -1815,8 +1833,11 @@ class ReleasePolicyTests(unittest.TestCase):
             "engine-llama-amd64": ("engine-llama-amd64", "ubuntu-24.04"),
             "lint": ("lint", "ubuntu-24.04"),
             "test-elastos": ("test-elastos", "ubuntu-24.04"),
+            "test-behaviour-shard": ("test-behaviour (shard ${{ matrix.shard }}/4)", "ubuntu-24.04"),
             "test-behaviour": ("test-behaviour", "ubuntu-24.04"),
             "test-capsules": ("test-capsules", "ubuntu-24.04"),
+            "test-capsules-rust": ("test-capsules-rust", "ubuntu-24.04"),
+            "test-capsules-browser": ("test-capsules-browser", "ubuntu-24.04"),
             "custody-harness-smoke": ("custody-harness-smoke", "ubuntu-24.04"),
             "release-upstream-paths": ("release-upstream-paths", "ubuntu-24.04"),
             "release-upstream-assets": ("release-upstream-assets (${{ matrix.platform }})", "${{ matrix.os }}"),

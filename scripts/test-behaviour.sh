@@ -48,10 +48,95 @@ if [ "${1:-}" = inputs ]; then
   exit 0
 fi
 
+shard=""
+list_only=0
+bail="${ELASTOS_TEST_BAIL:+1}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --shard=*) shard="${1#--shard=}" ;;
+    --list) list_only=1 ;;
+    --bail) bail=1 ;;
+    *)
+      echo "usage: $0 [inputs | [--list] [--bail] [--shard=K/N]]" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+all_files=(
+  elastos/esp/projections.test.mjs
+  scripts/*.test.mjs
+  scripts/build/*.test.mjs
+  scripts/lib/*.test.mjs
+  capsules/*/browser/*.test.mjs
+  capsules/*/browser/src/*.test.mjs
+  scripts/home-fixture-contracts-smoke.mjs
+  scripts/home-owner-enrollment-smoke.mjs
+  scripts/documents-save-conflict-smoke.mjs
+  scripts/gba-save-conflict-smoke.mjs
+  scripts/assistant-shell-smoke.mjs
+  scripts/model-preparation-failure-smoke.mjs
+  scripts/model-management-browser-smoke.mjs
+  scripts/assistant-message-copy-browser-smoke.mjs
+  scripts/assistant-reply-layout-browser-smoke.mjs
+  scripts/assistant-follow-input-browser-smoke.mjs
+  scripts/home-update-reload-browser-smoke.mjs
+  scripts/browser-text-select-smoke.mjs
+  scripts/wallet-product-layout-smoke.mjs
+  scripts/wallet-connectors-uiux-layout-smoke.mjs
+  scripts/wallet-inbox-account-consent-smoke.mjs
+  scripts/wallet-connector-transaction-smoke.mjs
+)
+
+selected_files=()
+if [ -n "$shard" ]; then
+  if [[ ! "$shard" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
+    echo "invalid --shard specification: $shard (expected K/N with 1 <= K <= N)" >&2
+    exit 2
+  fi
+  shard_index="${shard%/*}"
+  shard_total="${shard#*/}"
+  if [ "$shard_index" -lt 1 ] || [ "$shard_index" -gt "$shard_total" ]; then
+    echo "invalid --shard range: $shard (expected 1 <= K <= N)" >&2
+    exit 2
+  fi
+  # release-publish.test.mjs (~9.6m) dominates serial wall time. When running 3+
+  # shards, dedicate shard 1 to it and round-robin every other file across 2..N.
+  heavy_file="scripts/release-publish.test.mjs"
+  rest_idx=0
+  for file in "${all_files[@]}"; do
+    if [ "$shard_total" -ge 3 ]; then
+      if [ "$file" = "$heavy_file" ]; then
+        [ "$shard_index" -eq 1 ] && selected_files+=("$file")
+      else
+        target_shard=$(( (rest_idx % (shard_total - 1)) + 2 ))
+        [ "$shard_index" -eq "$target_shard" ] && selected_files+=("$file")
+        rest_idx=$((rest_idx + 1))
+      fi
+    else
+      target_shard=$(( (rest_idx % shard_total) + 1 ))
+      [ "$shard_index" -eq "$target_shard" ] && selected_files+=("$file")
+      rest_idx=$((rest_idx + 1))
+    fi
+  done
+  if [ "${#selected_files[@]}" -eq 0 ]; then
+    echo "shard $shard selected zero test files" >&2
+    exit 1
+  fi
+else
+  selected_files=("${all_files[@]}")
+fi
+
+if [ "$list_only" = 1 ]; then
+  printf '%s\n' "${selected_files[@]}"
+  exit 0
+fi
+
 if ! installed "$browser" playwright 1.60.0 || ! installed "$core" playwright-core 1.59.1; then
   echo "Browser test inputs are missing: run \`just test-behaviour-inputs\` first." >&2
   exit 1
 fi
 export NODE_PATH="${browser}/node_modules"
 export BROWSER_OPERATOR_PLAYWRIGHT_CORE="${core}/node_modules/playwright-core"
-exec node scripts/run-node-tests.mjs elastos/esp/projections.test.mjs scripts/*.test.mjs scripts/build/*.test.mjs scripts/lib/*.test.mjs capsules/*/browser/*.test.mjs capsules/*/browser/src/*.test.mjs scripts/home-fixture-contracts-smoke.mjs scripts/home-owner-enrollment-smoke.mjs scripts/documents-save-conflict-smoke.mjs scripts/gba-save-conflict-smoke.mjs scripts/assistant-shell-smoke.mjs scripts/model-preparation-failure-smoke.mjs scripts/model-management-browser-smoke.mjs scripts/assistant-message-copy-browser-smoke.mjs scripts/assistant-reply-layout-browser-smoke.mjs scripts/assistant-follow-input-browser-smoke.mjs scripts/home-update-reload-browser-smoke.mjs scripts/browser-text-select-smoke.mjs scripts/wallet-product-layout-smoke.mjs scripts/wallet-connectors-uiux-layout-smoke.mjs scripts/wallet-inbox-account-consent-smoke.mjs scripts/wallet-connector-transaction-smoke.mjs
+exec node scripts/run-node-tests.mjs ${bail:+--bail} "${selected_files[@]}"

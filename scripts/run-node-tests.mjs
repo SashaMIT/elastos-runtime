@@ -11,9 +11,17 @@ import { fileURLToPath } from "node:url";
 process.on("exit", code => writeSync(1, `Node test guard: ${code === 0 ? "PASS" : "FAIL"} (exit ${code})\n`));
 
 const args = process.argv.slice(2);
-const timeout = args[0]?.startsWith("--timeout=") ? Number(args.shift().split("=")[1]) : 60_000;
+let timeout = 60_000;
+// --bail stops the run once a file has failed and reported in full, for a fast
+// pull request verdict. Without it every file runs, for complete evidence.
+let bail = false;
+for (;;) {
+  if (args[0]?.startsWith("--timeout=")) timeout = Number(args.shift().split("=")[1]);
+  else if (args[0] === "--bail") { args.shift(); bail = true; }
+  else break;
+}
 if (!Number.isSafeInteger(timeout) || timeout < 1 || !args.length || args.some(arg => arg.startsWith("-"))) {
-  throw new Error("usage: node scripts/run-node-tests.mjs [--timeout=milliseconds] FILE...");
+  throw new Error("usage: node scripts/run-node-tests.mjs [--timeout=milliseconds] [--bail] FILE...");
 }
 // Plain assertion scripts cover a whole journey. Their file inactivity budget
 // permits two per-test budgets; Node still enforces the per-test timeout.
@@ -41,6 +49,7 @@ const worker = spawnOwnedTestWorker([
 const { child } = worker;
 let failed = false;
 let stopping = false;
+let bailed = null;
 let summary = false;
 function lastStarted(file, state) {
   const recorded = readFileSync(starts, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse)
@@ -109,6 +118,12 @@ lines.on("line", line => {
     if (!file) return;
     if (!files.has(file)) files.set(file, { pending: new Map(), summary: false, timer: null, last: null, required: false });
     const state = files.get(file);
+    if (bailed && file !== bailed && state.required && !stopping) {
+      console.error(`Node test guard: --bail: ${relative(process.cwd(), bailed)} failed; stopping before the remaining files`);
+      for (const failure of (files.get(bailed).failures ?? []).slice(0, 5)) console.error(`Node test guard: --bail: failed: ${failure}`);
+      stop();
+      return;
+    }
     if (type === "test:dequeue") clearTimeout(startup);
     // Node's outer FileTest shares the child's test IDs; it is a process result,
     // not a verdict for any test declared inside that file.
@@ -120,7 +135,13 @@ lines.on("line", line => {
       state.pending.set(key(data), data);
     } else if (!wrapper && (type === "test:pass" || type === "test:fail")) {
       state.pending.delete(key(data));
-      if (type === "test:fail" && !data.todo) failed = true;
+      if (type === "test:fail" && !data.todo) {
+        failed = true;
+        // Spec prints failure details only in its end-of-run summary, which a
+        // bailed run never reaches; keep them so the stop can name the cause.
+        const error = data.details?.error;
+        state.failures = [...(state.failures ?? []), `${label(data)}: ${error?.message ?? "failed"}`];
+      }
     }
     if (!wrapper && type === "test:dequeue") state.last = data;
     if (state.required && (output || type === "test:dequeue" || type === "test:complete" || type === "test:summary")) arm(file, state);
@@ -130,6 +151,10 @@ lines.on("line", line => {
       state.closed = true;
       clearTimeout(state.timer);
       clearTimeout(state.upperTimer);
+      if (bail && data.details?.passed === false && !bailed) {
+        failed = true;
+        bailed = file;
+      }
     }
   } catch (error) {
     fail(`invalid or unreadable event: ${error.message}`);
@@ -140,9 +165,15 @@ child.on("error", error => fail(error.message));
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => { fail(`interrupted by ${signal}`); stop(); });
 child.on("close", (code, signal) => {
   clearTimeout(startup);
+  let skipped = 0;
   for (const [file, state] of files) {
     clearTimeout(state.timer);
     clearTimeout(state.upperTimer);
+    // A bailed run stopped the later files on purpose; they are not incomplete.
+    if (bailed && file !== bailed && state.required && !state.summary) {
+      skipped += 1;
+      continue;
+    }
     if ((state.required && !state.summary) || state.pending.size) {
       fail(`${relative(process.cwd(), file)}: incomplete results; first unfinished: ${label(state.pending.values().next().value ?? lastStarted(file, state))}; ${state.pending.size} declared test(s) without a result; file summary ${state.summary ? "received" : "missing"}`);
       if (state.required && !state.summary && code === 0) {
@@ -150,8 +181,12 @@ child.on("close", (code, signal) => {
       }
     }
   }
-  if (!summary) fail("run summary missing");
-  if (signal) fail(`runner killed by ${signal}`);
+  if (bailed) {
+    fail(`--bail: ${skipped} file(s) stopped or not run after ${relative(process.cwd(), bailed)} failed`);
+  } else {
+    if (!summary) fail("run summary missing");
+    if (signal) fail(`runner killed by ${signal}`);
+  }
   rmSync(scratch, { recursive: true, force: true });
   process.exitCode = failed || code !== 0 ? 1 : 0;
 });

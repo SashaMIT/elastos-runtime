@@ -35,7 +35,10 @@ function webkitEntries(base=root,entrypoints){
  const suite=readFileSync(resolve(root,'scripts/test-behaviour.sh'),'utf8');
  const command=suite.split('\n').find(line=>line.startsWith('exec node scripts/run-node-tests.mjs '));
  assert.ok(command,'the behaviour suite exposes its entry points');
- const pending=entrypoints?entrypoints.map(path=>resolve(base,path)):command.trim().split(/\s+/).slice(3).flatMap(pattern=>globSync(pattern,{cwd:base})).map(path=>resolve(base,path));
+ const listMatch=suite.match(/all_files=\(([\s\S]*?)\)/);
+ assert.ok(listMatch,'the behaviour suite exposes its explicit file list');
+ const patterns=listMatch[1].trim().split(/\s+/);
+ const pending=entrypoints?entrypoints.map(path=>resolve(base,path)):patterns.flatMap(pattern=>globSync(pattern,{cwd:base})).map(path=>resolve(base,path));
  const seen=new Set(),entries=[];
  while(pending.length){
   const path=pending.pop();if(seen.has(path)||path===self)continue;seen.add(path);
