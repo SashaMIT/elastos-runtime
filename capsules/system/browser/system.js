@@ -387,6 +387,15 @@ function normalizedRequestedSettingsTab(settings) {
 }
 
 function focusRequestedSettingsAction() {
+  const activeElement = document.activeElement;
+  if (
+    activeElement
+    && activeElement !== document.body
+    && activeElement !== document.documentElement
+  ) {
+    requestedSettingsActionFocused = true;
+    return;
+  }
   const action = readQueryParam("recovery") === "import"
     ? recoveryImportInput
     : (recoveryProfileRequired ? recoveryProfileName : recoveryDownloadButton);
@@ -1450,7 +1459,7 @@ function configureAccountListPresses() {
 
 function configureRecoveryAccess() {
   if (recoveryDownloadButton) {
-    recoveryDownloadButton.disabled = !hasShellAccess();
+    recoveryDownloadButton.disabled = true;
   }
   if (hasShellAccess()) {
     if (recoveryDownloadButton) {

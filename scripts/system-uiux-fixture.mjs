@@ -304,6 +304,7 @@ export async function startSystemFixtureServer({
     baseUrl: `http://127.0.0.1:${address.port}`,
     requestFailures,
     async close() {
+      server.closeAllConnections?.();
       await new Promise((resolvePromise, rejectPromise) => {
         server.close((error) => {
           if (error) {
