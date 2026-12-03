@@ -13,6 +13,64 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
   unfinished test, ends with one PASS or FAIL verdict, and stops its workers
   when the gate exits. Plain smoke scripts finish naturally with process.exitCode.
 
+## [2.1.0] - 2026-12-03
+
+### Added
+
+- Protected-content apps are ready for opt-in testing by running elastos config set protected_content true.
+- Custody includes a Pools and Nodes console for setting up 2-of-3 custody pools, rotating pool members across epochs, checking pool health and configuring node hosting.
+- Creators can protect and list media from Library directly into Creator, follow a five-step protection checklist and back up a Recovery Kit before their first sale.
+- Marketplace adds a Media tab with Explore, Shops, My listings and a field to paste an elastos:// or base.ela.city link directly.
+- Reader renews playback sessions during long media files and offers a clear retry screen when a custody pool is briefly unavailable.
+
+### Changed
+
+- Everyday Homes hide Custody until a pool is configured or hosted on that computer, keeping the dock focused on Marketplace, Creator and Library.
+- Protected media playback fails over automatically across available custody hosts when one host goes offline.
+- Pool records support long-horizon hosting terms and keep earlier pool epochs readable after a node replacement.
+- Wallet screens keep readable text sizes and clean scrolling across narrow windows.
+
+### Fixed
+
+- Installing and updating accept linked component binaries in libexec and browser-vm image folders without rejecting valid setups.
+- Home cleans up stale host locks left after a crash, reconciles dead background runtimes and closes timed-out network sockets cleanly.
+- Recovery Kit export and update retries handle transient failures without leaving System stuck.
+
+### Security
+
+- Importing a full Recovery Kit asks for your passkey again before restoring Home data.
+- Protected-content features stay off by default unless protected_content is turned on in Home config, and public metadata sharing and pool hosting require explicit approval in Inbox.
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
+
+## [2.1.0-rc.1] - 2026-12-03
+
+### Added
+
+- Protected-content apps are ready for opt-in testing by running elastos config set protected_content true.
+- Custody includes a Pools and Nodes console for setting up 2-of-3 custody pools, rotating pool members across epochs, checking pool health and configuring node hosting.
+- Creators can protect and list media from Library directly into Creator, follow a five-step protection checklist and back up a Recovery Kit before their first sale.
+- Marketplace adds a Media tab with Explore, Shops, My listings and a field to paste an elastos:// or base.ela.city link directly.
+- Reader renews playback sessions during long media files and offers a clear retry screen when a custody pool is briefly unavailable.
+
+### Changed
+
+- Everyday Homes hide Custody until a pool is configured or hosted on that computer, keeping the dock focused on Marketplace, Creator and Library.
+- Protected media playback fails over automatically across available custody hosts when one host goes offline.
+- Pool records support long-horizon hosting terms and keep earlier pool epochs readable after a node replacement.
+- Wallet screens keep readable text sizes and clean scrolling across narrow windows.
+
+### Fixed
+
+- Installing and updating accept linked component binaries in libexec and browser-vm image folders without rejecting valid setups.
+- Home cleans up stale host locks left after a crash, reconciles dead background runtimes and closes timed-out network sockets cleanly.
+- Recovery Kit export and update retries handle transient failures without leaving System stuck.
+
+### Security
+
+- Importing a full Recovery Kit asks for your passkey again before restoring Home data.
+- Protected-content features stay off by default unless protected_content is turned on in Home config, and public metadata sharing and pool hosting require explicit approval in Inbox.
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
+
 ## [2.0.2] - 2026-11-29
 
 ### Added
