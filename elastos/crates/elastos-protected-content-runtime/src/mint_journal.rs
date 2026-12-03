@@ -1481,15 +1481,9 @@ impl RuntimeMintIntent {
             .canonical_bytes()
             .map_err(|_| RuntimeMintJournalError::InvalidSelection)?;
         let mut node_keys = std::collections::BTreeSet::new();
-        let mut operators = std::collections::BTreeSet::new();
-        let mut domains = std::collections::BTreeSet::new();
         let mut roots = std::collections::BTreeSet::new();
         for node in &self.nodes {
-            if !node_keys.insert(node.node_public_key)
-                || !operators.insert(node.operator_id)
-                || !domains.insert(node.failure_domain_id)
-                || !roots.insert(node.owner_state_root)
-            {
+            if !node_keys.insert(node.node_public_key) || !roots.insert(node.owner_state_root) {
                 return Err(RuntimeMintJournalError::InvalidSelection);
             }
         }
@@ -1957,15 +1951,9 @@ impl RuntimeMintDraft {
             return Err(RuntimeMintJournalError::InvalidSelection);
         }
         let mut node_keys = std::collections::BTreeSet::new();
-        let mut operators = std::collections::BTreeSet::new();
-        let mut domains = std::collections::BTreeSet::new();
         let mut roots = std::collections::BTreeSet::new();
         for node in &nodes {
-            if !node_keys.insert(node.node_public_key)
-                || !operators.insert(node.operator_id)
-                || !domains.insert(node.failure_domain_id)
-                || !roots.insert(node.owner_state_root)
-            {
+            if !node_keys.insert(node.node_public_key) || !roots.insert(node.owner_state_root) {
                 return Err(RuntimeMintJournalError::InvalidSelection);
             }
         }
@@ -6270,6 +6258,37 @@ mod tests {
             nodes(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn mint_intent_allows_shared_operator_and_failure_domain() {
+        let (init_segment, clear_segments, mime_type, codecs) = test_media::media_components(0x41);
+        let mut shared_labels = nodes();
+        shared_labels[2] = RuntimeMintNodeBinding::new(
+            shared_labels[2].node_public_key(),
+            shared_labels[0].operator_id(),
+            shared_labels[0].failure_domain_id(),
+            shared_labels[2].owner_state_root(),
+        )
+        .unwrap();
+        assert!(RuntimeMintIntent::new(
+            "person:local:runtime-mint-intent-shared-labels",
+            "localhost://Users/test/Documents/protected-clear-media",
+            "plain_localhost_root",
+            "wallet-account-1",
+            "0x1111111111111111111111111111111111111111",
+            digest(0x53),
+            mime_type,
+            codecs,
+            &init_segment,
+            &clear_segments,
+            content_access_id(0x52),
+            CustodyPoolIdentityV1::new(digest(0x35), 512).unwrap(),
+            CustodyEpochIdentityV1::new(digest(0x33), 512).unwrap(),
+            CustodyCommitteeAuthorizationIdentityV1::new(digest(0x36), 512).unwrap(),
+            shared_labels,
+        )
+        .is_ok());
     }
 
     fn receipt(node: &RuntimeMintNodeBinding, seed: u8) -> RuntimeMintNodeReceipt {

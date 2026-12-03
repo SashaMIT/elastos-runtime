@@ -2826,7 +2826,7 @@ fn rule_results(members: &[SlotMember]) -> Vec<CheckResult> {
 
     let same_run_by = sharing(members, |member| Some(member.run_by()));
     let shared_run_by = same_run_by.first().map(|member| member.run_by());
-    results.push(named_failure(
+    results.push(named_advice(
         "run_by",
         &same_run_by,
         |member| member.descriptor.failure_domain.clone(),
@@ -2839,7 +2839,7 @@ fn rule_results(members: &[SlotMember]) -> Vec<CheckResult> {
     let shared_location = same_location
         .first()
         .map(|member| member.descriptor.failure_domain.clone());
-    results.push(named_failure(
+    results.push(named_advice(
         "location",
         &same_location,
         SlotMember::run_by,
@@ -2939,6 +2939,25 @@ fn named_failure(
         result: outcome(breaking.is_empty()),
         names: breaking.iter().map(|member| name(member)).collect(),
         detail: if breaking.is_empty() { None } else { detail },
+    }
+}
+
+/// Passes when nobody shares the label, else advises without blocking setup.
+fn named_advice(
+    id: &'static str,
+    sharing: &[&SlotMember],
+    name: impl Fn(&SlotMember) -> String,
+    detail: Option<String>,
+) -> CheckResult {
+    CheckResult {
+        id,
+        result: if sharing.is_empty() {
+            CheckOutcome::Pass
+        } else {
+            CheckOutcome::Advice
+        },
+        names: sharing.iter().map(|member| name(member)).collect(),
+        detail: if sharing.is_empty() { None } else { detail },
     }
 }
 
@@ -3343,7 +3362,7 @@ pub(crate) mod tests {
         assert_eq!(ids(&results), RULE_IDS);
 
         let location = result(&results, "location");
-        assert_eq!(location.result, CheckOutcome::Fail);
+        assert_eq!(location.result, CheckOutcome::Advice);
         assert_eq!(location.names, ["Alice", "Bob"]);
         assert_eq!(location.detail.as_deref(), Some("Lisbon"));
 
@@ -3376,7 +3395,7 @@ pub(crate) mod tests {
         assert_eq!(members.result, CheckOutcome::Fail);
         assert_eq!(members.names.len(), 2);
         let run_by = result(&results, "run_by");
-        assert_eq!(run_by.result, CheckOutcome::Fail);
+        assert_eq!(run_by.result, CheckOutcome::Advice);
         assert_eq!(run_by.names, ["Lisbon", "Oslo"]);
         assert_eq!(run_by.detail.as_deref(), Some("Alice"));
         let copies = result(&results, "copies");
@@ -3586,24 +3605,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn install_refuses_failed_checks_and_writes_nothing() {
+    async fn install_allows_shared_advisory_labels_and_preserves_them() {
         let dir = safe_ancestor_tempdir();
         let data_dir = data_dir(&dir);
         let cards = [
-            remote(&labelled_card("Alice", "Lisbon", STORAGE)),
-            remote(&labelled_card("Bob", "Lisbon", STORAGE)),
-            remote(&labelled_card("Carol", "Kyiv", STORAGE)),
+            remote(&labelled_card("Anders", "Panama", STORAGE)),
+            remote(&labelled_card("Anders", "Panama", STORAGE)),
+            remote(&labelled_card("Anders", "Panama", STORAGE)),
         ];
         let error = install(&data_dir, &cards, 365).await.unwrap_err();
         assert_eq!(refusal(&error).code(), "no_signing_key");
 
         create_signing_key(&data_dir).unwrap();
-        let error = install(&data_dir, &cards, 365).await.unwrap_err();
-        let refused = refusal(&error);
-        assert_eq!(refused.code(), "checks_failed");
-        assert_eq!(refused.detail(), Some("location"));
-        assert!(!runtime_custody_composition_config_path(&data_dir).exists());
-        assert!(!crate::operator_control::operator_control_path(&data_dir).exists());
+        install(&data_dir, &cards, 365).await.unwrap();
+        assert!(runtime_custody_composition_config_path(&data_dir).exists());
+        let record = load_members_record(&data_dir).unwrap().unwrap();
+        assert!(record
+            .members
+            .iter()
+            .all(|member| member.run_by == "Anders" && member.location == "Panama"));
     }
 
     #[tokio::test]

@@ -412,13 +412,9 @@ impl<'a> RuntimeMintCoordinator<'a> {
             return Err(RuntimeMintCoordinatorError::ProviderSelection);
         }
         let mut keys = BTreeSet::new();
-        let mut operators = BTreeSet::new();
-        let mut domains = BTreeSet::new();
         let mut roots = BTreeSet::new();
         for node in &selected {
             if !keys.insert(node.binding.node_public_key())
-                || !operators.insert(node.binding.operator_id())
-                || !domains.insert(node.binding.failure_domain_id())
                 || !roots.insert(node.binding.owner_state_root())
             {
                 return Err(RuntimeMintCoordinatorError::ProviderSelection);
@@ -1392,33 +1388,51 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_operator_or_failure_domain_is_rejected() {
+    fn duplicate_operator_and_failure_domain_are_allowed() {
         let mut nodes = vec![binding(1), binding(2), binding(3)];
         nodes[2] = RuntimeMintNodeBinding::new(
             node_public_key(3),
             binding(1).operator_id(),
-            binding(3).failure_domain_id(),
+            binding(1).failure_domain_id(),
             binding(3).owner_state_root(),
         )
         .unwrap();
         let envelope = envelope();
         let (init_segment, encrypted_segments, mime_type, codecs) = media_components();
-        assert_eq!(
-            RuntimeMintDraft::new(
-                &init_segment,
-                &encrypted_segments,
-                mime_type,
-                codecs,
-                content_access_id(0x41),
-                envelope.key_envelope_identity().unwrap(),
-                RightsPolicyIdentityV1::new(digest(0x44), 384).unwrap(),
-                envelope.manifest().content_key_commitment(),
-                envelope.manifest().threshold(),
-                nodes,
+        let draft = RuntimeMintDraft::new(
+            &init_segment,
+            &encrypted_segments,
+            mime_type,
+            codecs,
+            content_access_id(0x41),
+            envelope.key_envelope_identity().unwrap(),
+            RightsPolicyIdentityV1::new(digest(0x44), 384).unwrap(),
+            envelope.manifest().content_key_commitment(),
+            envelope.manifest().threshold(),
+            nodes.clone(),
+        )
+        .unwrap();
+        let temp = tempdir().unwrap();
+        let journal_root = owner_only_journal_root(&temp);
+        let providers = [1u8, 2, 3].map(|seed| {
+            FakeMintCustody::new(
+                node_public_key(seed),
+                false,
+                journal_root.clone(),
+                draft.mint_id(),
             )
-            .unwrap_err(),
-            RuntimeMintJournalError::InvalidSelection
-        );
+        });
+        assert!(RuntimeMintCoordinator::new(
+            RuntimeMintJournal::new(journal_root),
+            runtime_issuer(),
+            sign_statement,
+            nodes
+                .into_iter()
+                .zip(&providers)
+                .map(|(binding, provider)| RuntimeMintSelectedNode::new(binding, provider))
+                .collect(),
+        )
+        .is_ok());
     }
 
     #[tokio::test]

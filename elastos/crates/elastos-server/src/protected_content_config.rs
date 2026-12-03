@@ -1354,16 +1354,6 @@ pub(crate) fn distinct_custody_node_descriptors(
             .map(|d| d.custody_public_key.as_bytes().to_vec()),
         "node custody public keys",
     )?;
-    require_distinct(
-        descriptors.iter().map(|d| d.operator.clone().into_bytes()),
-        "operator labels",
-    )?;
-    require_distinct(
-        descriptors
-            .iter()
-            .map(|d| d.failure_domain.clone().into_bytes()),
-        "failure-domain labels",
-    )?;
     let local_routes = descriptors
         .iter()
         .filter(|d| matches!(d.transport, RuntimeCustodyRouteTransportConfig::Local))
@@ -2901,7 +2891,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn generate_custody_composition_rejects_duplicate_operator_labels() {
+    async fn generate_custody_composition_allows_duplicate_advisory_labels() {
         let dir = safe_ancestor_tempdir();
         let runtime_data_dir = dir.path().join("runtime/data");
         std::fs::create_dir_all(runtime_data_dir.parent().unwrap()).unwrap();
@@ -2924,14 +2914,45 @@ pub(crate) mod tests {
             [None, Some(test_peer_did(0x51)), Some(test_peer_did(0x52))],
         )
         .await;
-        // Rewrite the third descriptor with the first one's operator label.
+        let read_descriptors = || {
+            descriptors
+                .iter()
+                .map(|path| read_custody_node_descriptor(path).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut duplicate_node_key = read_descriptors();
+        duplicate_node_key[2].node_public_key = duplicate_node_key[1].node_public_key;
+        assert!(distinct_custody_node_descriptors(duplicate_node_key)
+            .err()
+            .expect("duplicate node keys must fail")
+            .to_string()
+            .contains("node public keys"));
+        let mut duplicate_custody_key = read_descriptors();
+        duplicate_custody_key[2].custody_public_key =
+            duplicate_custody_key[1].custody_public_key.clone();
+        assert!(distinct_custody_node_descriptors(duplicate_custody_key)
+            .err()
+            .expect("duplicate custody keys must fail")
+            .to_string()
+            .contains("node custody public keys"));
+        let mut duplicate_peer = read_descriptors();
+        duplicate_peer[2].transport = duplicate_peer[1].transport.clone();
+        assert!(distinct_custody_node_descriptors(duplicate_peer)
+            .err()
+            .expect("duplicate peer DIDs must fail")
+            .to_string()
+            .contains("carrier peer DIDs"));
+        // Rewrite the third descriptor with the first one's advisory labels.
+        let first: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&descriptors[0]).unwrap()).unwrap();
         let mut third: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&descriptors[2]).unwrap()).unwrap();
-        third["operator"] = serde_json::Value::String("operator-0".to_string());
+        third["operator"] = first["operator"].clone();
+        third["failure_domain"] = first["failure_domain"].clone();
         std::fs::write(&descriptors[2], serde_json::to_vec(&third).unwrap()).unwrap();
 
         let mut out = Vec::new();
-        let error = run_protected_content_config_command_with_writer(
+        run_protected_content_config_command_with_writer(
             ProtectedContentConfigCommand::GenerateCustodyComposition {
                 authority_key: authority_key_path,
                 nodes: descriptors,
@@ -2941,9 +2962,8 @@ pub(crate) mod tests {
             &mut out,
         )
         .await
-        .unwrap_err();
-        assert!(error.to_string().contains("distinct"), "{error}");
-        assert!(!runtime_data_dir
+        .unwrap();
+        assert!(runtime_data_dir
             .join("protected-content/custody-composition.json")
             .exists());
     }
