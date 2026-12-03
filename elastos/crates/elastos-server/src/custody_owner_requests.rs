@@ -647,9 +647,7 @@ fn make_room(records: &mut Vec<OwnerRequestRecordV1>) -> anyhow::Result<()> {
     let settled = oldest(&|record| {
         matches!(
             record.state,
-            OwnerRequestState::Declined
-                | OwnerRequestState::Expired
-                | OwnerRequestState::Dismissed
+            OwnerRequestState::Declined | OwnerRequestState::Expired | OwnerRequestState::Dismissed
         )
     });
     let replaced = || {
@@ -911,13 +909,16 @@ pub(crate) fn dismiss_request(
     request_id: &str,
     now: u64,
 ) -> anyhow::Result<NodeRequestOutView> {
+    if request_id.trim().is_empty() {
+        return Err(CustodyRefusal::new("bad_request").into());
+    }
     with_records(data_dir, now, |records| {
         let record = records
             .iter_mut()
             .find(|record| record.request_id == request_id)
-            .ok_or_else(|| anyhow::anyhow!("a sent custody node request disappeared"))?;
+            .ok_or_else(|| CustodyRefusal::new("bad_request"))?;
         if record.state != OwnerRequestState::Approved {
-            return Err(crate::custody_pool_setup::CustodyRefusal::new("bad_request").into());
+            return Err(CustodyRefusal::new("bad_request").into());
         }
         record.state = OwnerRequestState::Dismissed;
         record.card = None;

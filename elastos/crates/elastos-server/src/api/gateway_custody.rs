@@ -929,7 +929,11 @@ async fn send_custody_node_request(
 ) -> anyhow::Result<custody_owner_requests::NodeRequestOutView> {
     let now = now_ts();
     if let Some(request_id) = input.dismiss_request_id.as_deref() {
+        if input.profile_did.is_some() || input.term_days.is_some() {
+            return Err(CustodyRefusal::new("bad_request").into());
+        }
         let _profile = custody_admin_profile(&state.data_dir, context)?;
+        let _write = custody_consent::lock_custody_writes().await;
         return custody_owner_requests::dismiss_request(&state.data_dir, request_id, now);
     }
     let profile_did = input
@@ -1160,8 +1164,11 @@ pub(super) async fn custody_messages_enable(
                     profile.clone(),
                 )
             {
-                let _ =
-                    discovery.wake_registered_sync_if_present(authority.store.as_ref(), &profile, now);
+                let _ = discovery.wake_registered_sync_if_present(
+                    authority.store.as_ref(),
+                    &profile,
+                    now,
+                );
             }
         }
     }
