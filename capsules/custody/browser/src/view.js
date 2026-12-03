@@ -182,6 +182,22 @@ export function createView(state) {
     const servings = arrayValue(summary.serving);
     const servingCount = servings.length;
     if (summary.pool_installed === true) {
+      if (summary.pool_problem) {
+        return { text: "Attention", tone: "pending", servingCount };
+      }
+      const health = state.health;
+      if (health?.status === "down") {
+        return { text: "Down", tone: "danger", servingCount };
+      }
+      if (health?.status === "at_risk") {
+        return { text: "At risk", tone: "pending", servingCount };
+      }
+      const pool = summary.pool && typeof summary.pool === "object" ? summary.pool : null;
+      const term = objectValue(pool?.term);
+      const endMs = Number(term?.end) * 1000;
+      if (endMs > 0 && endMs <= Date.now()) {
+        return { text: "Expired", tone: "danger", servingCount };
+      }
       if (servingCount > 0) {
         const word = servingCount === 1 ? "pool" : "pools";
         return { text: `Serving ${servingCount} ${word}`, tone: "ok", servingCount };
@@ -392,12 +408,13 @@ export function createView(state) {
         const include = homeSlotIndex() < 0
           ? `<button class="cp-btn cp-btn-sm cp-btn-quiet" type="button" data-action="include-open" data-slot="${index}">Include this Home</button>`
           : "";
-        const find = `<button class="cp-btn cp-btn-sm cp-btn-quiet" type="button" data-action="find-open" data-slot="${index}"${state.finder?.busy ? " disabled" : ""}>Find a node</button>`;
+        const find = `<button class="cp-btn cp-btn-sm" type="button" data-action="find-open" data-slot="${index}"${state.finder?.busy ? " disabled" : ""}>Find a node</button>`;
+        const advanced = `<details class="cp-details"><summary>Advanced: paste node address or card</summary><textarea class="cp-paste" aria-label="Node address or node card for node ${index + 1}" placeholder="Node address" spellcheck="false" data-field="card" data-slot="${index}" data-focus="paste-${index}">${escapeHtml(slot.text)}</textarea></details>`;
         return `<div class="cp-slot" data-state="drop" data-slot="${index}">${coord}
-          <p class="cp-slot-line">${escapeHtml(slot.note || "Paste the node's address, or its node card.")}</p>
-          <textarea class="cp-paste" aria-label="Node address or node card for node ${index + 1}" placeholder="Node address" spellcheck="false" data-field="card" data-slot="${index}" data-focus="paste-${index}">${escapeHtml(slot.text)}</textarea>
-          ${slot.error ? `<p class="cp-slot-reason" role="alert">${escapeHtml(slot.error)}</p>` : ""}
-          <div class="cp-slot-actions">${again}<button class="cp-btn cp-btn-sm${again ? " cp-btn-quiet" : ""}" type="button" data-action="choose-file" data-slot="${index}">Choose file</button>${find}${include}</div></div>`;
+          <p class="cp-slot-line">${escapeHtml(slot.note || "Ask a contact in People or use Find a node.")}</p>
+          <div class="cp-slot-actions">${again}${find}${include}<button class="cp-btn cp-btn-sm cp-btn-quiet" type="button" data-action="choose-file" data-slot="${index}">Upload card file</button></div>
+          ${advanced}
+          ${slot.error ? `<p class="cp-slot-reason" role="alert">${escapeHtml(slot.error)}</p>` : ""}</div>`;
       }
     }
   }
@@ -508,6 +525,8 @@ export function createView(state) {
       const filled = slotForContact(state.slots, contact.profileDid, records);
       if (filled && filled !== share) {
         action = chipMarkup(`In node ${filled}`);
+      } else if (contact.request === "approved" && !filled) {
+        action = `<button class="cp-btn cp-btn-sm" type="button" data-action="use-approval" data-profile="${escapeHtml(contact.profileDid)}"${state.finder?.asking ? " disabled" : ""}>Use approval</button><button class="cp-btn cp-btn-sm cp-btn-quiet" type="button" data-action="dismiss-approval" data-profile="${escapeHtml(contact.profileDid)}"${state.finder?.asking ? " disabled" : ""}>Dismiss</button>`;
       } else if (contact.request === "waiting" || contact.request === "approved") {
         const status = requestStatus({ state: contact.request, name });
         action = chipMarkup(status.word, status.tone);
@@ -516,7 +535,9 @@ export function createView(state) {
       }
     } else if (contact.request === "approved") {
       const filled = slotForContact(state.slots, contact.profileDid, records);
-      action = chipMarkup(filled ? `Approved · in node ${filled}` : "Approved", "ok");
+      action = filled
+        ? chipMarkup(`Approved · in node ${filled}`, "ok")
+        : `<button class="cp-btn cp-btn-sm" type="button" data-action="use-approval" data-profile="${escapeHtml(contact.profileDid)}"${state.finder?.asking ? " disabled" : ""}>Use approval</button><button class="cp-btn cp-btn-sm cp-btn-quiet" type="button" data-action="dismiss-approval" data-profile="${escapeHtml(contact.profileDid)}"${state.finder?.asking ? " disabled" : ""}>Dismiss</button>`;
     } else {
       line = FOUND_STATUS_LINES[contact.status] || FOUND_STATUS_LINES.unreachable;
     }
@@ -538,6 +559,10 @@ export function createView(state) {
           rowState = "wait";
           word = "Advice";
         }
+      } else if (result.result === "advice") {
+        rowState = "wait";
+        word = "Advice";
+        why = checkLine(result, threshold);
       } else if (result.id === "members" && partial && result.result !== "pass") {
         rowState = "wait";
         word = `${Math.max(slotCount(threshold) - filled, 0)} to go`;
@@ -564,7 +589,7 @@ export function createView(state) {
       : (failed ? FIX_CHECKS_LINE : "");
     return `${bannerMarkup(banner)}
       ${stepperMarkup("nodes", { blocked: failed > 0, subs: stepSubs(summary) })}
-      <p class="cp-desc cp-lead">Paste the node address each operator sent you, or their node card. One slot can be this Home.</p>
+      <p class="cp-desc cp-lead">Ask contacts in People or use Find a node in each empty slot. One slot can be this Home.</p>
       ${slotsMarkup()}
       <p class="cp-quorum-rule">${escapeHtml(`Any ${threshold.required} of ${total} shares open your content`)}</p>
       ${checks}
@@ -791,7 +816,7 @@ export function createView(state) {
     }).join("");
     return `<section class="cp-card cp-card-raised" aria-labelledby="served-pools-title">
         <h2 class="cp-section-title" id="served-pools-title">Pools this Home serves</h2>
-        <p class="cp-desc">Open the Nodes tab to manage hosting, offers, and stop serving.</p>
+        <p class="cp-desc">Open the Hosting tab to manage hosting, offers, and leaving a hosted pool.</p>
         <div class="cp-list" role="list">${rows}</div>
       </section>`;
   }
@@ -959,8 +984,12 @@ export function createView(state) {
       ? `<p class="cp-help">${escapeHtml(sharesHeldLine(item.sharesHeld))}</p>`
       : "";
     const busy = state.stoppingPool === serving.poolFingerprint ? " disabled" : "";
+    const confirming = state.stopConfirmPool === serving.poolFingerprint;
+  const ownerLabel = serving.ownerName || "this pool owner";
     const stop = serving.poolFingerprint
-      ? `<div><button class="cp-btn cp-btn-sm" type="button" data-action="stop-serving" data-pool="${escapeHtml(serving.poolFingerprint)}"${busy}>Stop serving</button></div>`
+      ? (confirming
+        ? `<div class="cp-stack cp-stop-confirm"><p class="cp-help">Stop hosting <strong>${owner}</strong>'s pool on this Home? This removes this Home from their pool and revokes replica copies. Your own pool is unaffected.</p><div class="cp-slot-actions"><button class="cp-btn cp-btn-sm" type="button" data-action="stop-serving" data-pool="${escapeHtml(serving.poolFingerprint)}"${busy}>Leave hosted pool</button><button class="cp-btn cp-btn-sm cp-btn-quiet" type="button" data-action="stop-serving-cancel" data-pool="${escapeHtml(serving.poolFingerprint)}"${busy}>Cancel</button></div></div>`
+        : `<div><button class="cp-btn cp-btn-sm" type="button" data-action="stop-serving-confirm" data-pool="${escapeHtml(serving.poolFingerprint)}" data-owner="${escapeHtml(ownerLabel)}"${busy}>Leave hosted pool</button></div>`)
       : "";
     // Offered only while no publisher is kept for this pool (S2-A3).
     const publisher = !serving.stopping && item && !item.publisherConfirmed

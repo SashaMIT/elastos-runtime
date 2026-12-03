@@ -391,9 +391,11 @@ test("an empty slot asks for the node's address, and a fetch reads as fetching",
   const state = hostileState({ slots: [{ kind: "empty", text: "", error: "", note: "" }] });
   state.summary.threshold = { required: 1, total: 1 };
   const empty = createView(state).poolsMarkup();
-  assert.match(empty, /Paste the node&#039;s address, or its node card\./);
+  assert.match(empty, /Ask a contact in People or use Find a node\./);
+  assert.match(empty, />Find a node</);
+  assert.match(empty, />Advanced: paste node address or card</);
   assert.match(empty, /placeholder="Node address"/);
-  assert.match(empty, />Choose file</);
+  assert.match(empty, />Upload card file</);
 
   state.slots = [{ kind: "reading", text: "vqaaa", address: "vqaaa", token: 1 }];
   assert.match(createView(state).poolsMarkup(), /Fetching the node card from the node…/);
@@ -612,11 +614,11 @@ test("a served pool whose Stop did not finish shows as stopping, with Stop servi
     failed: false,
   };
   const html = createView(state).hostingMarkup();
-  assert.match(html, /data-tone="pending">Stopping\. Stop serving again to finish\.</);
-  assert.match(html, new RegExp(`data-action="stop-serving" data-pool="${pool}"`));
+  assert.match(html, /data-tone="pending">Stopping\. Leave hosted pool again to finish\.</);
+  assert.match(html, new RegExp(`data-action="stop-serving-confirm" data-pool="${pool}"`));
   assert.doesNotMatch(html, /Restart this Home to serve this pool/);
   assert.doesNotMatch(html, /data-action="confirm-publisher"/);
-  assert.deepEqual(servingStatus({ running: false, needsRestart: false, stopping: true }), { tone: "pending", word: "Stopping. Stop serving again to finish." });
+  assert.deepEqual(servingStatus({ running: false, needsRestart: false, stopping: true }), { tone: "pending", word: "Stopping. Leave hosted pool again to finish." });
 });
 
 test("the Serving card asks for a restart while the running node still needs one", () => {
@@ -736,7 +738,7 @@ test("confirm_publisher_is_offered_only_when_missing", () => {
     );
     assert.equal(html.includes(escapeText(PUBLISHER_NOTE)), offered, String(confirmed));
   }
-  assert.equal(PUBLISHER_NOTE, "Sealed items for this pool are published under your profile.");
+  assert.equal(PUBLISHER_NOTE, "Confirm your admin profile so this Home can publish sealed items for this pool.");
   assert.equal(SERVED_POOL_CONFIRM_PUBLISHER_OPERATION, "custody.served_pool.confirm_publisher");
 });
 
@@ -775,7 +777,7 @@ test("hosting_lists_one_card_per_pool", () => {
   };
   assert.equal(state.servedPools.items.length, 2);
   const html = createView(state).hostingMarkup();
-  assert.equal(html.match(/data-action="stop-serving"/g).length, 2);
+  assert.equal(html.match(/data-action="stop-serving-confirm"/g).length, 2);
   assert.ok(html.includes(`data-pool="${first}"`));
   assert.ok(html.includes(`data-pool="${second}"`));
   assert.match(html, />This Home holds a key share for Iz\.<\/h2>/);
@@ -1156,7 +1158,7 @@ test("errorView words the offer refusals", () => {
 
 /* ---------- Pools: finding nodes among contacts ---------- */
 
-const NEEDS_UPDATE_LINE = "Needs an update: this contact's Home cannot receive custody requests yet.";
+const NEEDS_UPDATE_LINE = "This contact's Home cannot receive custody requests yet. They need Custody messages or a newer ElastOS.";
 const CARD_ANN = "elastos-node-card:v1:annannann";
 
 function nodeRequest(overrides = {}) {
@@ -1272,10 +1274,11 @@ test("a contact that approved reads as approved with its node, never as not offe
   assert.match(html, />Approved · in node 1</);
   assert.doesNotMatch(html, /Not offering custody/);
   assert.doesNotMatch(html, /data-action="find-ask"/);
-  // An approval no slot holds still reads as approved.
+  // An approval no slot holds offers Use approval and Dismiss.
   state.slots[0] = emptySlot();
   const loose = finderOf(createView(state).poolsMarkup());
-  assert.match(loose, />Approved</);
+  assert.match(loose, />Use approval</);
+  assert.match(loose, />Dismiss</);
   assert.doesNotMatch(loose, /in node|Not offering custody/);
   // A contact that stopped offering after a decline still reads as not offering.
   state.finder.contacts = readFoundContacts({ contacts: [
@@ -1302,8 +1305,9 @@ test("a request in flight disables Ask, and a contact with a request shows its s
   assert.match(asking, /data-profile="did:key:gus"[^>]* disabled/);
   const html = finderOf(createView(finderState(contacts)).poolsMarkup());
   assert.match(html, />Waiting for Eve</);
-  assert.match(html, />Approved by Fay</);
-  assert.doesNotMatch(html, /data-profile="did:key:(eve|fay)"/);
+  assert.match(html, />Use approval</);
+  assert.match(html, />Dismiss</);
+  assert.doesNotMatch(html, /data-profile="did:key:eve"/);
   // A decided request can be asked again.
   assert.match(html, /data-profile="did:key:gus"/);
 });
@@ -1329,7 +1333,7 @@ test("a failed find or ask shows its refusal in the finder", () => {
   const failed = finderOf(createView(finderState(null, {
     failed: requestErrorView({ code: "messages_not_enabled" }),
   })).poolsMarkup());
-  assert.match(failed, /Enable custody messages in Nodes first\./);
+  assert.match(failed, /Enable custody messages in Hosting first\./);
   assert.match(failed, /data-action="find-retry"/);
   const ask = finderOf(createView(finderState([], { askError: requestErrorView({ code: "already_requested" }) })).poolsMarkup());
   assert.match(ask, /You already asked this Home\. Wait for its answer\./);
@@ -1341,7 +1345,7 @@ test("every node request refusal has its own line", () => {
     too_many_requests: "Too many open requests. Wait for some answers first.",
     pool_installed: "The pool is already installed.",
     no_signing_key: "Create the pool signing key first.",
-    messages_not_enabled: "Enable custody messages in Nodes first.",
+    messages_not_enabled: "Enable custody messages in Hosting first.",
     not_contact: "This Profile is not one of your contacts.",
     needs_update: NEEDS_UPDATE_LINE,
     bad_term: "Choose a pool term first.",
@@ -1663,7 +1667,7 @@ test("activeBanner picks one banner in the ruled order", () => {
     down: "Buyers cannot open content in this pool until 2 nodes are online.",
     restart: "This Home's node is set up but not started. Restart this Home to start it.",
     unregistered: "Ter is not registered on this Home yet. Releases cannot reach it.",
-    ending: "Pool term ends in 12 days. Renewing comes in a later version.",
+    ending: "Pool term ends in 12 days.",
     atRisk: "Releases work, with no spare. 1 of 3 nodes is not online.",
     healthy: "Any 2 of 3 shares open your content.",
   };
@@ -1746,7 +1750,7 @@ test("activeBanner shows ok only for a fresh healthy answer", () => {
   assert.equal(activeBanner({ ...base, failed: true, unregistered: "Ter" }).line,
     "Ter is not registered on this Home yet. Releases cannot reach it.");
   assert.equal(activeBanner({ ...base, health: atRisk, failed: true, termDaysLeft: 9 }).line,
-    "Pool term ends in 9 days. Renewing comes in a later version.");
+    "Pool term ends in 9 days.");
   assert.equal(activeBanner({ ...base, failed: true, problem: { line: "P", reason: "" } }).line, "P");
 });
 
@@ -2061,8 +2065,8 @@ test("every Copy button carries the full value and a purpose Home accepts", () =
 const HOSTILE = `<img src=x onerror=alert(1)>"><svg onload=1></div>O'Brien`;
 const ESCAPED_IMG = "&lt;img src=x onerror=alert(1)&gt;";
 const ALLOWED_TAGS = new Set([
-  "aside", "b", "button", "code", "dd", "div", "dl", "dt", "h2", "h3", "h4", "input", "label",
-  "li", "ol", "p", "section", "span", "strong", "textarea", "ul",
+  "aside", "b", "button", "code", "dd", "details", "div", "dl", "dt", "h2", "h3", "h4", "input", "label",
+  "li", "ol", "p", "section", "span", "strong", "summary", "textarea", "ul",
 ]);
 
 function assertInert(html, label) {
@@ -2353,7 +2357,7 @@ test("a waiting notice says when this Home's custody messages are off", () => {
   assert.deepEqual(off("pending"), {
     word: "Waiting: custody messages are off on this Home",
     tone: "pending",
-    hint: "Enable custody messages in Nodes first.",
+    hint: "Enable custody messages in Hosting first.",
   });
   // Every other state keeps its words.
   assert.deepEqual(off("delivered"), { word: "Told", tone: "ok" });
@@ -2413,7 +2417,7 @@ test("waiting notices name this Home's custody messages only when the offer read
     { share: 4, recipient_name: "Una", state: "pending" },
   ]);
   const waiting = "Waiting: custody messages are off on this Home";
-  const hint = "Enable custody messages in Nodes first.";
+  const hint = "Enable custody messages in Hosting first.";
   // Not read yet, or on: the usual words.
   for (const view of [null, readOffer({ enabled: false, messages_enabled: true })]) {
     state.offer = { view };
@@ -2568,4 +2572,41 @@ test("summaryBadge returns Loading while summary is null", () => {
     tone: "pending",
     servingCount: 0,
   });
+});
+
+test("summaryBadge does not claim Ready when pool_problem, term or health demand attention", () => {
+  const base = {
+    pool_installed: true,
+    serving: [],
+    threshold: THRESHOLD,
+    pool: { term: { start: 1, end: Math.floor(Date.now() / 1000) + 86_400 * 400 } },
+  };
+  assert.deepEqual(createView({ summary: { ...base, pool_problem: { code: "verify_failed", detail: "x" } }, slots: [], step: "active" }).summaryBadge(), {
+    text: "Attention",
+    tone: "pending",
+    servingCount: 0,
+  });
+  const expired = {
+    ...base,
+    pool: { term: { start: 1, end: Math.floor(Date.now() / 1000) - 1 } },
+  };
+  assert.deepEqual(createView({ summary: expired, slots: [], step: "active" }).summaryBadge(), {
+    text: "Expired",
+    tone: "danger",
+    servingCount: 0,
+  });
+  assert.deepEqual(createView({ summary: base, health: { status: "down", online: 0, required: 2, total: 3, checked_at: 1 }, slots: [], step: "active" }).summaryBadge(), {
+    text: "Down",
+    tone: "danger",
+    servingCount: 0,
+  });
+  assert.deepEqual(createView({ summary: base, health: { status: "at_risk", online: 2, required: 2, total: 3, checked_at: 1 }, slots: [], step: "active" }).summaryBadge(), {
+    text: "At risk",
+    tone: "pending",
+    servingCount: 0,
+  });
+});
+
+test("servedPoolStatusChip knows consent_ended", () => {
+  assert.deepEqual(servedPoolStatusChip("consent_ended"), { tone: "danger", word: "Term ended" });
 });

@@ -62,6 +62,7 @@ pub(crate) enum OwnerRequestState {
     Approved,
     Declined,
     Expired,
+    Dismissed,
 }
 
 /// One request this Home sent, and how its node answered.
@@ -646,7 +647,7 @@ fn make_room(records: &mut Vec<OwnerRequestRecordV1>) -> anyhow::Result<()> {
     let settled = oldest(&|record| {
         matches!(
             record.state,
-            OwnerRequestState::Declined | OwnerRequestState::Expired
+            OwnerRequestState::Declined | OwnerRequestState::Expired | OwnerRequestState::Dismissed
         )
     });
     let replaced = || {
@@ -899,6 +900,32 @@ pub(crate) fn check_install_term(
         }
     }
     Ok(())
+}
+
+/// The owner removed an approved request from the pool UI without using its
+/// card. The tombstone stays so a reload does not put the approval back.
+pub(crate) fn dismiss_request(
+    data_dir: &Path,
+    request_id: &str,
+    now: u64,
+) -> anyhow::Result<NodeRequestOutView> {
+    if request_id.trim().is_empty() {
+        return Err(CustodyRefusal::new("bad_request").into());
+    }
+    with_records(data_dir, now, |records| {
+        let record = records
+            .iter_mut()
+            .find(|record| record.request_id == request_id)
+            .ok_or_else(|| CustodyRefusal::new("bad_request"))?;
+        if record.state != OwnerRequestState::Approved {
+            return Err(CustodyRefusal::new("bad_request").into());
+        }
+        record.state = OwnerRequestState::Dismissed;
+        record.card = None;
+        record.envelope = None;
+        record.decided_at = Some(now);
+        Ok(NodeRequestOutView::of(record))
+    })
 }
 
 /// The sent requests for the Custody app, newest first.

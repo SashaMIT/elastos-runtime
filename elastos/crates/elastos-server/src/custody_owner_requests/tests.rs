@@ -1603,5 +1603,33 @@ fn install_follows_the_nodes_latest_approval() {
     assert_eq!(refusal(&error), "term_changed");
 }
 
+#[test]
+fn dismiss_request_marks_approved_as_dismissed_persists_and_refuses_other_states() {
+    let dir = safe_ancestor_tempdir();
+    let data_dir = dir.path().join("owner");
+    owner_only_dir(&data_dir);
+    let card = labelled_card("Bob", "Oslo", STORAGE);
+    plant_approved(&data_dir, &card, 365);
+    let initial = node_requests_view(&data_dir, NOW + 70).unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].state, OwnerRequestState::Approved);
+    let request_id = initial[0].request_id.clone();
+
+    let dismissed = dismiss_request(&data_dir, &request_id, NOW + 80).unwrap();
+    assert_eq!(dismissed.state, OwnerRequestState::Dismissed);
+    assert!(dismissed.card.is_none());
+
+    let reloaded = node_requests_view(&data_dir, NOW + 90).unwrap();
+    assert_eq!(reloaded.len(), 1);
+    assert_eq!(reloaded[0].state, OwnerRequestState::Dismissed);
+    assert!(reloaded[0].card.is_none());
+
+    let again = dismiss_request(&data_dir, &request_id, NOW + 95).unwrap_err();
+    assert_eq!(refusal(&again), "bad_request");
+
+    let missing = dismiss_request(&data_dir, "missing", NOW + 95).unwrap_err();
+    assert_eq!(refusal(&missing), "bad_request");
+}
+
 // AUDIT-REPRO J5 (red tests, no fix).
 mod audit_j5_owner;

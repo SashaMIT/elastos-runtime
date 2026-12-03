@@ -209,6 +209,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
     finder: null,
     // Requests the owner let go of in a slot; they are not put back.
     releasedRequests: new Set(),
+    stopConfirmPool: "",
     // Slots whose node is being asked again for the current term.
     askingAgain: new Set(),
     // The Hosting offer as Runtime last sent it, and its edited labels.
@@ -454,8 +455,18 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
         return loadOffer();
       case "add-pool":
         return addPool();
+      case "stop-serving-confirm":
+        state.stopConfirmPool = readText(button.dataset.pool);
+        return render();
+      case "stop-serving-cancel":
+        state.stopConfirmPool = "";
+        return render();
       case "stop-serving":
         return stopServing(readText(button.dataset.pool));
+      case "use-approval":
+        return useApproval(readText(button.dataset.profile));
+      case "dismiss-approval":
+        return dismissApproval(readText(button.dataset.profile));
       case "confirm-publisher":
         return confirmPublisher(readText(button.dataset.pool));
       default:
@@ -1516,12 +1527,58 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
 
   // Stop serving one pool: the admin's passkey approves exactly that pool,
   // then Runtime sets its root aside. A press while one runs sends nothing.
+  async function useApproval(profileDid) {
+    const finder = state.finder;
+    const index = finder?.slot;
+    if (index === undefined || state.slots[index]?.kind !== "empty") {
+      return;
+    }
+    const records = readNodeRequests(state.summary?.node_requests);
+    const record = records.find((entry) => entry.profileDid === profileDid && entry.state === "approved" && entry.card);
+    if (!record) {
+      return;
+    }
+    state.releasedRequests.delete(record.requestId);
+    fillApproved(index, record);
+    state.finder = null;
+    slotsChanged();
+    render();
+  }
+
+  async function dismissApproval(profileDid) {
+    const records = readNodeRequests(state.summary?.node_requests);
+    const record = records.find((entry) => entry.profileDid === profileDid && entry.state === "approved");
+    if (!record) {
+      return;
+    }
+    try {
+      const answer = await fetchJson(`${API}/node-requests`, {
+        method: "POST",
+        body: JSON.stringify({ dismiss_request_id: record.requestId }),
+      });
+      if (state.summary) {
+        const rest = arrayValue(state.summary.node_requests).filter((item) => readText(item?.request_id) !== record.requestId);
+        state.summary.node_requests = [answer, ...rest];
+      }
+      state.releasedRequests.add(record.requestId);
+      syncRequestSlots(readNodeRequests(state.summary?.node_requests));
+      slotsChanged();
+      render();
+    } catch (error) {
+      if (state.finder) {
+        state.finder.askError = requestErrorView(error);
+        render();
+      }
+    }
+  }
+
   async function stopServing(pool) {
     if (!pool || state.stoppingPool) {
       return;
     }
     const request = stopServingRequest(pool);
     state.stoppingPool = pool;
+    state.stopConfirmPool = "";
     state.hostingNotice = null;
     render();
     let stepUpToken = "";
