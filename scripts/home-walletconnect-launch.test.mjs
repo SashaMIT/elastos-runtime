@@ -30,6 +30,14 @@ for (const engine of ["chromium", "webkit"]) {
     process.stderr.write(stderr);
   });
 
+  test(`Wallet accepts its first wheel after an earlier pointer move in ${engine}`, windowTestOptions(engine,90000), async () => {
+    const { stdout, stderr } = await promisify(execFile)(process.execPath, ["scripts/home-wallet-connector-launch-headless-smoke.mjs"], {
+      env: {...process.env, HOME_WALLET_CONNECTOR_ENGINE:engine, WALLET_CONNECT_RETURN:"1", WALLET_RETURN_SLOW:"existing-balances", WALLET_RETURN_POINTER_ORDER:"1"}, timeout:85000,
+    });
+    process.stdout.write(stdout);
+    process.stderr.write(stderr);
+  });
+
   test(`Wallet's phone Connect path keeps each connector in front in ${engine}`, windowTestOptions(engine,90000), async () => {
     const { stdout } = await promisify(execFile)(process.execPath, ["scripts/home-wallet-connector-launch-headless-smoke.mjs"], {
       env: {...process.env, HOME_WALLET_CONNECTOR_ENGINE:engine, WALLET_PHONE_OPEN:"1"}, timeout:85000,

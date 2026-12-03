@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 
 const engine = process.env.HOME_WALLET_CONNECTOR_ENGINE || "chromium";
+const pointerOrder = process.env.WALLET_RETURN_POINTER_ORDER === "1";
 const {skip} = windowTestOptions(engine);
 if (skip) console.log(`Home wallet connector launch smoke in ${engine} # SKIP ${skip}`);
 else if (process.env.MARKETPLACE_CONNECT_BEFORE === "1") {
@@ -33,7 +34,7 @@ else if (process.env.WALLET_CONNECT_RETURN === "1") {
   const failures = [];
   const delays = process.env.WALLET_RETURN_SLOW === 'all' ? ['prices','balances','existing-balances'] : [process.env.WALLET_RETURN_SLOW || 'normal'];
   const recoveries = process.env.WALLET_RETURN_RECOVERY === 'all' ? ['summary','approvals'] : [process.env.WALLET_RETURN_RECOVERY || ''];
-  for (const marketFailure of recoveries) for (const slowMarket of delays) for (const width of [1440, 390]) {
+  for (const marketFailure of recoveries) for (const slowMarket of delays) for (const width of pointerOrder ? [390] : [1440, 390]) {
     try {
       await runSmoke({connectReturn:true,width,slowMarket,marketFailure});
     }
@@ -955,15 +956,64 @@ try {
     const observeWheel = process.env.WALLET_RETURN_WHEEL_RECEIPT === '1';
     await wallet.evaluate(observe=>{
       window.walletReturnPointer=null;
-      addEventListener('pointermove',event=>{window.walletReturnPointer={trusted:event.isTrusted,wallet:!!event.target.closest('.wallet-account, .wallet-method-head')};},{once:true});
+      window.walletReturnPointerHandler=event=>{
+        window.walletReturnPointer={trusted:event.isTrusted,
+          wallet:!!event.target.closest('#wallet-methods [data-wallet-open-method="wallet-metamask"]')};
+      };
+      addEventListener('pointermove',window.walletReturnPointerHandler,{passive:true});
       // Receipt runs are separate: the main regression leaves WebKit's async
       // wheel path unobserved, since a wheel listener can change its routing.
       window.walletReturnWheels=[];
       if(observe)addEventListener('wheel',event=>window.walletReturnWheels.push({trusted:event.isTrusted,deltaY:event.deltaY,prevented:event.defaultPrevented}),{passive:true});
     },observeWheel);
+    if (pointerOrder) {
+      const passkeyRows = wallet.locator('[data-wallet-method-id="passkey"] .wallet-method-account');
+      const point = await passkeyRows.evaluateAll(rows=>{
+        for (const [index,row] of rows.entries()) {
+          const rect=row.getBoundingClientRect(),style=getComputedStyle(row);
+          const top=Math.max(0,rect.top+parseFloat(style.borderTopWidth));
+          const bottom=Math.min(innerHeight,rect.bottom-parseFloat(style.borderBottomWidth));
+          if(bottom<=top)continue;
+          const y=(top+bottom)/2;
+          const xs=[rect.left+parseFloat(style.borderLeftWidth)+parseFloat(style.paddingLeft)/2,
+            rect.right-parseFloat(style.borderRightWidth)-parseFloat(style.paddingRight)/2];
+          for(const x of xs) {
+            if(x<=0 || x>=innerWidth || document.elementFromPoint(x,y)!==row)continue;
+            if(row.closest('.wallet-account, .wallet-method-head'))continue;
+            window.walletReturnEarlierPointer=null;
+            window.walletReturnEarlierPointerHandler=event=>{
+              window.walletReturnEarlierPointer={trusted:event.isTrusted,padding:event.target===row};
+            };
+            addEventListener('pointermove',window.walletReturnEarlierPointerHandler,{passive:true});
+            return {index,x:x-rect.left,y:y-rect.top};
+          }
+        }
+        return null;
+      });
+      assert(point,'A visible passkey account padding point precedes the target hover');
+      const bounds=await passkeyRows.nth(point.index).boundingBox();
+      assert(bounds,'The observed passkey account has page coordinates');
+      await page.mouse.move(bounds.x+point.x,bounds.y+point.y);
+      const earlier=await wallet.evaluate(()=>{
+        removeEventListener('pointermove',window.walletReturnEarlierPointerHandler);
+        delete window.walletReturnEarlierPointerHandler;
+        return {pointer:window.walletReturnEarlierPointer,scroll:document.scrollingElement.scrollTop};
+      });
+      const sameFocus=await windowNode.evaluate(()=>document.activeElement===window.walletReturnFocus);
+      assert(earlier.pointer?.trusted && earlier.pointer.padding && earlier.scroll===before.scroll && sameFocus,
+        'An earlier trusted move reaches passkey padding without scrolling or focusing',{earlier,sameFocus});
+      console.log('[wallet-connect-return] earlier pointer '+JSON.stringify({engine,width,slowMarket,earlier,sameFocus}));
+    }
     await wallet.locator('#wallet-methods [data-wallet-open-method="wallet-metamask"]').hover();
-    assert(await wallet.evaluate(top=>document.scrollingElement.scrollTop===top,before.scroll),
+    const hovered=await wallet.evaluate(top=>{
+      removeEventListener('pointermove',window.walletReturnPointerHandler);
+      delete window.walletReturnPointerHandler;
+      return {sameScroll:document.scrollingElement.scrollTop===top,pointer:window.walletReturnPointer};
+    },before.scroll);
+    assert(hovered.sameScroll,
       'Targeting the visible Wallet card keeps the initial scroll position');
+    assert(hovered.pointer?.trusted && hovered.pointer.wallet,
+      'The final trusted pointer move targets the MetaMask button before the first wheel',hovered);
     await page.mouse.wheel(0,460);
     await wallet.waitForFunction(top=>document.scrollingElement.scrollTop>top,before.scroll,{timeout:3000}).catch(()=>{});
     const after = await wallet.evaluate(()=>({pointer:window.walletReturnPointer,wheels:window.walletReturnWheels,rows:document.querySelectorAll('.wallet-account').length,scroll:document.scrollingElement.scrollTop,metamask:[...document.querySelectorAll('.wallet-account')].some(node=>node.textContent.includes('MetaMask')),sameDocument:window.walletReturnDocument===document}));
