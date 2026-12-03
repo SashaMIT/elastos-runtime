@@ -4066,11 +4066,11 @@ impl ListedItem {
     }
 
     /// The minting Home's signed share statement this item's listing carries.
-    fn mint_share(&self) -> elastos_protected_content_contracts::SignedPoolMintShareV1 {
+    fn mint_share(&self) -> elastos_protected_content_contracts::SignedPoolMintShareAnyV1 {
         use elastos_protected_content_contracts::CanonicalContract as _;
         let package: crate::protected_content_runtime::RuntimePortableListingPackage =
             serde_json::from_slice(&self.listing.files[0].1).unwrap();
-        elastos_protected_content_contracts::SignedPoolMintShareV1::from_canonical_bytes(
+        elastos_protected_content_contracts::SignedPoolMintShareAnyV1::from_canonical_bytes(
             &base64::engine::general_purpose::STANDARD
                 .decode(package.pool_mint_share_b64.unwrap())
                 .unwrap(),
@@ -5901,8 +5901,8 @@ async fn guard_a_listing_whose_statement_differs_from_the_accepted_one_gets_no_c
         "same minter and KID"
     );
     assert_ne!(
-        accepted.mint_share().statement().key_envelope(),
-        other.mint_share().statement().key_envelope()
+        accepted.mint_share().key_envelope(),
+        other.mint_share().key_envelope()
     );
     serve_items(&fixture, &[&accepted, &other]);
     let minter = fixture.minter_home(0xe5, &[&accepted, &other]).await;
@@ -6473,7 +6473,9 @@ async fn a_pool_mint_completes_while_a_member_cannot_record_the_minters_admissio
         selected,
     )
     .unwrap()
-    .with_pool_provisioning(RuntimeMintPoolProvisioning::new(descriptor, kid));
+    .with_pool_provisioning(RuntimeMintPoolProvisioning::new(
+        descriptor, kid, 8453, [0x11; 20],
+    ));
 
     // The member cannot record the admission.
     let blocked =

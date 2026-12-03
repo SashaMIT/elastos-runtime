@@ -13,7 +13,7 @@ use elastos_protected_content_contracts::{
     CustodyNodeProvisioningRecordV1, Digest32, KeyReleaseError, NodePublicKey, NodeSetV1,
     PoolRecipientAttestationStatementV2, RightsDecisionV1, RuntimeCustodyProvisioningIdV1,
     RuntimeIssuerPolicyV1, RuntimeReleaseAuditIdV1, SignedNodeContributionV1,
-    SignedNodeRightsDecisionV1, SignedPoolDescriptorAnyV1, SignedPoolMintShareV1,
+    SignedNodeRightsDecisionV1, SignedPoolDescriptorAnyV1, SignedPoolMintShareAnyV1,
     SignedPoolRecipientAttestationV2, SignedRuntimeCustodyProvisioningV1,
     SignedRuntimeReleaseOperationV2, MAX_SESSION_RECIPIENTS_V2,
     MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1, RIGHTS_CLOCK_SKEW_SECS,
@@ -94,7 +94,7 @@ enum PoolCustodyRequestKindV1 {
 struct PoolProvisionPartsV1 {
     record: CustodyNodeProvisioningRecordV1,
     statement: SignedRuntimeCustodyProvisioningV1,
-    mint_share: SignedPoolMintShareV1,
+    mint_share: SignedPoolMintShareAnyV1,
     descriptor: SignedPoolDescriptorAnyV1,
 }
 
@@ -119,7 +119,7 @@ impl PoolCustodyRequestV1 {
     pub fn new_provision_pool_node_share(
         record: &CustodyNodeProvisioningRecordV1,
         statement: &SignedRuntimeCustodyProvisioningV1,
-        mint_share: &SignedPoolMintShareV1,
+        mint_share: &SignedPoolMintShareAnyV1,
         descriptor: &SignedPoolDescriptorAnyV1,
     ) -> Result<Self, ContractError> {
         let value = Self(PoolCustodyRequestKindV1::ProvisionPoolNodeShare {
@@ -151,7 +151,7 @@ impl PoolCustodyRequestV1 {
         (
             CustodyNodeProvisioningRecordV1,
             SignedRuntimeCustodyProvisioningV1,
-            SignedPoolMintShareV1,
+            SignedPoolMintShareAnyV1,
         ),
         ContractError,
     > {
@@ -293,9 +293,8 @@ impl PoolCustodyRequestV1 {
                     "pool_custody_request.schema",
                 )?;
                 let parts = self.provision_parts()?;
-                let mint_share = parts.mint_share.statement();
-                if mint_share.key_envelope() != parts.record.key_envelope_identity()
-                    || mint_share.pool() != parts.descriptor.pool()
+                if parts.mint_share.key_envelope() != parts.record.key_envelope_identity()
+                    || parts.mint_share.pool() != parts.descriptor.pool()
                 {
                     return Err(ContractError::InvalidField("signed_pool_mint_share"));
                 }
@@ -430,16 +429,18 @@ fn validate_pool_provision_at(
     {
         return Err(invalid("custody_node_provisioning_record"));
     }
-    let statement = parts
+    parts
         .mint_share
         .verify_signature()
         .map_err(|_| invalid("signed_pool_mint_share"))?;
-    if statement.pool() != descriptor.pool() || statement.key_envelope() != key_envelope {
+    if parts.mint_share.pool() != descriptor.pool()
+        || parts.mint_share.key_envelope() != key_envelope
+    {
         return Err(invalid("signed_pool_mint_share"));
     }
     let authenticated = parts
         .statement
-        .verify_for_record(record, statement.minter_runtime_issuer(), now)
+        .verify_for_record(record, parts.mint_share.minter_runtime_issuer(), now)
         .map_err(|_| invalid("signed_runtime_custody_provisioning"))?;
     Ok(ValidatedPoolProvisionV1 {
         selected_node_public_key: expected_local_node_public_key,
@@ -515,7 +516,7 @@ pub struct ValidatedPoolProvisionV1 {
     record: CustodyNodeProvisioningRecordV1,
     signed_runtime_custody_provisioning: SignedRuntimeCustodyProvisioningV1,
     authenticated_runtime_custody_provisioning: AuthenticatedRuntimeCustodyProvisioningV1,
-    signed_pool_mint_share: SignedPoolMintShareV1,
+    signed_pool_mint_share: SignedPoolMintShareAnyV1,
     pool_descriptor: SignedPoolDescriptorAnyV1,
 }
 
@@ -532,7 +533,7 @@ impl ValidatedPoolProvisionV1 {
         &self.signed_runtime_custody_provisioning
     }
 
-    pub fn signed_pool_mint_share(&self) -> &SignedPoolMintShareV1 {
+    pub fn signed_pool_mint_share(&self) -> &SignedPoolMintShareAnyV1 {
         &self.signed_pool_mint_share
     }
 

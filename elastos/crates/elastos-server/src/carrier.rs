@@ -3165,7 +3165,7 @@ struct MemberCopyAsk {
     requester: String,
     listing_pool: elastos_protected_content_contracts::CustodyPoolIdentityV1,
     /// The minting Home's verified share statement, for a pool-minted item.
-    statement: Option<elastos_protected_content_contracts::PoolMintShareStatementV1>,
+    statement: Option<elastos_protected_content_contracts::SignedPoolMintShareAnyV1>,
 }
 
 impl MemberCopyAsk {

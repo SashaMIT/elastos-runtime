@@ -13,11 +13,12 @@ use elastos_protected_content_contracts::{
     validate_custody_epoch_against_pool_at, CanonicalContract, ContentAccessIdV1, ContractError,
     CustodyCommitteeAuthorizationIdentityV1, CustodyEnvelopeV1, CustodyEpochIssuerKeyV1,
     CustodyNodeProvisioningRecordV1, Digest32, NodeCustodyPublicKeyV1, NodePublicKey,
-    PoolMintShareStatementV1, RemoteShareAdmissionV1, RuntimeCustodyProvisioningIdV1,
+    PoolMintShareStatementV2, RemoteShareAdmissionV1, RuntimeCustodyProvisioningIdV1,
     RuntimeCustodyProvisioningStatementV1, RuntimeOperationIssuerKeyV1,
     SignedCustodyCommitteeAuthorizationV1, SignedCustodyEpochV1, SignedCustodyPoolV1,
-    SignedPoolDescriptorAnyV1, SignedPoolMintShareV1, SignedRuntimeCustodyProvisioningV1,
-    MAX_RUNTIME_CUSTODY_PROVISIONING_LIFETIME_SECS, PQ_HYBRID_SEALED_SHARE_MIN_BYTES,
+    SignedPoolDescriptorAnyV1, SignedPoolMintShareAnyV1, SignedPoolMintShareV2,
+    SignedRuntimeCustodyProvisioningV1, MAX_RUNTIME_CUSTODY_PROVISIONING_LIFETIME_SECS,
+    PQ_HYBRID_SEALED_SHARE_MIN_BYTES,
 };
 use elastos_protected_content_provider_contracts::{
     CustodyProviderRequestV1, PoolCustodyRequestV1, RemoteShareProvisionRequestV1,
@@ -333,16 +334,22 @@ pub struct RuntimeMintCoordinator<'a> {
 pub struct RuntimeMintPoolProvisioning {
     descriptor: SignedPoolDescriptorAnyV1,
     content_access_id: ContentAccessIdV1,
+    origin_chain_id: u64,
+    rights_contract: [u8; 20],
 }
 
 impl RuntimeMintPoolProvisioning {
     pub fn new(
         descriptor: SignedPoolDescriptorAnyV1,
         content_access_id: ContentAccessIdV1,
+        origin_chain_id: u64,
+        rights_contract: [u8; 20],
     ) -> Self {
         Self {
             descriptor,
             content_access_id,
+            origin_chain_id,
+            rights_contract,
         }
     }
 
@@ -358,21 +365,25 @@ pub fn sign_pool_mint_share(
     descriptor: &SignedPoolDescriptorAnyV1,
     key_envelope: &elastos_protected_content_contracts::KeyEnvelopeIdentityV1,
     content_access_id: ContentAccessIdV1,
+    origin_chain_id: u64,
+    rights_contract: [u8; 20],
     issuer: RuntimeOperationIssuerKeyV1,
     sign_statement: &(dyn Fn(&[u8]) -> [u8; 64] + Send + Sync),
-) -> Result<SignedPoolMintShareV1, RuntimeMintCoordinatorError> {
-    let statement = PoolMintShareStatementV1::new(
+) -> Result<SignedPoolMintShareAnyV1, RuntimeMintCoordinatorError> {
+    let statement = PoolMintShareStatementV2::new(
         *descriptor.pool(),
         issuer,
         key_envelope.clone(),
         content_access_id,
+        origin_chain_id,
+        rights_contract,
     )?;
     let signature = sign_statement(
         &statement
             .canonical_bytes()
             .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?,
     );
-    Ok(SignedPoolMintShareV1::new(statement, signature.to_vec())?)
+    Ok(SignedPoolMintShareV2::new(statement, signature.to_vec())?.into())
 }
 
 impl fmt::Debug for RuntimeMintCoordinator<'_> {
@@ -612,6 +623,8 @@ impl RuntimeMintCoordinator<'_> {
             &pool.descriptor,
             draft.key_envelope(),
             pool.content_access_id,
+            pool.origin_chain_id,
+            pool.rights_contract,
             self.expected_runtime_issuer,
             self.sign_statement.as_ref(),
         )?;
@@ -1587,7 +1600,7 @@ mod tests {
         }
         let bundle = pool_bundle(xwing, NOW);
         let descriptor = pool_descriptor_signed_by(&bundle, 3, NOW, POOL_AUTHORITY_SEED);
-        RuntimeMintPoolProvisioning::new(descriptor.into(), kid)
+        RuntimeMintPoolProvisioning::new(descriptor.into(), kid, 8453, [0x11; 20])
     }
 
     #[tokio::test]
@@ -1629,10 +1642,21 @@ mod tests {
                 statement.statement().runtime_operation_issuer(),
                 runtime_issuer()
             );
+            let decoded = elastos_protected_content_contracts::SignedPoolMintShareAnyV1::from_canonical_bytes(
+                &mint_share.canonical_bytes().unwrap(),
+            )
+            .unwrap();
+            let elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V2(mint_share) =
+                decoded
+            else {
+                panic!("new pool mint share was not V2");
+            };
             let signed = mint_share.verify_signature().unwrap();
             assert_eq!(signed.minter_runtime_issuer(), runtime_issuer());
             assert_eq!(signed.content_access_id(), draft.content_access_id());
             assert_eq!(signed.key_envelope(), draft.key_envelope());
+            assert_eq!(signed.origin_chain_id(), 8453);
+            assert_eq!(signed.rights_contract(), &[0x11; 20]);
         }
         let loaded = RuntimeMintJournal::new(&journal_root)
             .load(draft.mint_id())

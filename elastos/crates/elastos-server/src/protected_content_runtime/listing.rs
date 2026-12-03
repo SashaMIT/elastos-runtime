@@ -842,12 +842,14 @@ impl RuntimePortableListingPackage {
         {
             anyhow::bail!("Runtime custody portable listing is invalid");
         }
+        let sealed_policy = self.sealed_policy()?;
         let pool_minter = verify_pool_mint_share(
             self.pool_mint_share_b64.as_deref(),
             &key_envelope,
             content_access_id,
+            sealed_policy.as_ref(),
         )?;
-        if let Some(policy) = self.sealed_policy()? {
+        if let Some(policy) = sealed_policy {
             anyhow::ensure!(
                 policy.encrypted_content() == content_identity.encrypted_content(),
                 "the sealed policy names different encrypted content",
@@ -940,22 +942,36 @@ pub(super) fn verify_pool_mint_share(
     encoded: Option<&str>,
     key_envelope: &elastos_protected_content_contracts::KeyEnvelopeIdentityV1,
     content_access_id: ContentAccessIdV1,
+    rights_policy: Option<&RightsPolicyBodyV1>,
 ) -> anyhow::Result<Option<RuntimeOperationIssuerKeyV1>> {
     let Some(encoded) = encoded else {
         return Ok(None);
     };
-    let mint_share: elastos_protected_content_contracts::SignedPoolMintShareV1 =
+    let mint_share: elastos_protected_content_contracts::SignedPoolMintShareAnyV1 =
         decode_runtime_portable_contract(encoded, MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize)?;
-    let statement = mint_share
-        .verify_for_item(key_envelope, content_access_id)
-        .map_err(|error| {
-            tracing::debug!(
-                ?error,
-                "a pool-minted listing's share statement does not verify"
-            );
-            anyhow::anyhow!("Runtime custody portable listing is invalid")
-        })?;
-    Ok(Some(statement.minter_runtime_issuer()))
+    let result = match &mint_share {
+        elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V1(_) => {
+            mint_share.verify_for_item(key_envelope, content_access_id)
+        }
+        elastos_protected_content_contracts::SignedPoolMintShareAnyV1::V2(_) => {
+            let policy = rights_policy
+                .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
+            mint_share.verify_for_item_on_origin(
+                key_envelope,
+                content_access_id,
+                policy.chain_id(),
+                *policy.contract_address().as_bytes(),
+            )
+        }
+    };
+    result.map_err(|error| {
+        tracing::debug!(
+            ?error,
+            "a pool-minted listing's share statement does not verify"
+        );
+        anyhow::anyhow!("Runtime custody portable listing is invalid")
+    })?;
+    Ok(Some(mint_share.minter_runtime_issuer()))
 }
 
 fn runtime_portable_listing_cid(uri: &str) -> anyhow::Result<&str> {
@@ -1030,17 +1046,17 @@ pub(crate) fn protected_listing_package(
 /// a listing minted any other way.
 pub(crate) fn listing_pool_mint_share(
     package: &RuntimePortableListingPackage,
-) -> anyhow::Result<Option<elastos_protected_content_contracts::PoolMintShareStatementV1>> {
+) -> anyhow::Result<Option<elastos_protected_content_contracts::SignedPoolMintShareAnyV1>> {
     let decoded = package.decode_and_validate()?;
     let Some(encoded) = package.pool_mint_share_b64.as_deref() else {
         return Ok(None);
     };
-    let mint_share: elastos_protected_content_contracts::SignedPoolMintShareV1 =
+    let mint_share: elastos_protected_content_contracts::SignedPoolMintShareAnyV1 =
         decode_runtime_portable_contract(encoded, MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize)?;
-    let statement = mint_share
+    mint_share
         .verify_for_item(&decoded.key_envelope, decoded.content_access_id)
         .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-    Ok(Some(statement.clone()))
+    Ok(Some(mint_share))
 }
 
 /// MEMBER-COPIES: the custody pool a listing package's key envelope names.

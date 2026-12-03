@@ -328,21 +328,19 @@ impl InactiveCustodyProvider {
                     );
                     refused("provisioning_refused")
                 })?;
-        let statement = mint_share.statement().clone();
         let accepted = AcceptedPoolShare {
             root_dir: root_dir.clone(),
-            minter: statement.minter_runtime_issuer(),
+            minter: mint_share.minter_runtime_issuer(),
         };
+        let minter = mint_share.minter_runtime_issuer();
+        let content_access_id = mint_share.content_access_id();
         Ok((
             move || {
                 elastos_protected_content_custody::NodeLocalShareStoreV1::new(
                     node,
                     custody_provider::node_share_store_dir(&root_dir),
                 )
-                .pool_slot_held(
-                    statement.minter_runtime_issuer(),
-                    statement.content_access_id(),
-                )
+                .pool_slot_held(minter, content_access_id)
                 // An unreadable slot is charged as a new one.
                 .unwrap_or(false)
             },

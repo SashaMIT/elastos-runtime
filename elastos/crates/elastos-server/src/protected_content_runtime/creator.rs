@@ -4417,6 +4417,8 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
             elastos_protected_content_runtime::RuntimeMintPoolProvisioning::new(
                 descriptor.clone(),
                 mint_intent.content_access_id(),
+                policy.body().chain_id(),
+                *policy.body().contract_address().as_bytes(),
             ),
         );
     }
@@ -4443,7 +4445,13 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
         "runtime custody publish: object custody provisioned"
     );
     if let Some(descriptor) = &used_pool {
-        record_runtime_pool_mint(data_dir, &mint_draft, descriptor, &device_key)?;
+        record_runtime_pool_mint(
+            data_dir,
+            &mint_draft,
+            descriptor,
+            policy.body(),
+            &device_key,
+        )?;
     }
     let content_id = runtime_protected_content_id(mint_draft.encrypted_content())?;
     let publisher_profile_did = load_runtime_custody_profile_did(data_dir, &input.principal_id)?;

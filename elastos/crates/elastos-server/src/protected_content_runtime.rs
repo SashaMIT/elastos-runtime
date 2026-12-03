@@ -780,6 +780,7 @@ fn record_runtime_pool_mint(
     data_dir: &Path,
     draft: &RuntimeMintDraft,
     descriptor: &SignedPoolDescriptorAnyV1,
+    rights_policy: &RightsPolicyBodyV1,
     device_key: &elastos_runtime::signature::SigningKey,
 ) -> anyhow::Result<()> {
     if runtime_pool_mint_record(data_dir, draft.mint_id())?.is_some() {
@@ -792,6 +793,8 @@ fn record_runtime_pool_mint(
         descriptor,
         draft.key_envelope(),
         draft.content_access_id(),
+        rights_policy.chain_id(),
+        *rights_policy.contract_address().as_bytes(),
         issuer,
         &move |bytes: &[u8]| sign_key.sign(bytes).to_bytes(),
     )
@@ -1656,12 +1659,26 @@ async fn finish_runtime_custody_remote_mint<
         "remote seal request belongs to a different minter"
     );
     let request_id = intent.request_id();
-    let finish = |record: PersistedRuntimeMint| {
-        record_runtime_pool_mint(data_dir, record.draft(), remote.descriptor(), &device_key)?;
-        Ok(record)
-    };
     if let Some(record) = journal.load_adopted_remote_mint(request_id)? {
-        return finish(record);
+        let policy = resolve_runtime_rights_policy(
+            &registry,
+            record.draft().encrypted_content(),
+            record.draft().content_access_id(),
+            RightsActionV1::View,
+        )
+        .await?;
+        anyhow::ensure!(
+            policy.identity() == record.draft().policy(),
+            "remote mint rights policy changed"
+        );
+        record_runtime_pool_mint(
+            data_dir,
+            record.draft(),
+            remote.descriptor(),
+            policy.body(),
+            &device_key,
+        )?;
+        return Ok(record);
     }
     let source = source()?;
     let transport = PoolRemoteSealTransport(
@@ -1717,7 +1734,14 @@ async fn finish_runtime_custody_remote_mint<
         intent.nodes().to_vec(),
     )?;
     let record = journal.persist_remote_mint(request_id, &draft, &requirement, availability)?;
-    finish(record)
+    record_runtime_pool_mint(
+        data_dir,
+        record.draft(),
+        remote.descriptor(),
+        policy.body(),
+        &device_key,
+    )?;
+    Ok(record)
 }
 
 fn runtime_custody_library_publish_facts(

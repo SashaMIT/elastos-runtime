@@ -2310,7 +2310,7 @@ pub(crate) fn minter_copy_pool(
     data_dir: &Path,
     requester: &str,
     pool: elastos_protected_content_contracts::CustodyPoolIdentityV1,
-    statement: &elastos_protected_content_contracts::PoolMintShareStatementV1,
+    statement: &elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
 ) -> Option<String> {
     let minter = iroh::PublicKey::from_bytes(statement.minter_runtime_issuer().as_bytes()).ok()?;
     if crate::carrier::public_key_to_did(&minter).ok()? != requester {
@@ -2347,7 +2347,7 @@ pub(crate) fn minter_copy_pool(
 fn pool_mint_share_accepted(
     data_dir: &Path,
     entry: &ServedPoolEntryV2,
-    statement: &elastos_protected_content_contracts::PoolMintShareStatementV1,
+    statement: &elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
 ) -> bool {
     pool_mint_share_accepted_at(data_dir, &entry.root_path, statement)
 }
@@ -2356,7 +2356,7 @@ fn pool_mint_share_accepted(
 fn pool_mint_share_accepted_at(
     data_dir: &Path,
     root_path: &str,
-    statement: &elastos_protected_content_contracts::PoolMintShareStatementV1,
+    statement: &elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
 ) -> bool {
     let root = crate::protected_content_runtime::custody_root_dir(data_dir, root_path);
     let Ok(node) = custody_provider::load_node_public_key(&root) else {
@@ -2368,7 +2368,7 @@ fn pool_mint_share_accepted_at(
             custody_provider::node_share_store_dir(&root),
         )
         .accepted_pool_mint_share(statement.minter_runtime_issuer(), statement.content_access_id()),
-        Ok(Some(stored)) if stored.statement() == statement
+        Ok(Some(stored)) if &stored == statement
     )
 }
 

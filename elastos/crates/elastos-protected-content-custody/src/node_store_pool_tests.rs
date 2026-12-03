@@ -12,8 +12,9 @@ use elastos_protected_content_contracts::test_fixtures::{
 };
 use elastos_protected_content_contracts::{
     CanonicalContract, ContentAccessIdV1, CustodyEnvelopeV1, CustodyNodeProvisioningRecordV1,
-    RightsDecisionV1, RuntimeCustodyProvisioningIdV1, RuntimeCustodyProvisioningStatementV1,
-    SignedPoolMintShareV1, SignedRuntimeCustodyProvisioningV1,
+    PoolMintShareStatementV2, RightsDecisionV1, RuntimeCustodyProvisioningIdV1,
+    RuntimeCustodyProvisioningStatementV1, SignedPoolMintShareAnyV1, SignedPoolMintShareV2,
+    SignedRuntimeCustodyProvisioningV1,
 };
 
 use crate::replay_store::DurableReplayClaimStoreV1;
@@ -64,8 +65,30 @@ fn mint_share_of(
     record: &CustodyNodeProvisioningRecordV1,
     kid: ContentAccessIdV1,
     minter: u8,
-) -> SignedPoolMintShareV1 {
-    pool_mint_share(pool_did(), record.key_envelope_identity(), kid, minter)
+) -> SignedPoolMintShareAnyV1 {
+    pool_mint_share(pool_did(), record.key_envelope_identity(), kid, minter).into()
+}
+
+fn mint_share_v2_of(
+    record: &CustodyNodeProvisioningRecordV1,
+    kid: ContentAccessIdV1,
+    chain_id: u64,
+    contract: u8,
+) -> SignedPoolMintShareAnyV1 {
+    let key = signing_key(MINTER);
+    let statement = PoolMintShareStatementV2::new(
+        pool_did(),
+        runtime_issuer(MINTER),
+        record.key_envelope_identity().clone(),
+        kid,
+        chain_id,
+        [contract; 20],
+    )
+    .unwrap();
+    let signature = key.sign(&statement.canonical_bytes().unwrap()).to_bytes();
+    SignedPoolMintShareV2::new(statement, signature.to_vec())
+        .unwrap()
+        .into()
 }
 
 /// The minter's share statement for `record` (the statement has no clock).
@@ -73,7 +96,7 @@ fn share_for(
     record: &CustodyNodeProvisioningRecordV1,
     kid: ContentAccessIdV1,
     _issued_at: u64,
-) -> SignedPoolMintShareV1 {
+) -> SignedPoolMintShareAnyV1 {
     mint_share_of(record, kid, MINTER)
 }
 
@@ -92,7 +115,7 @@ fn provision(
     store: &NodeLocalShareStoreV1,
     record: &CustodyNodeProvisioningRecordV1,
     statement: &SignedRuntimeCustodyProvisioningV1,
-    share: &SignedPoolMintShareV1,
+    share: &SignedPoolMintShareAnyV1,
     now: u64,
 ) -> Result<crate::PoolProvisionedNodeShareV1, crate::NodeShareProvisionErrorV1> {
     store.provision_pool_node_share_classified(
@@ -149,6 +172,41 @@ fn minter_issued_entry_reloads_with_its_own_issuer_and_kid() {
         Some(item_kid(&test))
     );
     assert_eq!(loaded.receipt(), first.provisioned().receipt());
+}
+
+#[test]
+fn v2_entry_releases_only_for_its_bound_rights_origin() {
+    let test = pool_release_test(vec![(9, 1)], 1, 0x43);
+    let record = record(&test.envelope);
+    let kid = item_kid(&test);
+    for (chain_id, contract, accepted) in [
+        (11_155_111, 0x11, true),
+        (8453, 0x11, false),
+        (11_155_111, 0x22, false),
+    ] {
+        let temp = temp_root();
+        let share = mint_share_v2_of(&record, kid, chain_id, contract);
+        provision(
+            &store(temp.path()),
+            &record,
+            &runtime_custody_provisioning(&record, MINTER, 0xf1, NOW),
+            &share,
+            NOW + 1,
+        )
+        .unwrap();
+        let loaded = store(temp.path())
+            .load_node_share(
+                record.key_envelope_identity(),
+                runtime_issuer(OWNER),
+                &pool_node_custody_secret(1),
+            )
+            .unwrap();
+        assert_eq!(
+            claim(&test, loaded.node_share(), &temp).is_ok(),
+            accepted,
+            "chain {chain_id}, contract {contract:#x}"
+        );
+    }
 }
 
 #[test]
