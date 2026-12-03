@@ -1546,11 +1546,17 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
   }
 
   async function dismissApproval(profileDid) {
+    const finder = state.finder;
+    if (!finder || finder.busy || finder.asking) return;
+    const contact = finder.contacts?.find((entry) => entry.profileDid === profileDid);
     const records = readNodeRequests(state.summary?.node_requests);
     const record = records.find((entry) => entry.profileDid === profileDid && entry.state === "approved");
-    if (!record) {
+    if (!contact || !record) {
       return;
     }
+    finder.asking = profileDid;
+    finder.askError = null;
+    render();
     try {
       const answer = await fetchJson(`${API}/node-requests`, {
         method: "POST",
@@ -1560,15 +1566,15 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
         const rest = arrayValue(state.summary.node_requests).filter((item) => readText(item?.request_id) !== record.requestId);
         state.summary.node_requests = [answer, ...rest];
       }
+      contact.request = "dismissed";
       state.releasedRequests.add(record.requestId);
       syncRequestSlots(readNodeRequests(state.summary?.node_requests));
       slotsChanged();
-      render();
     } catch (error) {
-      if (state.finder) {
-        state.finder.askError = requestErrorView(error);
-        render();
-      }
+      finder.askError = requestErrorView(error);
+    } finally {
+      finder.asking = "";
+      if (state.finder === finder) render();
     }
   }
 
