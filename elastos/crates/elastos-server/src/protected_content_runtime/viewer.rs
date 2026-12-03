@@ -3528,16 +3528,12 @@ async fn read_runtime_custody_pool_part(
     };
     record.mark_media_part_read(crate::auth::now_ts())?;
     if persist_runtime_custody_viewer_record(data_dir, principal_id, mint_id, &record).is_err() {
-        let _ = settle_runtime_custody_viewer_cleanup(
-            data_dir,
-            registry,
-            listing,
-            principal_id,
-            mint_id,
-            record,
-        )
-        .await;
-        anyhow::bail!("Runtime custody viewer session is unavailable");
+        // Keep the pool handle active. The persisted cursor still names this
+        // part, and the pool delivery entry caches its clear result. A retry
+        // can therefore return the same bytes and persist the cursor without
+        // spending another server read or release.
+        tracing::warn!("runtime custody viewer: the pool cursor was not persisted");
+        return Err(RuntimeCustodyPoolReadUnavailable::error());
     }
     Ok(response)
 }

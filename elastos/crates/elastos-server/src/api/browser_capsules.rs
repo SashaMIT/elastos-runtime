@@ -386,17 +386,23 @@ fn shell_content_security_policy(
     let viewer_limits = match app {
         "gba-emulator" => Some((
             " 'wasm-unsafe-eval'",
+            "",
             "worker-src 'none'; media-src 'none'".to_string(),
         )),
         // The Player attaches its MediaSource with `srcObject` where the
         // engine accepts one (WebKit); Chromium accepts only a `blob:` URL
         // for it, so `blob:` stays here and nowhere wider.
-        "elacity-player" => Some(("", format!("media-src {home_source} blob:"))),
+        "elacity-player" => Some(("", "", format!("media-src {home_source} blob:"))),
+        "elacity-reader" => Some((
+            " 'sha256-TjveGTlxVFTGeJb7FRPimOCdzEDxa2eVlMln+FIWZoM='",
+            " blob:",
+            "worker-src 'none'; media-src 'none'".to_string(),
+        )),
         _ => None,
     };
-    if let Some((script_eval, media)) = viewer_limits {
+    if let Some((script_extra, img_extra, media)) = viewer_limits {
         return Some(format!(
-            "sandbox allow-scripts allow-forms allow-downloads; default-src {home_source}; script-src 'self'{script_eval} {home_source}; style-src {home_source}; img-src {home_source} data:; connect-src {home_source}; {media}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+            "sandbox allow-scripts allow-forms allow-downloads; default-src {home_source}; script-src 'self'{script_extra} {home_source}; style-src {home_source}; img-src {home_source} data:{img_extra}; connect-src {home_source}; {media}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
         ));
     }
     let (default_source, style_source) = if is_home_host {
@@ -1316,13 +1322,20 @@ mod tests {
     #[tokio::test]
     async fn viewer_documents_keep_their_stricter_policy_on_each_document_route() {
         let data_dir = tempfile::tempdir().unwrap();
-        for (app, script_eval, media) in [
+        for (app, script_extra, img_extra, media) in [
             (
                 "gba-emulator",
                 " 'wasm-unsafe-eval'",
+                "",
                 "worker-src 'none'; media-src 'none'",
             ),
-            ("elacity-player", "", "media-src HOME blob:"),
+            ("elacity-player", "", "", "media-src HOME blob:"),
+            (
+                "elacity-reader",
+                " 'sha256-TjveGTlxVFTGeJb7FRPimOCdzEDxa2eVlMln+FIWZoM='",
+                " blob:",
+                "worker-src 'none'; media-src 'none'",
+            ),
         ] {
             write_test_wasm_browser_capsule(data_dir.path(), app, "Viewer", "viewer");
             fs::write(
@@ -1340,7 +1353,7 @@ mod tests {
                 headers.insert("host", host.parse().unwrap());
                 headers.insert("origin", origin.parse().unwrap());
                 let media = media.replace("HOME", &origin);
-                let expected = format!("sandbox allow-scripts allow-forms allow-downloads; default-src {origin}; script-src 'self'{script_eval} {origin}; style-src {origin}; img-src {origin} data:; connect-src {origin}; {media}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'");
+                let expected = format!("sandbox allow-scripts allow-forms allow-downloads; default-src {origin}; script-src 'self'{script_extra} {origin}; style-src {origin}; img-src {origin} data:{img_extra}; connect-src {origin}; {media}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'");
                 for path in [None, Some("index.html"), Some("details.html")] {
                     let response =
                         serve_browser_capsule_path(data_dir.path(), &headers, app, path).await;
@@ -1349,6 +1362,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reader_policy_hash_matches_the_inline_import_map() {
+        use base64::Engine as _;
+
+        let index = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/elacity-reader/browser/index.html"
+        ));
+        let script = index
+            .split_once("<script type=\"importmap\">")
+            .and_then(|(_, tail)| tail.split_once("</script>"))
+            .map(|(script, _)| script)
+            .expect("reader index has one inline import map");
+        let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(script));
+        assert_eq!(hash, "TjveGTlxVFTGeJb7FRPimOCdzEDxa2eVlMln+FIWZoM=");
+        let csp =
+            shell_content_security_policy(&test_request_headers(), "elacity-reader", true, false)
+                .unwrap();
+        assert!(csp.contains(&format!("'sha256-{hash}'")));
+        assert!(csp.contains("img-src http://localhost:61180 data: blob:"));
+        assert!(csp.contains("worker-src 'none'; media-src 'none'"));
     }
 
     #[test]
