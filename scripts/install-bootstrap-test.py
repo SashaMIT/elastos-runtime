@@ -2722,10 +2722,29 @@ class NativeProcessTests(unittest.TestCase):
 
     def uninstall(self, remove_data):
         (self.data / "components.json").write_bytes(b"{}\n")
-        (self.data / "identity").mkdir()
+        (self.data / "identity").mkdir(exist_ok=True)
         (self.data / "identity/device.key").write_bytes(b"device identity\n")
         return shell('HOME="$1"\nXDG_DATA_HOME="$1/xdg-data"\nuninstall_installation "$1/.local/bin" "$2"\n',
                      self.home, remove_data)
+
+    def test_uninstall_with_install_lock_keeps_runtime_alive(self):
+        lock = self.binary.parent / ".elastos.install.lock"
+        with open(lock, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            before = PROCESSES["process_snapshot"](self.child.pid)
+            result = self.uninstall("false")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("an install or update is running", result.stderr)
+            self.assertNotIn("Stopping", result.stdout)
+            self.assertEqual(PROCESSES["process_snapshot"](self.child.pid), before)
+        journal = self.binary.parent / ".elastos.update-journal.json"
+        journal.write_text("{}")
+        before = PROCESSES["process_snapshot"](self.child.pid)
+        result = self.uninstall("false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("run install.sh again to restore it", result.stderr)
+        self.assertNotIn("Stopping", result.stdout)
+        self.assertEqual(PROCESSES["process_snapshot"](self.child.pid), before)
 
     def test_uninstall_stops_the_recorded_runtime_before_removing_it(self):
         result = self.uninstall("false")

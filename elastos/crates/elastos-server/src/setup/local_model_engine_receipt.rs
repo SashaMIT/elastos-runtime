@@ -295,3 +295,95 @@ pub(super) fn write(
     }
     validate_protection(bundle, &inventory)
 }
+
+/// Removes a protected engine tree. A tombstone rename needs only parent write
+/// permission; the sealed bundle can stay read-only until the tombstone is removed.
+#[cfg(unix)]
+pub(crate) fn remove_protected_tree(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let uid = unsafe { libc::geteuid() };
+    if metadata.uid() != uid {
+        anyhow::bail!("refusing to remove bundle owned by another user");
+    }
+    if metadata.file_type().is_symlink() {
+        fs::remove_file(path)?;
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        if metadata.permissions().mode() & 0o200 == 0 {
+            fs::set_permissions(
+                path,
+                fs::Permissions::from_mode(metadata.permissions().mode() | 0o200),
+            )?;
+        }
+        fs::remove_file(path)?;
+        return Ok(());
+    }
+    if let Err(error) = fs::remove_dir_all(path) {
+        if error.kind() != std::io::ErrorKind::PermissionDenied {
+            return Err(error.into());
+        }
+    } else {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("bundle has no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("bundle has no leaf name"))?;
+    let tombstone = tombstone_path(parent, name);
+    fs::rename(path, &tombstone)?;
+    grant_user_write_tree(&tombstone)?;
+    fs::remove_dir_all(&tombstone)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn remove_protected_tree(path: &Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path)?,
+        Ok(_) => fs::remove_file(path)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tombstone_path(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let stem = name.to_string_lossy();
+    let mut candidate = parent.join(format!("{stem}.removing"));
+    let mut suffix = 0u32;
+    while fs::symlink_metadata(&candidate).is_ok() {
+        suffix += 1;
+        candidate = parent.join(format!("{stem}.removing.{suffix}"));
+    }
+    candidate
+}
+
+#[cfg(unix)]
+fn grant_user_write_tree(root: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            for child in fs::read_dir(&path)? {
+                pending.push(child?.path());
+            }
+        }
+        let mode = meta.permissions().mode();
+        if meta.uid() == unsafe { libc::geteuid() } && mode & 0o200 == 0 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o200))?;
+        }
+    }
+    Ok(())
+}

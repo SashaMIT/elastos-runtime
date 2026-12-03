@@ -1384,6 +1384,22 @@ def data_root(home, data_dir):
     return True
 
 
+def refuse_active_install_or_update(install_dir):
+    if not install_dir.is_dir():
+        return
+    lock = install_dir / ".elastos.install.lock"
+    descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+    except BlockingIOError:
+        raise OSError("an install or update is running; retry after it finishes")
+    finally:
+        os.close(descriptor)
+    if lstat(install_dir / ".elastos.update-journal.json") is not None:
+        raise OSError("an install or update was interrupted; run install.sh again to restore it")
+
+
 def release_entries(data_dir):
     entries = []
     for name in RELEASE_FILES:
@@ -1409,6 +1425,7 @@ def uninstall(home, mode, install_dir, data_dir, remove_data):
         raise OSError(f"{binary} is a directory, not the Runtime")
     has_data = data_root(home, data_dir)
     entries = release_entries(data_dir) if has_data else []
+    refuse_active_install_or_update(install_dir)
     if mode == "check":
         return
     lock = install_dir / ".elastos.install.lock"

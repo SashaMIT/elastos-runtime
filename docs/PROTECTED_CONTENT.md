@@ -1498,10 +1498,12 @@ the resulting composition end to end.
 
 ## Remaining work
 
-Protected content is an opt-in configuration. A fresh Home leaves out the
-protected-content providers, Creator, Custody, Elacity Player and Elacity
-Reader; each stays published for `elastos setup --with <name>`. Home shows
-their surfaces only after `elastos config set protected_content true`.
+Release `2.1.0` installs protected-content providers, Creator, Custody,
+Elacity Player and Elacity Reader through the managed Home profile in
+`components.json`. Runtime still treats protected content as a product
+setting: Home shows Creator, Custody, Player and Reader surfaces only after
+`elastos config set protected_content true`. Custody entry points stay
+hidden on normal consumer Homes until operator or pool policy enables them.
 [#388](https://github.com/elastos/elastos-runtime/issues/388) owns the ordered
 installed proof and acceptance. The source interfaces described here do not
 replace that gate.

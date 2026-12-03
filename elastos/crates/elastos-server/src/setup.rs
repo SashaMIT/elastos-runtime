@@ -24,7 +24,7 @@ mod browser_vm_image;
 pub(crate) use browser_vm_image::start_background_verification as start_browser_image_verification;
 pub(crate) use browser_vm_image::verified_seed_identity as verified_browser_vm_seed_identity;
 #[cfg(unix)]
-mod local_model_engine_receipt;
+pub(crate) mod local_model_engine_receipt;
 mod progress;
 
 const DEFAULT_SETUP_PROFILE: &str = "home";
@@ -396,6 +396,7 @@ pub async fn run_with_data_dir(
         media_tools_dir.as_deref(),
         signed_setup.is_some(),
         admission,
+        FirstPartyCarrierContext::Setup,
     )
     .await?;
     if prerequisites_only {
@@ -3525,6 +3526,7 @@ async fn prepare_selected_component_prerequisites(
     supplied_tools: Option<&Path>,
     signed_release: bool,
     admission: &crate::capsule_record::Admission,
+    carrier_context: FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
     use crate::protected_content_runtime::{
         prepare_runtime_media_provider_prerequisite, runtime_media_import_differs, MediaToolsTrust,
@@ -3580,7 +3582,7 @@ async fn prepare_selected_component_prerequisites(
             );
             let row = admission.row(name, info)?;
             line.track(async {
-                download_component(data_dir, &row, &dest, FirstPartyCarrierContext::Setup).await?;
+                download_component(data_dir, &row, &dest, carrier_context).await?;
                 write_cache_metadata(manifest, Some(info), platform, name, &dest)
             })
             .await?;
@@ -3596,7 +3598,7 @@ async fn prepare_selected_component_prerequisites(
             let archive = fetch_first_party_component_via_carrier(
                 data_dir,
                 &admission.row(name, info)?,
-                FirstPartyCarrierContext::Setup,
+                carrier_context,
             )
             .await?;
             MediaToolsTrust::SignedRelease(signed_media_tool_digests(&archive, "media-tools")?)
@@ -3911,7 +3913,7 @@ pub(crate) async fn refresh_installed_components_for_update_in_context(
     let old_manifest: ComponentsManifest = serde_json::from_slice(old_bytes)?;
     // An operator or bootstrap-only installation has no Home to complete.
     let home = crate::api::browser_capsules::installed_home_document(data_dir).is_some();
-    refresh_support(
+    let refreshed = refresh_support(
         data_dir,
         &old_manifest,
         &new_manifest,
@@ -3920,7 +3922,28 @@ pub(crate) async fn refresh_installed_components_for_update_in_context(
         records,
         carrier_context,
     )
-    .await
+    .await?;
+    if home
+        && new_manifest.profiles.get("home").is_some_and(|profile| {
+            profile
+                .components
+                .iter()
+                .any(|name| name == "media-provider")
+        })
+    {
+        prepare_selected_component_prerequisites(
+            data_dir,
+            &new_manifest,
+            platform,
+            &[String::from("media-provider")],
+            None,
+            true,
+            &records.next,
+            carrier_context,
+        )
+        .await?;
+    }
+    Ok(refreshed)
 }
 
 /// Every release row a plan fetches has a matching signed capsule record. Checked
@@ -5010,13 +5033,7 @@ fn remove_replacement_leftovers(
 }
 
 fn remove_path(path: &Path) -> anyhow::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path)?,
-        Ok(_) => fs::remove_file(path)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
+    local_model_engine_receipt::remove_protected_tree(path)
 }
 
 /// Moves `staged` to `dest` in one step: a rename when `dest` is absent, else an
@@ -5507,6 +5524,7 @@ pub(crate) mod tests {
             None,
             false,
             &crate::capsule_record::Admission::unsigned_home(temp.path(), &manifest).unwrap(),
+            FirstPartyCarrierContext::Setup,
         )
         .await
         .unwrap();
@@ -5655,6 +5673,7 @@ pub(crate) mod tests {
             None,
             false,
             &crate::capsule_record::Admission::unsigned_home(&data, &manifest).unwrap(),
+            FirstPartyCarrierContext::Setup,
         )
         .await
         .unwrap_err();
@@ -5680,6 +5699,7 @@ pub(crate) mod tests {
             None,
             false,
             &crate::capsule_record::Admission::unsigned_home(&existing, &manifest).unwrap(),
+            FirstPartyCarrierContext::Setup,
         )
         .await
         .unwrap_err();
@@ -5703,6 +5723,7 @@ pub(crate) mod tests {
             None,
             false,
             &crate::capsule_record::Admission::unsigned_home(&existing, &manifest).unwrap(),
+            FirstPartyCarrierContext::Setup,
         )
         .await
         .is_err());
@@ -5763,6 +5784,7 @@ pub(crate) mod tests {
             None,
             false,
             &crate::capsule_record::Admission::unsigned_home(&data, &manifest).unwrap(),
+            FirstPartyCarrierContext::Setup,
         )
         .await
         .unwrap_err();
@@ -5871,6 +5893,7 @@ pub(crate) mod tests {
             None,
             false,
             &crate::capsule_record::Admission::unsigned_home(&data, &manifest).unwrap(),
+            FirstPartyCarrierContext::Setup,
         )
         .await
         .unwrap_err();
@@ -6082,44 +6105,46 @@ pub(crate) mod tests {
                 }
             }
         }
-        // Hidden in 0.8.0: a fresh Home does not install them (no ffmpeg
-        // download either); each stays installable with `setup --with`.
-        let hidden = [
-            "services",
-            "content-block-graph-provider",
+        // Protected content apps and providers ship in the managed Home profile
+        // for 2.1.0; Custody stays opt-in via --with, and media-tools stay a
+        // managed prerequisite of media-provider.
+        let shipped = [
             "elacity-player",
+            "elacity-reader",
             "protected-content-protect-provider",
             "protected-content-decrypt-provider",
             "media-provider",
-            "media-tools",
             "creator",
-            "custody",
-            "elacity-reader",
         ];
-        for name in hidden {
+        for name in shipped {
             assert!(
-                !selected.iter().any(|component| component == name),
-                "home must not install {name}"
-            );
-        }
-        let with = hidden.map(str::to_string);
-        let on_request = resolve_components(&manifest, None, &with, &[]).unwrap();
-        assert_eq!(on_request, hidden);
-        // Chain/wallet development providers stay out of Home and remain
-        // reachable only as an explicit developer `--with`.
-        let developer_providers = ["custody-provider"];
-        for provider in developer_providers {
-            assert!(
-                !manifest.profiles["home"]
+                manifest.profiles["home"]
                     .components
                     .iter()
-                    .any(|component| component == provider),
-                "home must not install {provider}"
+                    .any(|component| component == name),
+                "home profile must list {name}"
+            );
+            assert!(
+                selected.iter().any(|component| component == name),
+                "home must install {name}"
             );
         }
-        let with = developer_providers.map(str::to_string);
-        let developer = resolve_components(&manifest, None, &with, &[]).unwrap();
-        assert_eq!(developer, developer_providers);
+        let still_opt_in = [
+            "services",
+            "content-block-graph-provider",
+            "custody",
+            "custody-provider",
+            "media-tools",
+        ];
+        for name in still_opt_in {
+            assert!(
+                !selected.iter().any(|component| component == name),
+                "home must not install {name} by default"
+            );
+        }
+        let with = still_opt_in.map(str::to_string);
+        let on_request = resolve_components(&manifest, None, &with, &[]).unwrap();
+        assert_eq!(on_request, still_opt_in);
         // Protected content replaced the provisional DRM providers; none of
         // them may be installed or remain resolvable.
         let retired_providers = [
@@ -6403,14 +6428,13 @@ pub(crate) mod tests {
             components["external"]["elacity-player"]["install_path"],
             "capsules/elacity-player"
         );
-        // Protected content ships after 0.8.0: the Player installs only with `--with`.
         assert!(
-            !components["profiles"]["home"]["components"]
+            components["profiles"]["home"]["components"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|value| value == "elacity-player"),
-            "home must not install the Elacity Player capsule in 0.8.0"
+            "home must install the Elacity Player capsule in 2.1.0"
         );
     }
 
@@ -6466,14 +6490,13 @@ pub(crate) mod tests {
             components["external"]["elacity-reader"]["install_path"],
             "capsules/elacity-reader"
         );
-        // Protected content ships after 0.8.0: the Reader installs only with `--with`.
         assert!(
-            !components["profiles"]["home"]["components"]
+            components["profiles"]["home"]["components"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|value| value == "elacity-reader"),
-            "home must not install the Elacity Reader capsule in 0.8.0"
+            "home must install the Elacity Reader capsule in 2.1.0"
         );
     }
 
@@ -6503,14 +6526,13 @@ pub(crate) mod tests {
             components["external"]["creator"]["install_path"],
             "capsules/creator"
         );
-        // Protected content ships after 0.8.0: Creator installs only with `--with`.
         assert!(
-            !components["profiles"]["home"]["components"]
+            components["profiles"]["home"]["components"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|value| value == "creator"),
-            "home must not install the Creator capsule in 0.8.0"
+            "home must install the Creator capsule in 2.1.0"
         );
     }
 
@@ -6540,14 +6562,13 @@ pub(crate) mod tests {
             components["external"]["custody"]["install_path"],
             "capsules/custody"
         );
-        // Protected content ships after 0.8.0: Custody installs only with `--with`.
         assert!(
             !components["profiles"]["home"]["components"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|value| value == "custody"),
-            "home must not install the Custody capsule in 0.8.0"
+            "home must not install the Custody capsule by default; Custody uses --with"
         );
     }
 
@@ -7159,6 +7180,85 @@ pub(crate) mod tests {
             InstallState::Stale(_)
         ));
         fs::set_permissions(&bundle, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_engine_tree_replaces_and_uninstalls_without_leftovers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (manifest, data, bundle) = unix_engine_identity_fixture(tmp.path());
+        let platform = detect_platform();
+        let component = &manifest.external["llama-server"];
+        let info = resolve_platform_info(component, &platform).unwrap();
+        local_model_engine_receipt::write(
+            &bundle,
+            "fixture-v1",
+            &platform,
+            info.checksum.as_deref().unwrap(),
+            "llama-server",
+        )
+        .unwrap();
+        let replacement = tmp.path().join("replacement");
+        fs::create_dir_all(&replacement).unwrap();
+        fs::write(
+            replacement.join("llama-server"),
+            b"replacement llama-server\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            replacement.join("llama-server"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::set_permissions(&bundle, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(
+            bundle.join("llama-server"),
+            fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        fs::set_permissions(
+            bundle.join(".elastos-engine.json"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        atomic_copy_dir(&replacement, &bundle).expect("sealed bundle must replace");
+        write_cache_metadata(&manifest, Some(info), &platform, "llama-server", &bundle)
+            .expect("replacement bundle must re-seal cleanly");
+        local_model_engine_receipt::verify(
+            &bundle,
+            "fixture-v1",
+            &platform,
+            info.checksum.as_deref().unwrap(),
+            "llama-server",
+        )
+        .expect("receipt must stay valid after replacement");
+        assert_eq!(
+            fs::read(bundle.join("llama-server")).unwrap(),
+            b"replacement llama-server\n"
+        );
+        let parent = bundle.parent().unwrap();
+        assert!(
+            !parent
+                .read_dir()
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .any(|name| name.to_string_lossy().contains(".removing")),
+            "replacement must not leave tombstones"
+        );
+        local_model_engine_receipt::remove_protected_tree(&bundle)
+            .expect("sealed bundle must uninstall");
+        assert!(!bundle.exists());
+        assert!(
+            !parent
+                .read_dir()
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .any(|name| name.to_string_lossy().contains(".removing")),
+            "uninstall must not leave tombstones"
+        );
+        restore_engine_tree_for_cleanup(&data);
     }
 
     #[test]
@@ -10329,6 +10429,139 @@ pub(crate) mod tests {
         );
         assert!(!data_dir.join("bin/optional-tool").exists());
         assert!(!data_dir.join("bin/other-platform").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_refresh_prepares_media_tools_when_home_requires_media_provider() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let package = temp.path().join("package/media-tools/bin");
+        fs::create_dir_all(&package).unwrap();
+        for name in ["ffmpeg", "ffprobe"] {
+            fs::write(package.join(name), name).unwrap();
+            fs::set_permissions(package.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let platform = detect_platform();
+        let archive = temp.path().join("media-tools.tar.gz");
+        assert!(std::process::Command::new("tar")
+            .args([
+                "-czf",
+                archive.to_str().unwrap(),
+                "-C",
+                temp.path().join("package").to_str().unwrap(),
+                "media-tools",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let archive_bytes = fs::read(&archive).unwrap();
+        let checksum = format!("sha256:{:x}", sha2::Sha256::digest(&archive_bytes));
+        let provider = temp.path().join("media-provider");
+        fs::write(&provider, b"media-provider").unwrap();
+        let shell_source = temp.path().join("shell");
+        fs::write(&shell_source, b"shell").unwrap();
+        let component = |name: &str, platform: &str, source: &Path| {
+            serde_json::json!({"platforms": {platform: {
+                "strategy": "local-copy",
+                "source": source,
+                "install_path": format!("bin/{name}")
+            }}})
+        };
+        let old_manifest = serde_json::json!({
+            "external": {
+                "shell": component("shell", &platform, &shell_source),
+                "media-tools": {
+                    "install_path": "tools/media-tools",
+                    "platforms": {platform.clone(): {
+                        "release_path": format!("media-tools-{platform}.tar.gz"),
+                        "extract_path": "media-tools",
+                        "checksum": checksum
+                    }}
+                }
+            },
+            "capsules": {},
+            "profiles": {"home": {"components": ["shell"]}}
+        });
+        let new_manifest = serde_json::json!({
+            "external": {
+                "home": {"install_path": "capsules/home", "platforms": {}},
+                "shell": component("shell", &platform, &shell_source),
+                "media-provider": {
+                    "install_path": "bin/media-provider",
+                    "platforms": {platform.clone(): {
+                        "strategy": "local-copy",
+                        "source": provider,
+                        "install_path": "bin/media-provider"
+                    }}
+                },
+                "media-tools": {
+                    "install_path": "tools/media-tools",
+                    "platforms": {platform.clone(): {
+                        "release_path": format!("media-tools-{platform}.tar.gz"),
+                        "extract_path": "media-tools",
+                        "checksum": checksum
+                    }}
+                }
+            },
+            "capsules": {},
+            "profiles": {"home": {"components": ["shell", "media-provider"]}}
+        });
+        let (old_bytes, new_bytes) = (
+            serde_json::to_vec(&old_manifest).unwrap(),
+            serde_json::to_vec(&new_manifest).unwrap(),
+        );
+        fs::create_dir_all(data_dir.join("tools")).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(data_dir.join("tools"), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(data_dir.join("components.json"), &new_bytes).unwrap();
+        let home = data_dir.join("capsules/home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            home.join("capsule.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.capsule/v1", "name": "home", "version": "0.1.0",
+                "description": "Home fixture", "author": "fixture",
+                "role": "app", "type": "data", "entrypoint": "index.html"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(home.join("index.html"), b"Home").unwrap();
+        let manifest: ComponentsManifest = serde_json::from_slice(&new_bytes).unwrap();
+        let info = resolve_platform_info(&manifest.external["media-tools"], &platform).unwrap();
+        let admission =
+            crate::capsule_record::Admission::unsigned_home(&data_dir, &manifest).unwrap();
+        let dest = data_dir.join("tools/media-tools");
+        extract_from_tarball(
+            &archive_bytes,
+            &dest,
+            &admission.row("media-tools", info).unwrap(),
+        )
+        .unwrap();
+        write_cache_metadata(&manifest, Some(info), &platform, "media-tools", &dest).unwrap();
+        let records = crate::capsule_record::UpdateRecords::default();
+        refresh_installed_components_for_update(
+            &data_dir,
+            Some(&old_bytes),
+            &new_bytes,
+            &platform,
+            &records,
+        )
+        .await
+        .unwrap();
+        assert!(data_dir.join("bin/media-provider").is_file());
+        for name in ["ffmpeg", "ffprobe"] {
+            let path = data_dir
+                .join("protected-content/media-provider/tools")
+                .join(name);
+            assert_eq!(fs::read(path).unwrap(), name.as_bytes(), "{name}");
+        }
     }
 
     #[test]

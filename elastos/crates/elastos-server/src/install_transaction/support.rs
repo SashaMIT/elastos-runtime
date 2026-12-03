@@ -159,7 +159,7 @@ pub(super) fn copy_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
         }
     } else if meta.is_dir() {
         fs::DirBuilder::new()
-            .mode(meta.mode() & 0o777)
+            .mode((meta.mode() & 0o777) | 0o700)
             .create(dest)?;
         for child in fs::read_dir(source)? {
             let child = child?;
@@ -195,13 +195,7 @@ pub(super) fn copy_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
 }
 
 fn remove(path: &Path) -> anyhow::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path)?,
-        Ok(_) => fs::remove_file(path)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
+    crate::setup::local_model_engine_receipt::remove_protected_tree(path)
 }
 
 pub(super) fn prepare(tx: &InstallTransaction, paths: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
@@ -568,4 +562,42 @@ pub(super) fn cleanup(tx: &InstallTransaction, journal: &Journal) -> anyhow::Res
     validate_scratch(tx, journal)?;
     remove(&tx.data_dir.join(SCRATCH))?;
     sync_directory(&tx.data_dir)
+}
+
+#[cfg(all(test, unix))]
+mod sealed_copy_tests {
+    use super::*;
+
+    #[test]
+    fn copy_tree_and_remove_handle_sealed_0500_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("sealed");
+        let nested = src.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("weights.bin"), b"payload").unwrap();
+        fs::set_permissions(
+            nested.join("weights.bin"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let dest = tmp.path().join("copied");
+        copy_tree(&src, &dest).expect("copy_tree must copy 0o500 dir trees");
+        assert_eq!(fs::read(dest.join("sub/weights.bin")).unwrap(), b"payload");
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+        assert_eq!(
+            fs::metadata(dest.join("sub")).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+
+        remove(&src).expect("remove must clean sealed source");
+        remove(&dest).expect("remove must clean sealed copy");
+        assert!(!src.exists());
+        assert!(!dest.exists());
+    }
 }

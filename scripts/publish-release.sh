@@ -63,6 +63,9 @@ DEFAULT_CAPSULES=(
     chat-room
     assistant
     model-provider
+    creator
+    elacity-player
+    elacity-reader
 )
 CAPSULES=("${DEFAULT_CAPSULES[@]}")
 REQUIRED_SUPPORTED_CAPSULES=(
@@ -95,6 +98,9 @@ REQUIRED_SUPPORTED_CAPSULES=(
     chat-room
     assistant
     model-provider
+    creator
+    elacity-player
+    elacity-reader
 )
 SUPPORT_BINARY_ASSETS=(
     shell
