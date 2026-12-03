@@ -21,7 +21,10 @@ pub(crate) use creator_finality_watcher::*;
     unused_imports,
     reason = "the Full Recovery Bundle owner consumes this export when its owned file is in scope"
 )]
-pub(crate) use creator_recovery_escrow::export_creator_recovery_wraps_for_principal;
+pub(crate) use creator_recovery_escrow::{
+    export_creator_recovery_wraps_for_principal, load_creator_recovery_wrap,
+    prepare_creator_recovery_wraps_from_bundle, restore_prepared_creator_recovery_wraps,
+};
 pub(crate) use unfinished_mint::*;
 
 use std::collections::{BTreeMap, HashMap};

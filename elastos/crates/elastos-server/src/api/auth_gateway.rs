@@ -2425,6 +2425,10 @@ async fn full_recovery_bundle_import_inner(
     )?;
     crate::auth::require_person_recovery_kit(&data_kit)?;
     crate::auth::verify_recovery_kit_material(&data_kit)?;
+    let creator_recovery_wraps =
+        crate::protected_content_runtime::prepare_creator_recovery_wraps_from_bundle(
+            &bundle, &data_kit,
+        )?;
     let bundle_sha256 = full_recovery_bundle_semantic_digest(&bundle)?;
     let bundle_id = bundle
         .get("bundle_id")
@@ -2588,6 +2592,10 @@ async fn full_recovery_bundle_import_inner(
         },
     )
     .await?;
+    crate::protected_content_runtime::restore_prepared_creator_recovery_wraps(
+        &state.data_dir,
+        creator_recovery_wraps,
+    )?;
     let restored_proof_binding_id = context
         .proof_binding_id
         .clone()
@@ -5629,24 +5637,31 @@ mod tests {
                 crate::auth::now_ts(),
             )
             .map_err(|error| ProviderError::Provider(error.to_string()))?;
-            if !matches!(
-                &request.operation,
-                WalletProviderOperationV2::ExportManagedRecoverySet {}
-            ) {
-                return Err(ProviderError::Provider(
-                    "expected managed recovery-set export".into(),
-                ));
-            }
+            let data = match &request.operation {
+                WalletProviderOperationV2::ExportManagedRecoverySet {} => json!({
+                    "schema": "elastos.wallet.managed-recovery-set/v1",
+                    "keys": [],
+                }),
+                WalletProviderOperationV2::ImportManagedRecoverySet { recovery_set }
+                    if recovery_set.keys.is_empty() =>
+                {
+                    json!({
+                        "imported": true,
+                        "account_count": 0,
+                        "accounts": [],
+                    })
+                }
+                _ => {
+                    return Err(ProviderError::Provider(
+                        "expected empty managed recovery-set operation".into(),
+                    ))
+                }
+            };
             Ok(json!({
                 "status": "ok",
                 "data": WalletProviderResponseV2::for_request(
                     &request,
-                    WalletResultV2::Ok {
-                        data: json!({
-                            "schema": "elastos.wallet.managed-recovery-set/v1",
-                            "keys": [],
-                        }),
-                    },
+                    WalletResultV2::Ok { data },
                 ),
             }))
         }
@@ -5798,6 +5813,204 @@ mod tests {
             assert!(!canonical
                 .windows(plaintext_marker.len())
                 .any(|window| window == plaintext_marker.as_bytes()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_recovery_import_restores_creator_recovery_wrap_for_loader() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let source = tempfile::tempdir().unwrap();
+        let owner = passkey_add_account(
+            source.path(),
+            "creator-recovery-round-trip-source",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let (mint_id, expected_wrap) = seed_creator_recovery_sidecar_for_export(
+            source.path(),
+            &owner.principal_id,
+            &owner.localhost_root,
+        );
+        let source_registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+        source_registry
+            .register_sub_provider("wallet", Arc::new(EmptyRecoveryWalletProvider))
+            .await
+            .unwrap();
+        let mut source_state = test_gateway_state(source.path());
+        source_state.provider_registry = Some(source_registry);
+        let export_intent = json!({
+            "principal_id": owner.principal_id.clone(),
+            "localhost_root": owner.localhost_root.clone(),
+            "label": "Creator recovery round trip",
+            "download_password": null,
+        });
+        let export_step_up = super::super::gateway::issue_passkey_step_up_token_for_test(
+            source.path(),
+            &owner.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.export",
+            &export_intent,
+        )
+        .unwrap();
+        let bundle = full_recovery_bundle_export_inner(
+            &source_state,
+            &home_token_headers(&owner.system_token),
+            FullRecoveryBundleExportRequest {
+                profile_display_name: None,
+                schema: FULL_RECOVERY_BUNDLE_EXPORT_REQUEST_SCHEMA.to_string(),
+                principal_id: owner.principal_id.clone(),
+                localhost_root: owner.localhost_root.clone(),
+                label: Some("Creator recovery round trip".to_string()),
+                step_up_token: export_step_up,
+                download_password: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let destination = tempfile::tempdir().unwrap();
+        let admin = passkey_add_account(
+            destination.path(),
+            "creator-recovery-round-trip-destination",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let destination_registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+        destination_registry
+            .register_sub_provider("wallet", Arc::new(EmptyRecoveryWalletProvider))
+            .await
+            .unwrap();
+        let mut destination_state = test_gateway_state(destination.path());
+        destination_state.provider_registry = Some(destination_registry);
+        let request = FullRecoveryBundleImportRequest {
+            schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
+            principal_id: admin.principal_id,
+            localhost_root: admin.localhost_root,
+            bundle: Some(bundle),
+            package: None,
+            password: None,
+            reassign_to_current_principal: true,
+            did_recovery_proof: None,
+        };
+        let body = full_recovery_import_body(&request);
+        let intent = full_recovery_bundle_import_intent(&body);
+        let step_up = super::super::gateway::issue_passkey_step_up_token_for_test(
+            destination.path(),
+            &admin.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.import",
+            &intent,
+        )
+        .unwrap();
+        let mut headers = full_recovery_import_headers(&admin.system_token);
+        headers.insert("x-elastos-step-up-token", step_up.parse().unwrap());
+        let response = full_recovery_bundle_import(
+            State(destination_state),
+            headers,
+            axum::body::Bytes::from(body),
+        )
+        .await;
+        let status = response.status();
+        let response_body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&response_body)
+        );
+
+        assert_eq!(
+            crate::protected_content_runtime::load_creator_recovery_wrap(
+                destination.path(),
+                mint_id,
+            )
+            .unwrap(),
+            Some(expected_wrap)
+        );
+        let root = destination
+            .path()
+            .join("protected-content/creator-recovery-wraps");
+        let path = root.join(format!("{}.bin", hex::encode(mint_id.as_bytes())));
+        assert_eq!(
+            std::fs::metadata(root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creator_recovery_wrap_import_is_optional_and_rejects_bad_entries_before_write() {
+        let source = tempfile::tempdir().unwrap();
+        let principal_id = "person:creator-recovery-import-validation";
+        let localhost_root = crate::auth::principal_localhost_root(principal_id);
+        let (mint_id, expected_wrap) =
+            seed_creator_recovery_sidecar_for_export(source.path(), principal_id, &localhost_root);
+        let protection = crate::auth::load_principal_root_protection(
+            source.path(),
+            principal_id,
+            &localhost_root,
+        )
+        .unwrap()
+        .unwrap();
+        let kit = crate::auth::recovery_kit_from_archive(
+            source.path(),
+            protection.protectors[0].archive.as_ref().unwrap(),
+        )
+        .unwrap();
+        let canonical = expected_wrap.canonical_bytes().unwrap();
+        let valid_entry = json!({
+            "mint_id": hex::encode(mint_id.as_bytes()),
+            "canonical_creator_recovery_wrap": URL_SAFE_NO_PAD.encode(canonical),
+        });
+
+        let destination = tempfile::tempdir().unwrap();
+        let absent = json!({"schema": FULL_RECOVERY_BUNDLE_SCHEMA});
+        let prepared =
+            crate::protected_content_runtime::prepare_creator_recovery_wraps_from_bundle(
+                &absent, &kit,
+            )
+            .unwrap();
+        crate::protected_content_runtime::restore_prepared_creator_recovery_wraps(
+            destination.path(),
+            prepared,
+        )
+        .unwrap();
+        assert!(!destination
+            .path()
+            .join("protected-content/creator-recovery-wraps")
+            .exists());
+
+        for bad_entry in [
+            json!({
+                "mint_id": "../creator-recovery-wraps/escape.bin",
+                "canonical_creator_recovery_wrap": valid_entry["canonical_creator_recovery_wrap"],
+            }),
+            json!({
+                "mint_id": valid_entry["mint_id"],
+                "canonical_creator_recovery_wrap": "A".repeat(32 * 1024),
+            }),
+            json!({
+                "mint_id": valid_entry["mint_id"],
+                "canonical_creator_recovery_wrap": "not-base64!",
+            }),
+        ] {
+            let bundle = json!({"creator_recovery_wraps": [bad_entry]});
+            assert!(
+                crate::protected_content_runtime::prepare_creator_recovery_wraps_from_bundle(
+                    &bundle, &kit,
+                )
+                .is_err()
+            );
+            assert!(!destination
+                .path()
+                .join("protected-content/creator-recovery-wraps")
+                .exists());
         }
     }
 

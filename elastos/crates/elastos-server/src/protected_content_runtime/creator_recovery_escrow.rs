@@ -4,12 +4,18 @@ use super::*;
 
 use base64::Engine as _;
 use elastos_protected_content_contracts::{CreatorRecoveryWrapV1, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES};
-use elastos_runtime::auth::PrincipalRootProtectorKind;
+use elastos_runtime::auth::{PrincipalRootProtectorKind, RecoveryKitV1};
+use std::collections::BTreeMap;
 use std::io::Read as _;
 
 const CREATOR_RECOVERY_WRAP_ROOT: &str = "protected-content/creator-recovery-wraps";
 const CREATOR_RECOVERY_WRAP_LOCK_FILE: &str = ".lock";
 const MAX_CREATOR_RECOVERY_WRAP_BYTES: usize = 16 * 1024;
+const MAX_CREATOR_RECOVERY_WRAP_COUNT: usize = 4_096;
+
+pub(crate) struct PreparedCreatorRecoveryWraps {
+    entries: BTreeMap<Digest32, Vec<u8>>,
+}
 
 /// One principal's Recovery Kit-derived creator recovery authority. Its data
 /// key stays in a zeroizing guard so this module can prove that a provider wrap
@@ -232,6 +238,15 @@ fn decode_creator_recovery_wrap(bytes: &[u8]) -> anyhow::Result<CreatorRecoveryW
     Ok(wrap)
 }
 
+pub(crate) fn load_creator_recovery_wrap(
+    data_dir: &Path,
+    mint_id: Digest32,
+) -> anyhow::Result<Option<CreatorRecoveryWrapV1>> {
+    read_creator_recovery_wrap_bytes(&creator_recovery_wrap_path(data_dir, mint_id))?
+        .map(|bytes| decode_creator_recovery_wrap(&bytes))
+        .transpose()
+}
+
 fn mint_id_from_sidecar_name(name: &std::ffi::OsStr) -> anyhow::Result<Option<Digest32>> {
     let Some(name) = name.to_str() else {
         anyhow::bail!("Runtime custody creator recovery sidecar name is invalid");
@@ -261,6 +276,132 @@ fn creator_recovery_bundle_entry(mint_id: Digest32, canonical_wrap: &[u8]) -> se
         "canonical_creator_recovery_wrap":
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(canonical_wrap),
     })
+}
+
+pub(crate) fn prepare_creator_recovery_wraps_from_bundle(
+    bundle: &serde_json::Value,
+    kit: &RecoveryKitV1,
+) -> anyhow::Result<PreparedCreatorRecoveryWraps> {
+    let Some(value) = bundle.get("creator_recovery_wraps") else {
+        return Ok(PreparedCreatorRecoveryWraps {
+            entries: BTreeMap::new(),
+        });
+    };
+    let entries = value.as_array().ok_or_else(|| {
+        anyhow::anyhow!("full recovery bundle creator_recovery_wraps must be an array")
+    })?;
+    if entries.len() > MAX_CREATOR_RECOVERY_WRAP_COUNT {
+        anyhow::bail!("full recovery bundle has too many creator recovery wraps");
+    }
+
+    crate::auth::verify_recovery_kit_material(kit)?;
+    let data_key = zeroize::Zeroizing::new(crate::auth::recovery_kit_data_key(kit)?);
+    let expected_public_key =
+        elastos_protected_content_custody::derive_creator_recovery_public_key(
+            &data_key,
+            &kit.principal_id,
+            &kit.localhost_root,
+        )
+        .map_err(|_| anyhow::anyhow!("full recovery bundle creator recovery key is invalid"))?;
+    let mut prepared = BTreeMap::new();
+    for entry in entries {
+        let object = entry.as_object().ok_or_else(|| {
+            anyhow::anyhow!("full recovery bundle creator recovery wrap entry is invalid")
+        })?;
+        if object.len() != 2
+            || !object.contains_key("mint_id")
+            || !object.contains_key("canonical_creator_recovery_wrap")
+        {
+            anyhow::bail!("full recovery bundle creator recovery wrap entry is invalid");
+        }
+        let mint_id = object
+            .get("mint_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                anyhow::anyhow!("full recovery bundle creator recovery mint id is invalid")
+            })?;
+        if mint_id.len() != 64
+            || mint_id
+                .bytes()
+                .any(|byte| !byte.is_ascii_digit() && !(b'a'..=b'f').contains(&byte))
+        {
+            anyhow::bail!("full recovery bundle creator recovery mint id is invalid");
+        }
+        let mint_id = Digest32::new(hex::decode(mint_id)?.try_into().map_err(|_| {
+            anyhow::anyhow!("full recovery bundle creator recovery mint id is invalid")
+        })?);
+        let encoded = object
+            .get("canonical_creator_recovery_wrap")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                anyhow::anyhow!("full recovery bundle creator recovery wrap is invalid")
+            })?;
+        if encoded.len() > MAX_CREATOR_RECOVERY_WRAP_BYTES.div_ceil(3) * 4 {
+            anyhow::bail!("full recovery bundle creator recovery wrap is too large");
+        }
+        let canonical = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| {
+                anyhow::anyhow!("full recovery bundle creator recovery wrap is invalid")
+            })?;
+        if canonical.len() > MAX_CREATOR_RECOVERY_WRAP_BYTES {
+            anyhow::bail!("full recovery bundle creator recovery wrap is too large");
+        }
+        let wrap = decode_creator_recovery_wrap(&canonical).map_err(|_| {
+            anyhow::anyhow!("full recovery bundle creator recovery wrap is invalid")
+        })?;
+        if wrap.creator_recovery_public_key() != &expected_public_key {
+            anyhow::bail!("full recovery bundle creator recovery wrap key is invalid");
+        }
+        elastos_protected_content_custody::verify_creator_backup_cek(
+            &wrap,
+            wrap.envelope_commitment(),
+            &data_key,
+            &kit.principal_id,
+            &kit.localhost_root,
+        )
+        .map_err(|_| anyhow::anyhow!("full recovery bundle creator recovery wrap is invalid"))?;
+        if prepared.insert(mint_id, canonical).is_some() {
+            anyhow::bail!("full recovery bundle repeats a creator recovery mint id");
+        }
+    }
+    Ok(PreparedCreatorRecoveryWraps { entries: prepared })
+}
+
+pub(crate) fn restore_prepared_creator_recovery_wraps(
+    data_dir: &Path,
+    prepared: PreparedCreatorRecoveryWraps,
+) -> anyhow::Result<()> {
+    if prepared.entries.is_empty() {
+        return Ok(());
+    }
+    let root = creator_recovery_wrap_root(data_dir);
+    #[cfg(unix)]
+    ensure_owner_only_runtime_storage_parent(&root)?;
+    #[cfg(not(unix))]
+    fs::create_dir_all(&root)?;
+    let _lock = ExclusiveFileLock::acquire(&root.join(CREATOR_RECOVERY_WRAP_LOCK_FILE))?;
+
+    for (mint_id, bytes) in &prepared.entries {
+        if let Some(existing) =
+            read_creator_recovery_wrap_bytes(&creator_recovery_wrap_path(data_dir, *mint_id))?
+        {
+            if existing != *bytes {
+                anyhow::bail!("creator recovery wrap conflicts with an existing mint");
+            }
+        }
+    }
+    for (mint_id, bytes) in prepared.entries {
+        let path = creator_recovery_wrap_path(data_dir, mint_id);
+        if read_creator_recovery_wrap_bytes(&path)?.is_none() {
+            write_owner_only_bytes(&path, &bytes)?;
+        }
+        let expected = decode_creator_recovery_wrap(&bytes)?;
+        if load_creator_recovery_wrap(data_dir, mint_id)?.as_ref() != Some(&expected) {
+            anyhow::bail!("creator recovery wrap restore is unavailable");
+        }
+    }
+    Ok(())
 }
 
 /// Returns the encrypted creator sidecars owned by `principal_id` for the
