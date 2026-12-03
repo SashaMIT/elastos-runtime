@@ -2929,7 +2929,7 @@ pub(crate) mod tests {
             .contains("node public keys"));
         let mut duplicate_custody_key = read_descriptors();
         duplicate_custody_key[2].custody_public_key =
-            duplicate_custody_key[1].custody_public_key.clone();
+            duplicate_custody_key[1].custody_public_key;
         assert!(distinct_custody_node_descriptors(duplicate_custody_key)
             .err()
             .expect("duplicate custody keys must fail")
