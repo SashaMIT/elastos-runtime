@@ -328,6 +328,36 @@ test("Remove on a this-Home slot whose node is gone only clears the slot", async
   }
 });
 
+test("Dismiss updates the open finder after Runtime saves the decision", async () => {
+  const approved = record({ state: "approved", card: ANN_CARD, term_days: 182 });
+  const saved = deferred();
+  const app = boot({
+    "GET /api/apps/custody/summary": () => ok(summary({ node_requests: [approved] })),
+    "POST /api/apps/custody/nodes/find": () => ok({ contacts: [{
+      profile_did: approved.recipient_profile_did, name: "Ann", status: "offering", request: "approved",
+    }] }),
+    "POST /api/apps/custody/node-requests": () => saved.promise,
+  });
+  try {
+    await settle();
+    app.click("go", { step: "nodes" });
+    app.click("find-open", { slot: "0" });
+    await settle();
+    assert.match(app.markup(), /Use approval/);
+    app.click("dismiss-approval", { profile: approved.recipient_profile_did });
+    app.click("dismiss-approval", { profile: approved.recipient_profile_did });
+    await settle();
+    const writes = app.calls.filter(({ path }) => path.endsWith("/node-requests"));
+    assert.deepEqual(writes.map(({ body }) => body), [{ dismiss_request_id: approved.request_id }]);
+    saved.resolve(ok({ ...approved, state: "dismissed", card: null }));
+    await settle();
+    assert.doesNotMatch(app.markup(), /Use approval|data-action="dismiss-approval"/);
+    assert.match(app.markup(), /Ask to be a node/);
+  } finally {
+    app.restore();
+  }
+});
+
 test("a node asked again binds its new request even when its slot was removed meanwhile", async () => {
   const asked = deferred();
   const approved = record({ state: "approved", card: ANN_CARD });
