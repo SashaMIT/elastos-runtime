@@ -497,7 +497,9 @@ test("stop_serving_asks_for_passkey", async () => {
     await settle();
     app.click("section", { section: "nodes" });
     await settle();
-    assert.match(app.hostingMarkup(), new RegExp(`data-action="stop-serving" data-pool="${pool}"`));
+    assert.match(app.hostingMarkup(), new RegExp(`data-action="stop-serving-confirm" data-pool="${pool}"`));
+    app.click("stop-serving-confirm", { pool });
+    await settle();
     app.click("stop-serving", { pool });
     await settle();
     assert.deepEqual(app.stepUps, [{ operation: "custody.served_pool.remove", request: { pool } }]);
@@ -507,7 +509,7 @@ test("stop_serving_asks_for_passkey", async () => {
     );
     const html = app.hostingMarkup();
     assert.match(html, /This Home no longer serves that pool\./);
-    assert.doesNotMatch(html, /data-action="stop-serving"/);
+    assert.doesNotMatch(html, /data-action="stop-serving-confirm"/);
   } finally {
     app.restore();
   }
