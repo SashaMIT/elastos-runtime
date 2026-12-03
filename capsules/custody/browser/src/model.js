@@ -59,7 +59,7 @@ const NODE_REQUEST_REFUSAL_LINES = Object.freeze({
   too_many_requests: "Too many open requests. Wait for some answers first.",
   pool_installed: "The pool is already installed.",
   no_signing_key: KEY_MISSING_LINE,
-  messages_not_enabled: "Enable custody messages in Nodes first.",
+  messages_not_enabled: "Enable custody messages in Hosting first.",
   not_contact: "This Profile is not one of your contacts.",
   needs_update: NEEDS_UPDATE_LINE,
   bad_term: "Choose a pool term first.",

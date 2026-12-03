@@ -2273,9 +2273,9 @@ pub(crate) fn served_pool_status(
     now: u64,
 ) -> ServedPoolStatus {
     match term_end {
+        Some(end) if end <= now => ServedPoolStatus::ConsentEnded,
         _ if !loaded => ServedPoolStatus::NeedsRestart,
         None => ServedPoolStatus::WaitingForPool,
-        Some(end) if end <= now => ServedPoolStatus::ConsentEnded,
         Some(end) if end.saturating_sub(now) < CONSENT_ENDING_SECS => {
             ServedPoolStatus::ConsentEnding
         }
@@ -5700,6 +5700,10 @@ pub(crate) mod tests {
         );
         assert_eq!(
             served_pool_status(true, Some(now), now),
+            ServedPoolStatus::ConsentEnded
+        );
+        assert_eq!(
+            served_pool_status(false, Some(now), now),
             ServedPoolStatus::ConsentEnded
         );
         assert_eq!(

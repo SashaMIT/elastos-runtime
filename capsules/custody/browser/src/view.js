@@ -535,7 +535,9 @@ export function createView(state) {
       }
     } else if (contact.request === "approved") {
       const filled = slotForContact(state.slots, contact.profileDid, records);
-      action = chipMarkup(filled ? `Approved · in node ${filled}` : "Approved", "ok");
+      action = filled
+        ? chipMarkup(`Approved · in node ${filled}`, "ok")
+        : `<button class="cp-btn cp-btn-sm" type="button" data-action="use-approval" data-profile="${escapeHtml(contact.profileDid)}"${state.finder?.asking ? " disabled" : ""}>Use approval</button><button class="cp-btn cp-btn-sm cp-btn-quiet" type="button" data-action="dismiss-approval" data-profile="${escapeHtml(contact.profileDid)}"${state.finder?.asking ? " disabled" : ""}>Dismiss</button>`;
     } else {
       line = FOUND_STATUS_LINES[contact.status] || FOUND_STATUS_LINES.unreachable;
     }
@@ -814,7 +816,7 @@ export function createView(state) {
     }).join("");
     return `<section class="cp-card cp-card-raised" aria-labelledby="served-pools-title">
         <h2 class="cp-section-title" id="served-pools-title">Pools this Home serves</h2>
-        <p class="cp-desc">Open the Nodes tab to manage hosting, offers, and stop serving.</p>
+        <p class="cp-desc">Open the Hosting tab to manage hosting, offers, and leaving a hosted pool.</p>
         <div class="cp-list" role="list">${rows}</div>
       </section>`;
   }

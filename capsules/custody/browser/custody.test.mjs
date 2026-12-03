@@ -1274,10 +1274,11 @@ test("a contact that approved reads as approved with its node, never as not offe
   assert.match(html, />Approved · in node 1</);
   assert.doesNotMatch(html, /Not offering custody/);
   assert.doesNotMatch(html, /data-action="find-ask"/);
-  // An approval no slot holds still reads as approved.
+  // An approval no slot holds offers Use approval and Dismiss.
   state.slots[0] = emptySlot();
   const loose = finderOf(createView(state).poolsMarkup());
-  assert.match(loose, />Approved</);
+  assert.match(loose, />Use approval</);
+  assert.match(loose, />Dismiss</);
   assert.doesNotMatch(loose, /in node|Not offering custody/);
   // A contact that stopped offering after a decline still reads as not offering.
   state.finder.contacts = readFoundContacts({ contacts: [
@@ -1332,7 +1333,7 @@ test("a failed find or ask shows its refusal in the finder", () => {
   const failed = finderOf(createView(finderState(null, {
     failed: requestErrorView({ code: "messages_not_enabled" }),
   })).poolsMarkup());
-  assert.match(failed, /Enable custody messages in Nodes first\./);
+  assert.match(failed, /Enable custody messages in Hosting first\./);
   assert.match(failed, /data-action="find-retry"/);
   const ask = finderOf(createView(finderState([], { askError: requestErrorView({ code: "already_requested" }) })).poolsMarkup());
   assert.match(ask, /You already asked this Home\. Wait for its answer\./);
@@ -1344,7 +1345,7 @@ test("every node request refusal has its own line", () => {
     too_many_requests: "Too many open requests. Wait for some answers first.",
     pool_installed: "The pool is already installed.",
     no_signing_key: "Create the pool signing key first.",
-    messages_not_enabled: "Enable custody messages in Nodes first.",
+    messages_not_enabled: "Enable custody messages in Hosting first.",
     not_contact: "This Profile is not one of your contacts.",
     needs_update: NEEDS_UPDATE_LINE,
     bad_term: "Choose a pool term first.",
@@ -2356,7 +2357,7 @@ test("a waiting notice says when this Home's custody messages are off", () => {
   assert.deepEqual(off("pending"), {
     word: "Waiting: custody messages are off on this Home",
     tone: "pending",
-    hint: "Enable custody messages in Nodes first.",
+    hint: "Enable custody messages in Hosting first.",
   });
   // Every other state keeps its words.
   assert.deepEqual(off("delivered"), { word: "Told", tone: "ok" });
@@ -2416,7 +2417,7 @@ test("waiting notices name this Home's custody messages only when the offer read
     { share: 4, recipient_name: "Una", state: "pending" },
   ]);
   const waiting = "Waiting: custody messages are off on this Home";
-  const hint = "Enable custody messages in Nodes first.";
+  const hint = "Enable custody messages in Hosting first.";
   // Not read yet, or on: the usual words.
   for (const view of [null, readOffer({ enabled: false, messages_enabled: true })]) {
     state.offer = { view };
