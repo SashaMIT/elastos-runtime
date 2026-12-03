@@ -1024,3 +1024,30 @@ test("Library reads a shared file with this Home's token", async () => {
   assert.equal(requests[0].url, "/content/bafkreishared");
   assert.equal(requests[0].init.headers["x-elastos-home-token"], "home-token");
 });
+
+test("Library awaits async viewer launches and falls back cleanly on refusal", async () => {
+  const properties = [];
+  const statuses = [];
+  const actions = makeActions({
+    async openTarget() {
+      return false;
+    },
+    showProperties(object) {
+      properties.push(object.uri);
+    },
+    setStatus(status) {
+      statuses.push(status);
+    },
+  });
+
+  await actions.openObject({
+    uri: "localhost://Library/bundle.zip",
+    name: "bundle.zip",
+    mime: "application/zip",
+    capabilities: [],
+    metadata: { archive_support: { family: "zip" } },
+  });
+
+  assert.deepEqual(properties, ["localhost://Library/bundle.zip"]);
+  assert.equal(statuses.at(-1), "No installed app can open this item.");
+});

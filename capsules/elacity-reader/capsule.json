@@ -2,7 +2,7 @@
   "schema": "elastos.capsule/v1",
   "name": "elacity-reader",
   "version": "0.1.0",
-  "description": "Protected document, picture, book, comic and 3D viewer",
+  "description": "Protected PDF, text, picture, book, comic and 3D viewer",
   "role": "viewer",
   "window_policy": "multiple",
   "type": "wasm",

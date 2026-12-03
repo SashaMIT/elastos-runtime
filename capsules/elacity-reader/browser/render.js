@@ -160,11 +160,24 @@ export function renderImage({ stage, bytes, contentType, urlObject = URL }) {
   const image = addElement(frame, "img", "image-sheet");
   image.alt = "";
   image.decoding = "async";
+  let released = false;
+  image.addEventListener("error", () => {
+    if (released) return;
+    released = true;
+    image.removeAttribute("src");
+    urlObject.revokeObjectURL(url);
+    clear(stage);
+    addMessage(stage, "view view-empty", [
+      "This picture could not be displayed.",
+      "Open it again to retry.",
+    ]);
+  }, { once: true });
   image.src = url;
   return {
     release() {
       image.removeAttribute("src");
-      urlObject.revokeObjectURL(url);
+      if (!released) urlObject.revokeObjectURL(url);
+      released = true;
     },
   };
 }
@@ -285,6 +298,15 @@ export async function renderComic({ stage, bytes, urlObject = URL }) {
   image.alt = "";
   image.decoding = "async";
   let url = "";
+
+  image.addEventListener("error", () => {
+    drop();
+    clear(stage);
+    addMessage(stage, "view view-empty", [
+      "This comic page could not be displayed.",
+      "Open the comic again to retry.",
+    ]);
+  });
 
   function drop() {
     if (!url) return;

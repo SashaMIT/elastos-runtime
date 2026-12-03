@@ -17,6 +17,7 @@ const VIEWER_CONTENT_KIND_OBJECT = "object";
 
 /** Plaintext bytes every part but the last one carries. */
 export const OBJECT_CHUNK_BYTES = 1024 * 1024;
+export const MAX_PLAINTEXT_BYTES = 64 * 1024 * 1024;
 const MAX_CHUNK_BASE64_BYTES = Math.ceil(OBJECT_CHUNK_BYTES / 3) * 4;
 
 /** Longest a declared content type may be before it is refused. */
@@ -221,7 +222,7 @@ export function waitingMessage(progress, now = Math.floor(Date.now() / 1000)) {
   if (progress?.stage === "finalizing") {
     const minutes = Math.ceil((progress.readyAt - now) / 60);
     const when = progress.readyAt && minutes > 0 ? `in about ${minutes} min` : "any moment now";
-    return `This file is confirmed and being finalized on chain. It opens on its own ${when}.`;
+    return `Your file is confirmed. It opens on its own when it is ready, ${when}.`;
   }
   if (progress?.stage !== "rights_approval") {
     return "This file is not ready yet. Trying again...";
@@ -412,8 +413,9 @@ export function parseViewerOpenData(data, expectedMintId) {
   ) {
     throw new Error(FILE_UNAVAILABLE);
   }
-  // No size limit of its own: what this device cannot hold is found out when
-  // the file is put together (see `attemptOpen`).
+  if (plaintextBytes > MAX_PLAINTEXT_BYTES) {
+    throw finalRefusal(TOO_LARGE);
+  }
   if (chunkCount !== Math.ceil(plaintextBytes / chunkBytes)) {
     throw new Error(FILE_UNAVAILABLE);
   }

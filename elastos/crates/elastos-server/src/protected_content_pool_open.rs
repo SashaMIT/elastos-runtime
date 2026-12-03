@@ -18,7 +18,7 @@
 //! ([`PoolOpenPorts`]).
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
 use ed25519_dalek::Signer as _;
@@ -81,7 +81,7 @@ const DELIVERY_KEY_FINGERPRINT_BYTES: usize = 8;
 /// secret never leaves this process: an entry lost with a restart makes the
 /// next open start fresh. It holds no client, registry or signer.
 pub(crate) struct PoolDeliveryEntry {
-    secret: DeliverySecretKeyV1,
+    secret: Arc<DeliverySecretKeyV1>,
     servers: Vec<PoolMemberV2>,
     session_ids: Vec<PoolSessionIdV1>,
     /// `None` while the Wallet approval is pending.
@@ -92,6 +92,9 @@ pub(crate) struct PoolDeliveryEntry {
     /// The session's end once open (the signed rights expiry, capped by the
     /// attestations); the approval window before.
     expires_at: u64,
+    /// The last clear part, kept for an identical Home retry when its viewer
+    /// cursor could not be persisted.
+    last_part: Option<(ViewerPartIndexV1, zeroize::Zeroizing<Vec<u8>>)>,
 }
 
 impl PoolDeliveryEntry {
@@ -103,12 +106,13 @@ impl PoolDeliveryEntry {
     ) -> Self {
         let lost = vec![false; servers.len()];
         Self {
-            secret,
+            secret: Arc::new(secret),
             servers,
             session_ids,
             operation_hash: None,
             lost,
             expires_at,
+            last_part: None,
         }
     }
 
@@ -121,7 +125,7 @@ impl PoolDeliveryEntry {
     // Unused since T4.5 reads through the viewer record; kept for review.
     #[allow(dead_code)]
     pub(crate) fn secret(&self) -> &DeliverySecretKeyV1 {
-        &self.secret
+        self.secret.as_ref()
     }
 
     // Unused since T4.5 reads through the viewer record; kept for review.
@@ -1500,6 +1504,22 @@ pub(crate) async fn read_pool_viewer<S: PoolSessionCalls + ?Sized>(
     keys: &PoolDeliveryKeys,
     now: u64,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, PoolReadError> {
+    let cached = keys
+        .with_entry(handle, |entry| {
+            (entry.operation_hash.is_some() && now < entry.expires_at)
+                .then(|| {
+                    entry
+                        .last_part
+                        .as_ref()
+                        .filter(|(cached_part, _)| cached_part == &part)
+                        .map(|(_, clear)| clear.clone())
+                })
+                .flatten()
+        })
+        .ok_or(PoolReadError::NoSecret)?;
+    if let Some(clear) = cached {
+        return Ok(clear);
+    }
     // At most one try per server: each loss moves the stripe on (T4.8).
     let mut tries = 0usize;
     let (target, sealed) = loop {
@@ -1546,11 +1566,89 @@ pub(crate) async fn read_pool_viewer<S: PoolSessionCalls + ?Sized>(
         operation_hash: target.operation_hash,
         part,
     };
+    let secret = keys
+        .with_entry(handle, |entry| Arc::clone(&entry.secret))
+        .ok_or(PoolReadError::NoSecret)?;
+    let clear =
+        open_viewer_part_v1(secret.as_ref(), &aad, &sealed).map_err(|_| PoolReadError::Invalid)?;
     keys.with_entry(handle, |entry| {
-        open_viewer_part_v1(&entry.secret, &aad, &sealed)
+        if !Arc::ptr_eq(&entry.secret, &secret) {
+            return None;
+        }
+        entry.last_part = Some((part, clear.clone()));
+        Some(clear)
     })
-    .ok_or(PoolReadError::NoSecret)?
-    .map_err(|_| PoolReadError::Invalid)
+    .flatten()
+    .ok_or(PoolReadError::NoSecret)
+}
+
+#[cfg(test)]
+mod retry_cache_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct NoServerReads(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl PoolSessionCalls for NoServerReads {
+        async fn prepare(
+            &self,
+            _server: &PoolMemberV2,
+            _req: &PoolSessionPrepareV1,
+        ) -> Result<PoolSessionPreparedV1, PoolTransportError> {
+            panic!("cached retry must not prepare a session")
+        }
+
+        async fn open(
+            &self,
+            _server: &PoolMemberV2,
+            _req: &PoolSessionOpenV1,
+        ) -> Result<PoolSessionOpenedV1, PoolTransportError> {
+            panic!("cached retry must not open a session")
+        }
+
+        async fn read_sealed(
+            &self,
+            _server: &PoolMemberV2,
+            _req: &PoolSessionReadV1,
+        ) -> Result<Vec<u8>, PoolTransportError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            panic!("cached retry must not read from a server")
+        }
+
+        async fn close(
+            &self,
+            _server: &PoolMemberV2,
+            _session_id: PoolSessionIdV1,
+        ) -> Result<(), PoolTransportError> {
+            panic!("cached retry must not close a session")
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_retry_returns_cached_clear_part_without_server_read() {
+        let handle = [0x41; MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1];
+        let part = ViewerPartIndexV1::ObjectChunk(7);
+        let mut entry = PoolDeliveryEntry::pending(
+            DeliverySecretKeyV1::generate().unwrap(),
+            Vec::new(),
+            Vec::new(),
+            200,
+        );
+        entry.operation_hash = Some(Digest32::new([0x42; 32]));
+        entry.last_part = Some((part, zeroize::Zeroizing::new(vec![1, 2, 3, 4])));
+        let keys = PoolDeliveryKeys::default();
+        keys.insert(handle, entry);
+        let sessions = NoServerReads(AtomicUsize::new(0));
+
+        let clear = read_pool_viewer(&handle, part, &sessions, &keys, 100)
+            .await
+            .unwrap();
+
+        assert_eq!(clear.as_slice(), [1, 2, 3, 4]);
+        assert_eq!(sessions.0.load(Ordering::Relaxed), 0);
+    }
 }
 
 /// How a pool viewer closed.

@@ -150,10 +150,13 @@ test("the typed open state is read from the answer, never from its sentence", ()
 
 test("the waiting sentence names where to go, and is this player's own wording", () => {
   const external = readOpenProgress(progressPayload());
-  assert.match(waitingMessage(external), /metamask/);
+  assert.match(waitingMessage(external), /MetaMask/);
   assert.doesNotMatch(waitingMessage(external), /Runtime|custody|release/i);
   const managed = readOpenProgress(progressPayload({ awaits_person: false, connector_id: null }));
   assert.doesNotMatch(waitingMessage(managed), /Approve/);
+  const unknown = readOpenProgress(progressPayload({ connector_id: "wallet-connector-42" }));
+  assert.doesNotMatch(waitingMessage(unknown), /wallet-connector-42/);
+  assert.match(waitingMessage(unknown), /wallet app/);
 });
 
 // ---------------------------------------------------------------------------
@@ -266,6 +269,7 @@ function harness({
   search = `?mint_id=${MINT}`,
   supported = () => true,
   srcObject = null,
+  requestTimers = null,
 }) {
   const elements = new Map(
     ["player-video", "player-status", "player-overlay", "player-overlay-text"].map((id) => [
@@ -322,6 +326,16 @@ function harness({
       return timers.length;
     },
     clearTimeoutImpl: () => {},
+    ...(requestTimers
+      ? {
+          requestTimeoutMs: 25,
+          setRequestTimeoutImpl: (handler) => {
+            requestTimers.push(handler);
+            return requestTimers.length;
+          },
+          clearRequestTimeoutImpl: () => {},
+        }
+      : {}),
   });
 
   return {
@@ -379,7 +393,7 @@ test("an open waiting on the wallet keeps waiting, and plays once the person ans
 
   await world.controller.startPlayback();
 
-  assert.match(world.overlayText(), /metamask/);
+  assert.match(world.overlayText(), /MetaMask/);
   assert.doesNotMatch(world.overlayText(), /unavailable/i);
   assert.equal(world.controller.getState().failed, false);
   assert.equal(world.controller.getState().waiting, true);
@@ -543,7 +557,45 @@ test("a launch with nothing chosen explains where media comes from, once", async
   assert.equal(world.controller.getState().failed, false);
 });
 
-test("a copy awaiting chain finality is waited through, with an estimate and no wallet ask", () => {
+test("a rejected autoplay promise asks the person to tap Play", async () => {
+  const world = playedOnce(null);
+  world.elements.get("player-video").play = async () => {
+    throw new Error("autoplay denied");
+  };
+
+  await world.controller.startPlayback();
+
+  assert.equal(world.elements.get("player-status").textContent, "Tap Play to start");
+  assert.equal(world.controller.getState().failed, false);
+});
+
+test("a media element playback failure offers Retry", async () => {
+  const world = playedOnce(null);
+  await world.controller.startPlayback();
+
+  world.elements.get("player-video").listeners.error[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(world.controller.getState().retryOffered, true);
+  assert.equal(world.overlayChildren()[0].textContent, "Retry");
+});
+
+test("a provider request that exceeds its bound fails with Retry", async () => {
+  const requestTimers = [];
+  const world = harness({
+    requestTimers,
+    replies: [{ wait: new Promise(() => {}) }],
+  });
+  const attempt = world.controller.startPlayback();
+  await new Promise((resolve) => setImmediate(resolve));
+  requestTimers.shift()();
+  await attempt;
+
+  assert.equal(world.controller.getState().failed, true);
+  assert.equal(world.controller.getState().retryOffered, true);
+});
+
+test("a copy being prepared is waited through, with an estimate and no wallet ask", () => {
   const now = 1_000_000;
   const finalizing = readOpenProgress(
     progressPayload({
@@ -559,7 +611,8 @@ test("a copy awaiting chain finality is waited through, with an estimate and no 
   assert.equal(finalizing.resumable, true);
   assert.equal(finalizing.readyAt, now + 7 * 60 + 5);
   const message = waitingMessage(finalizing, now);
-  assert.match(message, /finalized/);
+  assert.doesNotMatch(message, /finalized|chain/i);
+  assert.match(message, /ready/);
   assert.match(message, /about 8 min/);
   assert.match(message, /plays on its own/);
   assert.doesNotMatch(message, /Approve|Runtime|custody|release/i);
@@ -1145,11 +1198,11 @@ test("approval_stage_shows_no_delivery_key", async () => {
   });
   await world.controller.startPlayback();
   assert.equal(world.controller.getState().waiting, true);
-  assert.match(world.overlayText(), /Approve playing this in metamask\. It plays on its own once you do\./);
+  assert.match(world.overlayText(), /Approve playing this in MetaMask\. It plays on its own once you do\./);
   assert.doesNotMatch(world.overlayText(), /Delivery key/);
   const progress = readOpenProgress(progressPayload({ delivery_key_fingerprint: DELIVERY_KEY }));
   assert.equal("deliveryKeyFingerprint" in progress, false);
-  assert.equal(waitingMessage(progress), "Approve playing this in metamask. It plays on its own once you do.");
+  assert.equal(waitingMessage(progress), "Approve playing this in MetaMask. It plays on its own once you do.");
   const managed = readOpenProgress(
     progressPayload({ awaits_person: false, connector_id: null, delivery_key_fingerprint: DELIVERY_KEY }),
   );
@@ -1242,7 +1295,7 @@ test("rights_expiry_shows_the_approval_stage_not_retry", async () => {
   assert.equal(state.waiting, true);
   assert.equal(state.waitingStage, "rights_approval");
   assert.equal(world.overlayChildren().length, 0, "no Retry button");
-  assert.match(world.overlayText(), /Approve playing this in metamask/);
+  assert.match(world.overlayText(), /Approve playing this in MetaMask/);
   assert.doesNotMatch(world.overlayText(), /Delivery key/);
   assert.doesNotMatch(world.overlayText(), /unavailable/i);
 

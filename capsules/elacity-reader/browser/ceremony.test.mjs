@@ -388,7 +388,7 @@ test("a launch with nothing chosen explains where files come from, once", async 
   assert.equal(empty.getState().failed, false);
 });
 
-test("a copy awaiting chain finality is waited through, with an estimate and no wallet ask", () => {
+test("a copy being prepared is waited through, with an estimate and no wallet ask", () => {
   const now = 1_000_000;
   const finalizing = readOpenProgress(
     progressPayload({
@@ -404,7 +404,8 @@ test("a copy awaiting chain finality is waited through, with an estimate and no 
   assert.equal(finalizing.resumable, true);
   assert.equal(finalizing.readyAt, now + 7 * 60 + 5);
   const message = waitingMessage(finalizing, now);
-  assert.match(message, /finalized/);
+  assert.doesNotMatch(message, /finalized|chain/i);
+  assert.match(message, /ready/);
   assert.match(message, /about 8 min/);
   assert.match(message, /opens on its own/);
   assert.doesNotMatch(message, /Approve|Runtime|custody|release/i);
@@ -490,7 +491,7 @@ function sizedPartReply(index, bytes) {
   return reply;
 }
 
-test("a file of more than sixty-four parts is read whole and handed to the renderer", async () => {
+test("a file of more than sixty-four parts is refused before any part is read", async () => {
   const chunkCount = 70;
   const replies = [sizedOpenReply(chunkCount, 5)];
   for (let index = 0; index < chunkCount; index += 1) {
@@ -507,12 +508,10 @@ test("a file of more than sixty-four parts is read whole and handed to the rende
 
   await world.controller.open();
 
-  assert.equal(world.controller.getState().failed, false);
-  assert.equal(seen.length, 69 * OBJECT_CHUNK_BYTES + 5);
-  for (const index of [0, 1, 63, 64, 68, 69]) {
-    assert.equal(seen[index * OBJECT_CHUNK_BYTES], (index % 250) + 1, `part ${index} starts in place`);
-  }
-  assert.equal(seen[69 * OBJECT_CHUNK_BYTES + 4], (69 % 250) + 1);
+  assert.equal(world.controller.getState().failed, true);
+  assert.equal(seen, null);
+  assert.equal(world.requests.length, 2, "only open and close are requested");
+  assert.match(world.statusText(), /too large/i);
 });
 
 test("a device that cannot hold the file says it is too large, with nothing to press", async () => {

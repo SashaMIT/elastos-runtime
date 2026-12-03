@@ -26,7 +26,7 @@ body {
 .player-status {
   position: absolute;
   right: 16px;
-  bottom: 16px;
+  bottom: calc(70px + env(safe-area-inset-bottom, 0px));
   margin: 0;
   padding: 6px 10px;
   min-height: 30px;
@@ -115,7 +115,7 @@ body {
 @media (max-width: 720px) {
   .player-status {
     right: 12px;
-    bottom: 12px;
+    bottom: calc(66px + env(safe-area-inset-bottom, 0px));
     max-width: calc(100vw - 24px);
     min-height: 28px;
     font-size: 0.8125rem;
