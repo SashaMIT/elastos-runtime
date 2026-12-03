@@ -41,6 +41,7 @@ export const MAX_VIEWER_SEGMENT_COUNT_V2 = 1 << 20;
 export const LOOKAHEAD_SECONDS = 30;
 const MEDIA_UNAVAILABLE = "Protected media is unavailable.";
 const NOTHING_CHOSEN = "Open something from your Library to play it here.";
+const PROVIDER_REQUEST_TIMEOUT_MS = 30_000;
 const RETRY_LABEL = "Try again";
 // C3: once the local clock says the rights expired, a stalled read is woken
 // at most this many times on its own; then only Retry asks again.
@@ -166,7 +167,7 @@ export function waitingMessage(progress, now = Math.floor(Date.now() / 1000)) {
   if (progress?.stage === "finalizing") {
     const minutes = Math.ceil((progress.readyAt - now) / 60);
     const when = progress.readyAt && minutes > 0 ? `in about ${minutes} min` : "any moment now";
-    return `This is confirmed and being finalized on chain. It plays on its own ${when}.`;
+    return `Your media is confirmed. It plays on its own when it is ready, ${when}.`;
   }
   if (progress?.stage !== "rights_approval") {
     return "This is not ready yet. Trying again...";
@@ -178,9 +179,13 @@ function approvalMessage(progress) {
   if (!progress.awaitsPerson) {
     return "Your wallet is approving this. It plays on its own.";
   }
-  return progress.connectorId
-    ? `Approve playing this in ${progress.connectorId}. It plays on its own once you do.`
-    : "Approve playing this in your wallet. It plays on its own once you do.";
+  const connector = new Map([
+    ["metamask", "MetaMask"],
+    ["walletconnect", "WalletConnect"],
+  ]).get(progress.connectorId);
+  return connector
+    ? `Approve playing this in ${connector}. It plays on its own once you do.`
+    : "Approve playing this in your wallet app. It plays on its own once you do.";
 }
 
 /**
@@ -582,6 +587,9 @@ export function createPlayerController({
   nowSeconds = () => Math.floor(Date.now() / 1000),
   setTimeoutImpl = (handler, delay) => setTimeout(handler, delay),
   clearTimeoutImpl = (handle) => clearTimeout(handle),
+  setRequestTimeoutImpl = (handler, delay) => setTimeout(handler, delay),
+  clearRequestTimeoutImpl = (handle) => clearTimeout(handle),
+  requestTimeoutMs = PROVIDER_REQUEST_TIMEOUT_MS,
 } = {}) {
   const video = documentObject.getElementById("player-video");
   const status = documentObject.getElementById("player-status");
@@ -701,16 +709,41 @@ export function createPlayerController({
     if (!homeToken) {
       throw new Error(MEDIA_UNAVAILABLE);
     }
-    const response = await fetchImpl(`/api/provider/object/${op}`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-elastos-home-token": homeToken,
-      },
-      body: JSON.stringify(body),
-      ...(options.keepalive ? { keepalive: true } : {}),
+    const controller = new AbortController();
+    let timeoutHandle = null;
+    const timeout = new Promise((_, reject) => {
+      timeoutHandle = setRequestTimeoutImpl(() => {
+        controller.abort();
+        reject(new Error(responseFallback(op)));
+      }, requestTimeoutMs);
     });
-    return readProviderEnvelope(response, responseFallback(op));
+    try {
+      const response = await Promise.race([
+        fetchImpl(`/api/provider/object/${op}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-elastos-home-token": homeToken,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+          ...(options.keepalive ? { keepalive: true } : {}),
+        }),
+        timeout,
+      ]);
+      return readProviderEnvelope(response, responseFallback(op));
+    } finally {
+      if (timeoutHandle !== null) clearRequestTimeoutImpl(timeoutHandle);
+    }
+  }
+
+  async function startMediaPlayback() {
+    try {
+      await video.play?.();
+      hideOverlay("Playing");
+    } catch {
+      hideOverlay("Tap Play to start");
+    }
   }
 
   async function closeViewer(options = {}) {
@@ -742,7 +775,7 @@ export function createPlayerController({
    * refusal Runtime called final gets no button, because a button that cannot
    * work invites the person to keep trying something already decided.
    */
-  async function fail(message, { retry = false } = {}) {
+  async function fail(message, { retry = false, retryLabel = RETRY_LABEL } = {}) {
     // A page that has gone away has nothing to show and nothing to close. The
     // video element fires an error as its MediaSource is torn down, so without
     // this the overlay would be repainted on a page nobody is looking at.
@@ -753,7 +786,7 @@ export function createPlayerController({
     cancelResume();
     releaseLookahead();
     clearMedia();
-    showOverlay(message, "error", retry ? { label: RETRY_LABEL, run: () => void restart() } : null);
+    showOverlay(message, "error", retry ? { label: retryLabel, run: () => void restart() } : null);
     await closeViewer({ quiet: true });
   }
 
@@ -1157,10 +1190,7 @@ export function createPlayerController({
         }
         if (first) {
           first = false;
-          hideOverlay("Playing");
-          try {
-            await video.play?.();
-          } catch {}
+          await startMediaPlayback();
         }
         segmentIndex += 1;
       }
@@ -1239,10 +1269,7 @@ export function createPlayerController({
       const sourceBuffer = mediaSource.addSourceBuffer(mimeTypes[0]);
       await appendBytes(sourceBuffer, await readPart());
       await appendBytes(sourceBuffer, await readPart(0));
-      hideOverlay("Playing");
-      try {
-        await video.play?.();
-      } catch {}
+      await startMediaPlayback();
       for (let segmentIndex = 1; segmentIndex < session.segmentCount; segmentIndex += 1) {
         // J3-F7: the same pacing as v2, so a long item never overflows the
         // SourceBuffer.
@@ -1297,7 +1324,7 @@ export function createPlayerController({
   video.addEventListener("timeupdate", releaseLookahead);
   video.addEventListener("seeking", onSeeking);
   video.addEventListener("error", () => {
-    void fail("Playback failed.");
+    void fail("Playback failed.", { retry: true, retryLabel: "Retry" });
   });
   windowObject.addEventListener("pagehide", dispose, { once: true });
 

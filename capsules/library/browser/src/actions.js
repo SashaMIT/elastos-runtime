@@ -159,7 +159,7 @@ export function createLibraryActions({
       return;
     }
     if (isRuntimeCustodyProtected(object)) {
-      if (openProtectedContent(object)) {
+      if (await openProtectedContent(object)) {
         return;
       }
       setStatus("Protected content is unavailable.");
@@ -191,12 +191,12 @@ export function createLibraryActions({
     return object?.metadata?.protected_content?.schema === RUNTIME_CUSTODY_METADATA_SCHEMA;
   }
 
-  function openProtectedContent(object) {
+  async function openProtectedContent(object) {
     const mintId = String(object?.metadata?.protected_content?.mint_id || "").trim();
     if (!MINT_ID_HEX_RE.test(mintId)) {
       return false;
     }
-    return openTarget(viewerForProtectedContent(object), { mint_id: mintId });
+    return Boolean(await openTarget(viewerForProtectedContent(object), { mint_id: mintId }));
   }
 
   function openWithViewer(object, viewer) {
