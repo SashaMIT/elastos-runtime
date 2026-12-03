@@ -98,12 +98,17 @@ pub(super) struct CustodyNodesFindRequest {}
 #[serde(deny_unknown_fields)]
 pub(super) struct CustodyPoolNotifyRequest {}
 
-/// Ask a contact to be a custody node for `term_days`.
+/// Ask a contact to be a custody node for `term_days`, or dismiss one
+/// approved request the owner removed from the pool UI.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CustodyNodeRequestSendRequest {
-    profile_did: String,
-    term_days: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    term_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dismiss_request_id: Option<String>,
 }
 
 /// The step-up request of Install; the body adds `step_up_token`.
@@ -922,6 +927,18 @@ async fn send_custody_node_request(
     context: &HomeLaunchTokenContext,
     input: &CustodyNodeRequestSendRequest,
 ) -> anyhow::Result<custody_owner_requests::NodeRequestOutView> {
+    let now = now_ts();
+    if let Some(request_id) = input.dismiss_request_id.as_deref() {
+        let _profile = custody_admin_profile(&state.data_dir, context)?;
+        return custody_owner_requests::dismiss_request(&state.data_dir, request_id, now);
+    }
+    let profile_did = input
+        .profile_did
+        .as_deref()
+        .ok_or_else(|| CustodyRefusal::new("bad_request"))?;
+    let term_days = input
+        .term_days
+        .ok_or_else(|| CustodyRefusal::new("bad_request"))?;
     let profile = custody_admin_profile(&state.data_dir, context)?;
     let messages = custody_messages(state)?;
     let contacts = custody_contacts(state, context, &profile)?;
@@ -932,14 +949,7 @@ async fn send_custody_node_request(
         contacts: &contacts,
     };
     let write = custody_consent::lock_custody_writes().await;
-    custody_owner_requests::send_request(
-        write,
-        &host,
-        &input.profile_did,
-        input.term_days,
-        now_ts(),
-    )
-    .await
+    custody_owner_requests::send_request(write, &host, profile_did, term_days, now).await
 }
 
 /// The admin's accepted contacts, each with its signed Profile.
@@ -1126,12 +1136,13 @@ pub(super) async fn custody_messages_enable(
     let Some(proof_binding_id) = context.proof_binding_id.as_deref() else {
         return system_error_response(anyhow::anyhow!("admin passkey required"));
     };
+    let now = now_ts();
     if let Err(error) = crate::collaboration_custody_messages::ensure_custody_signing_scope(
         &state.data_dir,
         &super::gateway_home_system::home_browser_principal_id(context),
         &super::gateway_home_system::home_browser_localhost_root(context),
         proof_binding_id,
-        now_ts(),
+        now,
     ) {
         return custody_error_response(error);
     }
@@ -1139,6 +1150,21 @@ pub(super) async fn custody_messages_enable(
         &state.data_dir,
         state.collaboration_discovery_service.as_ref(),
     );
+    if let Some(discovery) = state.collaboration_discovery_service.as_ref() {
+        if let Ok(profile) = custody_admin_profile(&state.data_dir, context) {
+            if let Ok(authority) =
+                super::gateway_home_system::configured_contact_authority_from_profile(
+                    &state.data_dir,
+                    context,
+                    discovery,
+                    profile.clone(),
+                )
+            {
+                let _ =
+                    discovery.wake_registered_sync_if_present(authority.store.as_ref(), &profile, now);
+            }
+        }
+    }
     Json(serde_json::json!({ "messages_enabled": true })).into_response()
 }
 
