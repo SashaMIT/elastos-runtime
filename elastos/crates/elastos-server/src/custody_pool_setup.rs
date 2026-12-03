@@ -212,7 +212,7 @@ fn verified_kubo(data_dir: &Path) -> (bool, Option<String>) {
     if !path.is_file() {
         return (false, None);
     }
-    match crate::binaries::verify_component_binary_with_data_dir(data_dir, "kubo", &path) {
+    match crate::setup::verify_installed_component(data_dir, "kubo", &path) {
         Ok(()) => (true, None),
         Err(error) => (false, Some(format!("{error:#}"))),
     }
@@ -2215,6 +2215,8 @@ pub(crate) enum ServedPoolStatus {
     NeedsRestart,
     /// Less than seven days of the consented pool are left (lead 17:55).
     ConsentEnding,
+    /// The consented pool term has ended.
+    ConsentEnded,
 }
 
 /// Below this many seconds of the pool's term, its status is `consent_ending`.
@@ -2273,6 +2275,7 @@ pub(crate) fn served_pool_status(
     match term_end {
         _ if !loaded => ServedPoolStatus::NeedsRestart,
         None => ServedPoolStatus::WaitingForPool,
+        Some(end) if end <= now => ServedPoolStatus::ConsentEnded,
         Some(end) if end.saturating_sub(now) < CONSENT_ENDING_SECS => {
             ServedPoolStatus::ConsentEnding
         }
@@ -5696,6 +5699,14 @@ pub(crate) mod tests {
             ServedPoolStatus::ConsentEnding
         );
         assert_eq!(
+            served_pool_status(true, Some(now), now),
+            ServedPoolStatus::ConsentEnded
+        );
+        assert_eq!(
+            served_pool_status(true, Some(now - 1), now),
+            ServedPoolStatus::ConsentEnded
+        );
+        assert_eq!(
             serde_json::to_value(ServedPoolStatus::WaitingForPool).unwrap(),
             serde_json::json!("waiting_for_pool")
         );
@@ -5703,5 +5714,62 @@ pub(crate) mod tests {
             serde_json::to_value(ServedPoolStatus::ConsentEnding).unwrap(),
             serde_json::json!("consent_ending")
         );
+        assert_eq!(
+            serde_json::to_value(ServedPoolStatus::ConsentEnded).unwrap(),
+            serde_json::json!("consent_ended")
+        );
+    }
+
+    /// `verified_kubo` uses archive-aware verification when `extract_path` is set.
+    #[cfg(unix)]
+    #[test]
+    fn verified_kubo_checks_archive_extracted_kubo_without_plain_binary_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("home");
+        std::fs::create_dir_all(data_dir.join("bin")).unwrap();
+        let binary = data_dir.join("bin/kubo");
+        std::fs::write(&binary, b"extracted ipfs").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let platform = crate::setup::detect_platform();
+        let checksum = format!("sha256:{}", "a".repeat(64));
+        std::fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1",
+                "external": {"kubo": {
+                    "platforms": {platform: {
+                        "release_path": "kubo.tar.gz",
+                        "extract_path": "kubo/ipfs",
+                        "install_path": "bin/kubo",
+                        "checksum": checksum
+                    }}
+                }},
+                "capsules": {},
+                "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (ready, detail) = verified_kubo(&data_dir);
+        assert!(!ready);
+        let detail = detail.expect("archive kubo without receipts should fail");
+        assert!(
+            !detail.contains("not a signed binary"),
+            "must use archive-aware verification, got: {detail}"
+        );
+        assert!(
+            detail.contains("metadata") || detail.contains("receipt") || detail.contains("archive"),
+            "{detail}"
+        );
+        let report = local_preflight(&data_dir);
+        let storage = report
+            .checks
+            .iter()
+            .find(|check| check.id == "content_storage")
+            .expect("content_storage check");
+        assert!(!storage.passed);
+        assert!(storage.detail.as_ref().is_some_and(|line| !line.is_empty()));
     }
 }
