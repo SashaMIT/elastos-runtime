@@ -149,16 +149,16 @@ const cases = [
     expect: { text: "View", enabled: true, action: "view-listing" },
   },
   {
-    name: "a pool this Home cannot reach",
+    name: "an item whose pool is not connected to this Home",
     listing: { accessState: "available" },
     ctx: { access: "elsewhere" },
-    expect: { text: "Host unreachable", enabled: null, action: null },
+    expect: { text: "Pool not connected", enabled: null, action: null },
   },
   {
-    name: "a bought item whose pool this Home cannot reach",
+    name: "a bought item whose pool is not connected to this Home",
     listing: { accessState: "purchased" },
     ctx: { access: "elsewhere", readability: "verified", hasItem: true },
-    expect: { text: "Host unreachable", enabled: null, action: null },
+    expect: { text: "Pool not connected", enabled: null, action: null },
   },
   {
     name: "a bought item with no copy here",
@@ -192,6 +192,7 @@ async function run() {
           { key, size: "", ...entry.ctx },
         );
         const first = card.firstElementChild;
+        const connect = card.querySelector('button[data-action="connect-default-pool"]');
         const pressed = [];
         card.addEventListener("click", (event) => pressed.push(event.target.dataset.action || null), { once: true });
         first.click();
@@ -203,6 +204,8 @@ async function run() {
           action: first.dataset.action || null,
           watched: first.dataset.accessKey || null,
           pressed,
+          canConnect: connect?.textContent === "Connect default hosting pool"
+            && !connect.disabled && connect.getAttribute("aria-disabled") !== "true",
           buy: [...card.querySelectorAll("button")].some((button) => button.textContent === "Buy"),
         };
       }, { entry, ledger: LEDGER, key: KEY });
@@ -213,6 +216,8 @@ async function run() {
       if (entry.expect.enabled === false) {
         assert(seen.pressed.length === 0, `${entry.name}: a disabled control does nothing when pressed`, seen);
       }
+      assert(seen.canConnect === (entry.ctx.access === "elsewhere"),
+        `${entry.name}: only an unconnected pool offers the connection action`, seen);
       if (entry.expect.text !== "Buy") {
         assert(!seen.buy, `${entry.name}: no Buy anywhere on the card`, seen);
       }
