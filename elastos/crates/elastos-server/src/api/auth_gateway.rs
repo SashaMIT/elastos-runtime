@@ -2580,7 +2580,7 @@ async fn full_recovery_bundle_import_inner(
             })?);
         }
     }
-    let recovery_response = recovery_kit_import_inner(
+    let recovery_response = recovery_kit_import_inner_with_creator_recovery_wraps(
         state,
         headers,
         RecoveryKitMaterialImport {
@@ -2590,12 +2590,10 @@ async fn full_recovery_bundle_import_inner(
             did_recovery_proof: input.did_recovery_proof,
             reassign_to_current_principal: input.reassign_to_current_principal,
         },
+        Some(creator_recovery_wraps),
+        Some(crate::auth::RuntimePrincipalRole::Admin),
     )
     .await?;
-    crate::protected_content_runtime::restore_prepared_creator_recovery_wraps(
-        &state.data_dir,
-        creator_recovery_wraps,
-    )?;
     let restored_proof_binding_id = context
         .proof_binding_id
         .clone()
@@ -2677,35 +2675,51 @@ async fn full_recovery_bundle_import_inner(
             outcome_event.session_id.as_deref().unwrap_or_default(),
         )),
     );
-    let signed_outcome_event = crate::auth::sign_audit_event(&state.data_dir, outcome_event)?;
     #[cfg(test)]
-    let audit_result = crate::auth::consume_recovery_reassignment_test_fault(
+    let signed_outcome_event = crate::auth::consume_recovery_reassignment_test_fault(
         &state.data_dir,
-        crate::auth::RecoveryReassignmentTestFault::PostCommitOutcomeAudit,
+        crate::auth::RecoveryReassignmentTestFault::PostCommitOutcomeSign,
     )
-    .and_then(|()| {
-        crate::auth::append_signed_full_recovery_outcome_audit_event(
-            &state.data_dir,
-            signed_outcome_event.clone(),
-        )
-    });
+    .and_then(|()| crate::auth::sign_audit_event(&state.data_dir, outcome_event));
     #[cfg(not(test))]
-    let audit_result = crate::auth::append_signed_full_recovery_outcome_audit_event(
-        &state.data_dir,
-        signed_outcome_event.clone(),
-    );
-    let runtime_audit = match audit_result {
-        Ok(()) => FullRecoveryRuntimeAuditOutcomeV2 {
-            status: RUNTIME_AUDIT_COMPLETE,
-            reason_code: RUNTIME_AUDIT_REASON_NONE,
-            retry_token: None,
-        },
+    let signed_outcome_event = crate::auth::sign_audit_event(&state.data_dir, outcome_event);
+    let runtime_audit = match signed_outcome_event {
+        Ok(signed_outcome_event) => {
+            #[cfg(test)]
+            let audit_result = crate::auth::consume_recovery_reassignment_test_fault(
+                &state.data_dir,
+                crate::auth::RecoveryReassignmentTestFault::PostCommitOutcomeAudit,
+            )
+            .and_then(|()| {
+                crate::auth::append_signed_full_recovery_outcome_audit_event(
+                    &state.data_dir,
+                    signed_outcome_event.clone(),
+                )
+            });
+            #[cfg(not(test))]
+            let audit_result = crate::auth::append_signed_full_recovery_outcome_audit_event(
+                &state.data_dir,
+                signed_outcome_event.clone(),
+            );
+            match audit_result {
+                Ok(()) => FullRecoveryRuntimeAuditOutcomeV2 {
+                    status: RUNTIME_AUDIT_COMPLETE,
+                    reason_code: RUNTIME_AUDIT_REASON_NONE,
+                    retry_token: None,
+                },
+                Err(_) => FullRecoveryRuntimeAuditOutcomeV2 {
+                    status: RUNTIME_AUDIT_INCOMPLETE,
+                    reason_code: RUNTIME_AUDIT_REASON_UNAVAILABLE,
+                    retry_token: (wallet_restore.status == WALLET_RESTORE_COMPLETE)
+                        .then(|| encode_recovery_terminal_retry_event(&signed_outcome_event))
+                        .transpose()?,
+                },
+            }
+        }
         Err(_) => FullRecoveryRuntimeAuditOutcomeV2 {
             status: RUNTIME_AUDIT_INCOMPLETE,
             reason_code: RUNTIME_AUDIT_REASON_UNAVAILABLE,
-            retry_token: (wallet_restore.status == WALLET_RESTORE_COMPLETE)
-                .then(|| encode_recovery_terminal_retry_event(&signed_outcome_event))
-                .transpose()?,
+            retry_token: None,
         },
     };
     Ok(serde_json::to_value(FullRecoveryBundleImportResponseV2 {
@@ -3608,13 +3622,37 @@ fn b64_decode_field(value: &Value, field: &str) -> anyhow::Result<Vec<u8>> {
         .map_err(|_| anyhow::anyhow!("full recovery bundle package invalid {field}"))
 }
 
+#[cfg(test)]
 async fn recovery_kit_import_inner(
     state: &GatewayState,
     headers: &HeaderMap,
     input: RecoveryKitMaterialImport,
 ) -> anyhow::Result<RecoveryKitImportResponse> {
+    recovery_kit_import_inner_with_creator_recovery_wraps(state, headers, input, None, None).await
+}
+
+async fn recovery_kit_import_inner_with_creator_recovery_wraps(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    input: RecoveryKitMaterialImport,
+    mut creator_recovery_wraps: Option<
+        crate::protected_content_runtime::PreparedCreatorRecoveryWraps,
+    >,
+    required_reassignment_role: Option<crate::auth::RuntimePrincipalRole>,
+) -> anyhow::Result<RecoveryKitImportResponse> {
     let context = require_auth_home_or_system_context(state, headers)?;
     let principal = require_active_passkey_principal_for_context(state, &context)?;
+    if input.reassign_to_current_principal
+        && required_reassignment_role.is_some_and(|required| principal.role != required)
+    {
+        return fail_recovery_kit_request(
+            state,
+            &context,
+            &principal,
+            "auth.recovery_kit.import.rejected",
+            "admin passkey required for full recovery bundle reassignment",
+        );
+    }
     crate::auth::require_person_recovery_kit(&input.kit)?;
     if input.principal_id != principal.principal_id
         || input.localhost_root != principal.localhost_root
@@ -3708,7 +3746,7 @@ async fn recovery_kit_import_inner(
     let response = (|| -> anyhow::Result<RecoveryKitImportResponse> {
         let protected_object_inventory =
             principal_root_protected_object_inventory(&state.data_dir, &kit.localhost_root);
-        let _protection_activation =
+        let protection_activation =
             crate::auth::begin_declarative_principal_root_protection_activation_with_candidate(
                 &state.data_dir,
                 &protection,
@@ -3759,19 +3797,37 @@ async fn recovery_kit_import_inner(
                     ..AuditEventInput::default()
                 }),
             )?;
-            let principal = match crate::auth::commit_recovered_root_reassignment(
-                &state.data_dir,
-                crate::auth::RecoveredRootReassignment {
-                    proof_binding_id,
-                    recovered_principal_id: kit.principal_id.clone(),
-                    recovered_localhost_root: kit.localhost_root.clone(),
-                    protection,
-                    kit: kit.clone(),
-                    replacement_grant: grant,
-                    signed_audit_event,
-                    updated_at: now,
-                },
-            ) {
+            let reassignment = crate::auth::RecoveredRootReassignment {
+                proof_binding_id,
+                authorizing_session_id: context.session_id.clone(),
+                authorizing_grant_id: context.grant_id.clone(),
+                expected_principal_id: principal.principal_id.clone(),
+                expected_localhost_root: principal.localhost_root.clone(),
+                expected_role: principal.role,
+                recovered_principal_id: kit.principal_id.clone(),
+                recovered_localhost_root: kit.localhost_root.clone(),
+                protection,
+                kit: kit.clone(),
+                replacement_grant: grant,
+                signed_audit_event,
+                updated_at: now,
+            };
+            let committed = match creator_recovery_wraps.take() {
+                Some(prepared) => {
+                    crate::auth::commit_recovered_root_reassignment_with_creator_recovery_wraps(
+                        &state.data_dir,
+                        &protection_activation,
+                        reassignment,
+                        prepared,
+                    )
+                }
+                None => crate::auth::commit_recovered_root_reassignment(
+                    &state.data_dir,
+                    &protection_activation,
+                    reassignment,
+                ),
+            };
+            let principal = match committed {
                 Ok(principal) => principal,
                 Err(err) => {
                     return fail_recovery_kit_request(
@@ -3821,7 +3877,18 @@ async fn recovery_kit_import_inner(
             system_token: None,
         })
     })()?;
-    super::gateway::retire_inactive_walletconnect_attempts(state).await?;
+    if let Some(prepared) = creator_recovery_wraps {
+        crate::protected_content_runtime::restore_prepared_creator_recovery_wraps(
+            &state.data_dir,
+            prepared,
+        )?;
+    }
+    if let Err(error) = super::gateway::retire_inactive_walletconnect_attempts(state).await {
+        tracing::warn!(
+            %error,
+            "WalletConnect cleanup requires retry after Recovery Kit import"
+        );
+    }
     Ok(response)
 }
 
@@ -5818,7 +5885,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn full_recovery_import_restores_creator_recovery_wrap_for_loader() {
+    async fn full_recovery_import_conflict_preserves_authority_and_reexport_round_trips() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let source = tempfile::tempdir().unwrap();
@@ -5882,10 +5949,31 @@ mod tests {
             .unwrap();
         let mut destination_state = test_gateway_state(destination.path());
         destination_state.provider_registry = Some(destination_registry);
+        let original_context = super::super::gateway::require_home_launch_token_context(
+            destination.path(),
+            &home_token_headers(&admin.system_token),
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+        )
+        .unwrap();
+        let original_proof_binding_id = original_context.proof_binding_id.clone().unwrap();
+        let original_principal = crate::auth::load_principal_for_proof_binding(
+            destination.path(),
+            &original_proof_binding_id,
+        )
+        .unwrap();
+        let root = destination
+            .path()
+            .join("protected-content/creator-recovery-wraps");
+        let path = root.join(format!("{}.bin", hex::encode(mint_id.as_bytes())));
+        crate::protected_content_runtime::write_owner_only_bytes(
+            &path,
+            b"conflicting creator recovery sidecar",
+        )
+        .unwrap();
         let request = FullRecoveryBundleImportRequest {
             schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
-            principal_id: admin.principal_id,
-            localhost_root: admin.localhost_root,
+            principal_id: admin.principal_id.clone(),
+            localhost_root: admin.localhost_root.clone(),
             bundle: Some(bundle),
             package: None,
             password: None,
@@ -5894,7 +5982,7 @@ mod tests {
         };
         let body = full_recovery_import_body(&request);
         let intent = full_recovery_bundle_import_intent(&body);
-        let step_up = super::super::gateway::issue_passkey_step_up_token_for_test(
+        let first_step_up = super::super::gateway::issue_passkey_step_up_token_for_test(
             destination.path(),
             &admin.system_token,
             super::super::gateway::SYSTEM_CAPSULE_ID,
@@ -5902,11 +5990,78 @@ mod tests {
             &intent,
         )
         .unwrap();
-        let mut headers = full_recovery_import_headers(&admin.system_token);
-        headers.insert("x-elastos-step-up-token", step_up.parse().unwrap());
+        let mut first_headers = full_recovery_import_headers(&admin.system_token);
+        first_headers.insert("x-elastos-step-up-token", first_step_up.parse().unwrap());
+        let first_response = full_recovery_bundle_import(
+            State(destination_state.clone()),
+            first_headers,
+            axum::body::Bytes::from(body.clone()),
+        )
+        .await;
+        let first_status = first_response.status();
+        let first_body = axum::body::to_bytes(first_response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_ne!(first_status, StatusCode::OK);
+        assert!(
+            String::from_utf8_lossy(&first_body)
+                .contains("creator recovery wrap conflicts with an existing mint"),
+            "{}",
+            String::from_utf8_lossy(&first_body),
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"conflicting creator recovery sidecar"
+        );
+        assert_eq!(
+            serde_json::to_value(
+                crate::auth::load_principal_for_proof_binding(
+                    destination.path(),
+                    &original_proof_binding_id,
+                )
+                .unwrap()
+            )
+            .unwrap(),
+            serde_json::to_value(&original_principal).unwrap()
+        );
+        assert!(crate::auth::is_auth_session_active(
+            destination.path(),
+            &original_context.session_id,
+            crate::auth::now_ts(),
+        )
+        .unwrap());
+        super::super::gateway::require_home_launch_token_context(
+            destination.path(),
+            &home_token_headers(&admin.system_token),
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+        )
+        .expect("the destination System grant must survive a sidecar conflict");
+        assert!(!crate::auth::load_auth_state(destination.path())
+            .unwrap()
+            .audit
+            .iter()
+            .any(|event| {
+                event.event_type == "auth.recovery_kit.reassigned" && event.result == "ok"
+            }));
+
+        std::fs::remove_file(&path).unwrap();
+        let retry_step_up = super::super::gateway::issue_passkey_step_up_token_for_test(
+            destination.path(),
+            &admin.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.import",
+            &intent,
+        )
+        .unwrap();
+        let mut retry_headers = full_recovery_import_headers(&admin.system_token);
+        retry_headers.insert("x-elastos-step-up-token", retry_step_up.parse().unwrap());
+        crate::auth::inject_recovery_reassignment_test_fault(
+            destination.path(),
+            crate::auth::RecoveryReassignmentTestFault::PostCommitOutcomeSign,
+        );
         let response = full_recovery_bundle_import(
-            State(destination_state),
-            headers,
+            State(destination_state.clone()),
+            retry_headers,
             axum::body::Bytes::from(body),
         )
         .await;
@@ -5920,6 +6075,22 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&response_body)
         );
+        let response_value = serde_json::from_slice::<Value>(&response_body).unwrap();
+        assert_eq!(response_value["status"], "reassigned");
+        assert_eq!(
+            response_value["runtime_audit"]["status"],
+            RUNTIME_AUDIT_INCOMPLETE
+        );
+        assert_eq!(
+            response_value["runtime_audit"]["reason_code"],
+            RUNTIME_AUDIT_REASON_UNAVAILABLE
+        );
+        assert!(!crate::auth::is_auth_session_active(
+            destination.path(),
+            &original_context.session_id,
+            crate::auth::now_ts(),
+        )
+        .unwrap());
 
         assert_eq!(
             crate::protected_content_runtime::load_creator_recovery_wrap(
@@ -5927,12 +6098,8 @@ mod tests {
                 mint_id,
             )
             .unwrap(),
-            Some(expected_wrap)
+            Some(expected_wrap.clone())
         );
-        let root = destination
-            .path()
-            .join("protected-content/creator-recovery-wraps");
-        let path = root.join(format!("{}.bin", hex::encode(mint_id.as_bytes())));
         assert_eq!(
             std::fs::metadata(root).unwrap().permissions().mode() & 0o777,
             0o700
@@ -5940,6 +6107,132 @@ mod tests {
         assert_eq!(
             std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+
+        assert!(matches!(
+            RuntimeMintJournal::new(destination.path().join("protected-content/runtime-mint"))
+                .load(mint_id),
+            Err(elastos_protected_content_runtime::RuntimeMintJournalError::NotFound)
+        ));
+        let recovered_principal_id = response_value["principal_id"].as_str().unwrap();
+        let recovered_localhost_root = response_value["localhost_root"].as_str().unwrap();
+        let recovered_home_token = response_value["home_token"].as_str().unwrap();
+        let recovered_system_token = response_value["system_token"].as_str().unwrap();
+        super::super::gateway::require_home_launch_token_context(
+            destination.path(),
+            &home_token_headers(recovered_home_token),
+            HOME_CAPSULE_ID,
+        )
+        .expect("post-commit audit signing failure must preserve the replacement Home grant");
+        super::super::gateway::require_home_launch_token_context(
+            destination.path(),
+            &home_token_headers(recovered_system_token),
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+        )
+        .expect("post-commit audit signing failure must preserve the replacement System grant");
+        let reexport_intent = json!({
+            "principal_id": recovered_principal_id,
+            "localhost_root": recovered_localhost_root,
+            "label": "Creator recovery second generation",
+            "download_password": null,
+        });
+        let reexport_step_up = super::super::gateway::issue_passkey_step_up_token_for_test(
+            destination.path(),
+            recovered_system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.export",
+            &reexport_intent,
+        )
+        .unwrap();
+        let second_generation_bundle = full_recovery_bundle_export_inner(
+            &destination_state,
+            &home_token_headers(recovered_system_token),
+            FullRecoveryBundleExportRequest {
+                profile_display_name: None,
+                schema: FULL_RECOVERY_BUNDLE_EXPORT_REQUEST_SCHEMA.to_string(),
+                principal_id: recovered_principal_id.to_string(),
+                localhost_root: recovered_localhost_root.to_string(),
+                label: Some("Creator recovery second generation".to_string()),
+                step_up_token: reexport_step_up,
+                download_password: None,
+            },
+        )
+        .await
+        .unwrap();
+        let reexported = second_generation_bundle["creator_recovery_wraps"]
+            .as_array()
+            .unwrap();
+        assert_eq!(reexported.len(), 1);
+        assert_eq!(reexported[0]["mint_id"], hex::encode(mint_id.as_bytes()));
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(
+                    reexported[0]["canonical_creator_recovery_wrap"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .unwrap(),
+            expected_wrap.canonical_bytes().unwrap()
+        );
+
+        let fresh_destination = tempfile::tempdir().unwrap();
+        let fresh_admin = passkey_add_account(
+            fresh_destination.path(),
+            "creator-recovery-second-generation-destination",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let fresh_registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+        fresh_registry
+            .register_sub_provider("wallet", Arc::new(EmptyRecoveryWalletProvider))
+            .await
+            .unwrap();
+        let mut fresh_state = test_gateway_state(fresh_destination.path());
+        fresh_state.provider_registry = Some(fresh_registry);
+        let fresh_request = FullRecoveryBundleImportRequest {
+            schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
+            principal_id: fresh_admin.principal_id.clone(),
+            localhost_root: fresh_admin.localhost_root.clone(),
+            bundle: Some(second_generation_bundle),
+            package: None,
+            password: None,
+            reassign_to_current_principal: true,
+            did_recovery_proof: None,
+        };
+        let fresh_body = full_recovery_import_body(&fresh_request);
+        let fresh_intent = full_recovery_bundle_import_intent(&fresh_body);
+        let fresh_step_up = super::super::gateway::issue_passkey_step_up_token_for_test(
+            fresh_destination.path(),
+            &fresh_admin.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.import",
+            &fresh_intent,
+        )
+        .unwrap();
+        let mut fresh_headers = full_recovery_import_headers(&fresh_admin.system_token);
+        fresh_headers.insert("x-elastos-step-up-token", fresh_step_up.parse().unwrap());
+        let fresh_response = full_recovery_bundle_import(
+            State(fresh_state),
+            fresh_headers,
+            axum::body::Bytes::from(fresh_body),
+        )
+        .await;
+        let fresh_status = fresh_response.status();
+        let fresh_response_body = axum::body::to_bytes(fresh_response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&fresh_response_body)
+        );
+        assert_eq!(
+            crate::protected_content_runtime::load_creator_recovery_wrap(
+                fresh_destination.path(),
+                mint_id,
+            )
+            .unwrap(),
+            Some(expected_wrap)
         );
     }
 
@@ -5969,23 +6262,31 @@ mod tests {
             "canonical_creator_recovery_wrap": URL_SAFE_NO_PAD.encode(canonical),
         });
 
-        let destination = tempfile::tempdir().unwrap();
-        let absent = json!({"schema": FULL_RECOVERY_BUNDLE_SCHEMA});
-        let prepared =
-            crate::protected_content_runtime::prepare_creator_recovery_wraps_from_bundle(
-                &absent, &kit,
+        for bundle in [
+            json!({"schema": FULL_RECOVERY_BUNDLE_SCHEMA}),
+            json!({
+                "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
+                "creator_recovery_wraps": [],
+            }),
+        ] {
+            let destination = tempfile::tempdir().unwrap();
+            let prepared =
+                crate::protected_content_runtime::prepare_creator_recovery_wraps_from_bundle(
+                    &bundle, &kit,
+                )
+                .unwrap();
+            crate::protected_content_runtime::restore_prepared_creator_recovery_wraps(
+                destination.path(),
+                prepared,
             )
             .unwrap();
-        crate::protected_content_runtime::restore_prepared_creator_recovery_wraps(
-            destination.path(),
-            prepared,
-        )
-        .unwrap();
-        assert!(!destination
-            .path()
-            .join("protected-content/creator-recovery-wraps")
-            .exists());
+            assert!(!destination
+                .path()
+                .join("protected-content/creator-recovery-wraps")
+                .exists());
+        }
 
+        let destination = tempfile::tempdir().unwrap();
         for bad_entry in [
             json!({
                 "mint_id": "../creator-recovery-wraps/escape.bin",
