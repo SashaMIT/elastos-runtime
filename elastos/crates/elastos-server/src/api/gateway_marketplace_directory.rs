@@ -428,13 +428,14 @@ pub(in crate::api::gateway) fn mark_held_market_catalog_items(
             item.content_kind = held_listing_content_kind(data_dir, &local.mint_id);
             item.access_state = local.access_state.clone();
         }
-        if item.access_state == "available"
-            && bought.iter().any(|record| {
-                record.item.chain_namespace == chain_namespace
-                    && record.item.ledger.eq_ignore_ascii_case(&item.ledger)
-                    && record.item.token_id.eq_ignore_ascii_case(&item.token_id)
-            })
-        {
+        if matches!(
+            item.access_state.as_str(),
+            "available" | "price_unavailable"
+        ) && bought.iter().any(|record| {
+            record.item.chain_namespace == chain_namespace
+                && record.item.ledger.eq_ignore_ascii_case(&item.ledger)
+                && record.item.token_id.eq_ignore_ascii_case(&item.token_id)
+        }) {
             item.access_state = "purchased".to_string();
         }
     }
