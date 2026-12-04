@@ -298,11 +298,18 @@ function harness({
         url,
         body: JSON.parse(options.body),
         token: options.headers["x-elastos-home-token"],
+        signal: options.signal,
       });
       const reply = replies.shift();
       if (!reply) throw new Error("no reply queued");
       if (reply.wait) await reply.wait;
-      return { ok: reply.ok !== false, text: async () => JSON.stringify(reply.payload) };
+      return {
+        ok: reply.ok !== false,
+        text: async () => {
+          if (reply.bodyWait) await reply.bodyWait;
+          return JSON.stringify(reply.payload);
+        },
+      };
     },
     mediaSourceClass: class extends FakeMediaSource {
       constructor() {
@@ -329,12 +336,15 @@ function harness({
     clearTimeoutImpl: () => {},
     ...(requestTimers
       ? {
-          requestTimeoutMs: 25,
-          setRequestTimeoutImpl: (handler) => {
-            requestTimers.push(handler);
-            return requestTimers.length;
+          setRequestTimeoutImpl: (handler, delay) => {
+            const timer = { handler, delay };
+            requestTimers.push(timer);
+            return timer;
           },
-          clearRequestTimeoutImpl: () => {},
+          clearRequestTimeoutImpl: (timer) => {
+            const index = requestTimers.indexOf(timer);
+            if (index !== -1) requestTimers.splice(index, 1);
+          },
         }
       : {}),
   });
@@ -608,19 +618,75 @@ test("a media element playback failure offers Retry", async () => {
   assert.equal(world.overlayChildren()[0].textContent, "Retry");
 });
 
-test("a provider request that exceeds its bound fails with Retry", async () => {
+test("Player keeps the same read pending through slow Runtime server failover", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { promise, resolve } = Promise.withResolvers();
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      { ...partReply("init"), wait: promise },
+      partReply("segment"),
+    ],
+  });
+  const playing = world.controller.startPlayback();
+  try {
+    await turns(8);
+    // Each unanswered server can spend 5 s connecting and 30 s on its reply.
+    for (let lost = 0; lost < 3; lost += 1) {
+      t.mock.timers.tick(35_000);
+      await turns(2);
+      assert.equal(world.requests[1].signal.aborted, false);
+      assert.deepEqual(readsOf(world), [["init", HANDLE]]);
+    }
+    t.mock.timers.tick(34_999);
+    resolve();
+    await playing;
+    assert.deepEqual(readsOf(world), [["init", HANDLE], [0, HANDLE]]);
+    assert.equal(world.controller.getState().failed, false);
+    assert.equal(world.elements.get("player-status").textContent, "Playing");
+  } finally {
+    resolve();
+    world.controller.dispose();
+  }
+});
+
+test("closing Player cancels a pending read and returns its session", async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      { ...partReply("init"), wait: promise },
+      { payload: { status: "ok", data: {} } },
+    ],
+  });
+  const playing = world.controller.startPlayback();
+  try {
+    await turns(8);
+    world.controller.dispose();
+    assert.equal(world.requests[1].signal.aborted, true);
+    assert.deepEqual(closesOf(world).map((request) => request.body.viewer_session_handle), [HANDLE]);
+  } finally {
+    resolve();
+    await within(playing);
+  }
+});
+
+test("a stalled provider response body is aborted at the open deadline and offers Retry", async () => {
   const requestTimers = [];
   const world = harness({
     requestTimers,
-    replies: [{ wait: new Promise(() => {}) }],
+    replies: [{ payload: {}, bodyWait: new Promise(() => {}) }],
   });
   const attempt = world.controller.startPlayback();
   await new Promise((resolve) => setImmediate(resolve));
-  requestTimers.shift()();
+  assert.ok(requestTimers[0].delay > 16 * 65_000, "opening can prepare all eligible members");
+  requestTimers[0].handler();
+  assert.equal(world.requests[0].signal.aborted, true);
   await attempt;
 
   assert.equal(world.controller.getState().failed, true);
   assert.equal(world.controller.getState().retryOffered, true);
+  assert.equal(requestTimers.length, 0);
 });
 
 test("a copy being prepared is waited through, with an estimate and no wallet ask", () => {
@@ -1262,21 +1328,29 @@ function renewalRequired() {
 
 const opensOf = (world) => world.requests.filter((request) => request.url.endsWith("open_viewer"));
 
-test("renewal_required_reopens_and_resumes_at_the_same_position", async () => {
+test("renewal_required_reopens_and_resumes_at_the_same_position", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { promise, resolve } = Promise.withResolvers();
   const world = harness({
     replies: [
       { payload: { status: "ok", data: openData({ segment_count: 3 }) } },
       partReply("init"),
       partReply("seg0"),
       // The rights expired: this read is answered with the one reopen.
-      renewalRequired(),
+      { ...renewalRequired(), wait: promise },
       { payload: { status: "ok", data: openData({ segment_count: 3, viewer_session_handle: RENEWED }) } },
       partReplyFor("seg1", RENEWED),
       partReplyFor("seg2", RENEWED),
     ],
   });
 
-  await within(world.controller.startPlayback());
+  const playing = world.controller.startPlayback();
+  await turns(16);
+  assert.equal(readsOf(world).length, 3, "the expired read is in flight");
+  // Runtime closes four sessions before returning its typed renewal answer.
+  t.mock.timers.tick(4 * 65_000);
+  resolve();
+  await playing;
 
   assert.equal(world.controller.getState().failed, false);
   assert.equal(opensOf(world).length, 2, "one open for the session, one at rights expiry");
