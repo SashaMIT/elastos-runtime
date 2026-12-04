@@ -1609,9 +1609,16 @@ fn dismiss_retires_superseded_terms_and_preserves_later_approvals() {
     let data_dir = dir.path().join("owner");
     owner_only_dir(&data_dir);
     let card = labelled_card("Bob", "Oslo", STORAGE);
-    for days in [182, 365, 730] {
+    for days in [182, 365, 730, 90] {
         plant_approved(&data_dir, &card, days);
     }
+    // A second profile can point at the same node. The pool slot belongs to
+    // the receiving Home, as it does when a newer approval replaces a term.
+    let mut stored = load_records(&data_dir).unwrap();
+    stored[0].recipient_profile_did = "did:key:z6MkOldNodeProfile".to_owned();
+    stored[3].recipient_home = "did:key:z6MkOtherHome".to_owned();
+    stored[3].decided_at = stored[0].decided_at;
+    store_records(&data_dir, &stored).unwrap();
     let records = node_requests_view(&data_dir, NOW + 70).unwrap();
     let selected = records
         .iter()
@@ -1619,7 +1626,7 @@ fn dismiss_retires_superseded_terms_and_preserves_later_approvals() {
         .unwrap();
     dismiss_request(&data_dir, &selected.request_id, NOW + 80).unwrap();
     for record in node_requests_view(&data_dir, NOW + 90).unwrap() {
-        if record.term_days == 730 {
+        if matches!(record.term_days, 730 | 90) {
             assert_eq!(record.state, OwnerRequestState::Approved);
             assert!(record.card.is_some());
         } else {
