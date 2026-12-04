@@ -6468,6 +6468,16 @@ async fn a_pool_mint_completes_while_a_member_cannot_record_the_minters_admissio
         .create(&journal_owner)
         .unwrap();
     let journal_root = journal_owner.join("runtime-mint");
+    let mint_share = elastos_protected_content_runtime::sign_pool_mint_share(
+        &descriptor,
+        draft.key_envelope(),
+        kid,
+        8453,
+        [0x11; 20],
+        minter,
+        &|bytes| minter_key.sign(bytes).to_bytes(),
+    )
+    .unwrap();
     let coordinator = RuntimeMintCoordinator::new(
         RuntimeMintJournal::new(journal_root.clone()),
         minter,
@@ -6475,9 +6485,7 @@ async fn a_pool_mint_completes_while_a_member_cannot_record_the_minters_admissio
         selected,
     )
     .unwrap()
-    .with_pool_provisioning(RuntimeMintPoolProvisioning::new(
-        descriptor, kid, 8453, [0x11; 20],
-    ));
+    .with_pool_provisioning(RuntimeMintPoolProvisioning::new(descriptor, mint_share));
 
     // The member cannot record the admission.
     let blocked =

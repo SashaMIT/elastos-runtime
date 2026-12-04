@@ -53,12 +53,12 @@ pub(super) const RUNTIME_POOL_MINT_SHARE_SCHEMA_V1: &str =
     "elastos.protected-content.runtime-pool-mint/v2";
 
 /// What a pool-minted listing carries (S7I-F2): this Runtime's signed share
-/// statement for the item, kept per mint once its custody is provisioned.
+/// statement for the item, retained before the first pool custody dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RuntimePoolMintRecordV2 {
     pub(super) schema: String,
-    /// Standard base64 of the `SignedPoolMintShareV1` canonical bytes.
+    /// Standard base64 of the original signed V1 or V2 canonical share bytes.
     pub(crate) mint_share_base64: String,
 }
 

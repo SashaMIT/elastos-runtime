@@ -333,24 +333,12 @@ pub struct RuntimeMintCoordinator<'a> {
 #[derive(Debug, Clone)]
 pub struct RuntimeMintPoolProvisioning {
     descriptor: SignedPoolDescriptorAnyV1,
-    content_access_id: ContentAccessIdV1,
-    origin_chain_id: u64,
-    rights_contract: [u8; 20],
+    share: SignedPoolMintShareAnyV1,
 }
 
 impl RuntimeMintPoolProvisioning {
-    pub fn new(
-        descriptor: SignedPoolDescriptorAnyV1,
-        content_access_id: ContentAccessIdV1,
-        origin_chain_id: u64,
-        rights_contract: [u8; 20],
-    ) -> Self {
-        Self {
-            descriptor,
-            content_access_id,
-            origin_chain_id,
-            rights_contract,
-        }
+    pub fn new(descriptor: SignedPoolDescriptorAnyV1, share: SignedPoolMintShareAnyV1) -> Self {
+        Self { descriptor, share }
     }
 
     pub fn descriptor(&self) -> &SignedPoolDescriptorAnyV1 {
@@ -467,6 +455,16 @@ impl<'a> RuntimeMintCoordinator<'a> {
         now_unix_seconds: u64,
     ) -> Result<RuntimeMintCoordinatorOutcome, RuntimeMintCoordinatorError> {
         self.require_selected_match_draft(draft)?;
+        if let Some(pool) = &self.pool {
+            if pool.share.pool() != pool.descriptor.pool()
+                || pool.share.minter_runtime_issuer() != self.expected_runtime_issuer
+            {
+                return Err(RuntimeMintCoordinatorError::OperationAuthority);
+            }
+            pool.share
+                .verify_for_item(draft.key_envelope(), draft.content_access_id())
+                .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
+        }
         match self.journal.load(draft.mint_id()) {
             Ok(existing) => {
                 if let Some(outcome) = self.outcome_from_persisted(&existing)? {
@@ -615,19 +613,10 @@ impl RuntimeMintCoordinator<'_> {
             self.sign_statement.as_ref(),
             dispatched_at,
         )?;
-        let mint_share = sign_pool_mint_share(
-            &pool.descriptor,
-            draft.key_envelope(),
-            pool.content_access_id,
-            pool.origin_chain_id,
-            pool.rights_contract,
-            self.expected_runtime_issuer,
-            self.sign_statement.as_ref(),
-        )?;
         let request = PoolCustodyRequestV1::new_provision_pool_node_share(
             &record,
             &statement,
-            &mint_share,
+            &pool.share,
             &pool.descriptor,
         )
         .map_err(|_| RuntimeMintCoordinatorError::OperationAuthority)?;
@@ -1600,7 +1589,7 @@ mod tests {
         }
     }
 
-    fn pool_provisioning(kid: ContentAccessIdV1) -> RuntimeMintPoolProvisioning {
+    fn pool_provisioning(draft: &RuntimeMintDraft) -> RuntimeMintPoolProvisioning {
         use elastos_protected_content_contracts::test_fixtures::{
             pool_bundle, pool_descriptor_signed_by, POOL_AUTHORITY_SEED,
         };
@@ -1613,8 +1602,65 @@ mod tests {
             secret.encapsulation_key().to_bytes().into()
         }
         let bundle = pool_bundle(xwing, NOW);
-        let descriptor = pool_descriptor_signed_by(&bundle, 3, NOW, POOL_AUTHORITY_SEED);
-        RuntimeMintPoolProvisioning::new(descriptor.into(), kid, 8453, [0x11; 20])
+        let descriptor = pool_descriptor_signed_by(&bundle, 3, NOW, POOL_AUTHORITY_SEED).into();
+        let share = sign_pool_mint_share(
+            &descriptor,
+            draft.key_envelope(),
+            draft.content_access_id(),
+            8453,
+            [0x11; 20],
+            runtime_issuer(),
+            &sign_statement,
+        )
+        .unwrap();
+        RuntimeMintPoolProvisioning::new(descriptor, share)
+    }
+
+    #[tokio::test]
+    async fn interrupted_pool_mint_sends_exact_restored_v1_bytes_to_each_member() {
+        use elastos_protected_content_contracts::{
+            PoolMintShareStatementV1, SignedPoolMintShareV1,
+        };
+        let temp = tempdir().unwrap();
+        let journal_root = owner_only_journal_root(&temp);
+        let envelope = envelope();
+        let draft = draft_for(&envelope);
+        let mut pool = pool_provisioning(&draft);
+        let legacy = PoolMintShareStatementV1::new(
+            *pool.descriptor.pool(),
+            runtime_issuer(),
+            draft.key_envelope().clone(),
+            draft.content_access_id(),
+        )
+        .unwrap();
+        let signature = sign_statement(&legacy.canonical_bytes().unwrap());
+        pool.share = SignedPoolMintShareV1::new(legacy, signature.to_vec())
+            .unwrap()
+            .into();
+        let expected = pool.share.canonical_bytes().unwrap();
+        let nodes = [1u8, 2, 3].map(|seed| FakePoolNode::new(seed, false));
+        let selected = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| RuntimeMintSelectedNode::new(binding(u8::try_from(i + 1).unwrap()), n))
+            .collect();
+        let coordinator = coordinator_with(RuntimeMintJournal::new(&journal_root), selected)
+            .with_pool_provisioning(pool);
+        for _ in 0..2 {
+            assert!(matches!(
+                coordinator
+                    .provision(&draft, &envelope, NOW + 10)
+                    .await
+                    .unwrap(),
+                RuntimeMintCoordinatorOutcome::CustodyProvisioned { .. }
+            ));
+        }
+        for node in nodes {
+            let requests = node.requests();
+            assert_eq!(requests.len(), 1);
+            let (_, _, saved) = requests[0].provision_contents().unwrap();
+            assert_eq!(saved.canonical_bytes().unwrap(), expected);
+        }
     }
 
     #[tokio::test]
@@ -1624,7 +1670,7 @@ mod tests {
         let envelope = envelope();
         let draft = draft_for(&envelope);
         let nodes = [1u8, 2, 3].map(|seed| FakePoolNode::new(seed, false));
-        let pool = pool_provisioning(draft.content_access_id());
+        let pool = pool_provisioning(&draft);
         let coordinator = coordinator_with(
             RuntimeMintJournal::new(&journal_root),
             vec![
@@ -1694,7 +1740,7 @@ mod tests {
                 RuntimeMintSelectedNode::new(binding(3), &nodes[2]),
             ],
         )
-        .with_pool_provisioning(pool_provisioning(draft.content_access_id()));
+        .with_pool_provisioning(pool_provisioning(&draft));
         assert_eq!(
             coordinator
                 .provision(&draft, &envelope, NOW + 10)

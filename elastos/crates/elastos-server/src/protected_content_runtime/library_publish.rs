@@ -56,12 +56,14 @@ pub(crate) fn runtime_custody_used_pools(
 /// fallback.
 pub(super) const RUNTIME_POOL_MINTS_DIR: &str = "runtime-pool-mints";
 
-const RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V1: &str =
+pub(super) const RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V1: &str =
     "elastos.protected-content.runtime-pool-mint-attempt/v1";
+pub(super) const RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V2: &str =
+    "elastos.protected-content.runtime-pool-mint-attempt/v2";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuntimePoolMintAttemptV1 {
+struct RuntimePoolMintAttempt {
     schema: String,
     /// Standard base64 of the used pool's `SignedPoolDescriptorAnyV1`;
     /// `None` for this Home's own composition.
@@ -90,17 +92,20 @@ pub(super) fn runtime_pool_mint_attempt_path(data_dir: &Path, request_id: Digest
 pub(super) fn recorded_runtime_mint_pool(
     data_dir: &Path,
     request_id: Digest32,
-) -> anyhow::Result<Option<SignedPoolDescriptorAnyV1>> {
-    let Some(record) = read_runtime_pool_mint_file::<RuntimePoolMintAttemptV1>(
+) -> anyhow::Result<Option<(SignedPoolDescriptorAnyV1, String)>> {
+    let Some(record) = read_runtime_pool_mint_file::<RuntimePoolMintAttempt>(
         &runtime_pool_mint_attempt_path(data_dir, request_id),
     )?
     else {
         return Ok(None);
     };
-    if record.schema != RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V1 {
+    if !matches!(
+        record.schema.as_str(),
+        RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V1 | RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V2
+    ) {
         anyhow::bail!("the runtime pool mint attempt has an unknown schema");
     }
-    record
+    let descriptor = record
         .descriptor_base64
         .map(|encoded| {
             decode_canonical_contract_base64(
@@ -109,7 +114,8 @@ pub(super) fn recorded_runtime_mint_pool(
                 "runtime pool mint attempt",
             )
         })
-        .transpose()
+        .transpose()?;
+    Ok(descriptor.map(|descriptor| (descriptor, record.schema)))
 }
 
 /// Records the attempt's pool before its intent is written (S7I-F1).
@@ -131,8 +137,8 @@ pub(super) fn record_runtime_mint_attempt_pool(
     write_runtime_pool_mint_file(
         data_dir,
         &runtime_pool_mint_attempt_path(data_dir, attempt.request_id()),
-        &RuntimePoolMintAttemptV1 {
-            schema: RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V1.to_string(),
+        &RuntimePoolMintAttempt {
+            schema: RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V2.to_string(),
             descriptor_base64,
         },
     )
@@ -164,55 +170,91 @@ pub(crate) fn runtime_custody_mint_pool_choices(data_dir: &Path) -> Vec<Value> {
     choices
 }
 
-/// The provisioned share that names this exact fresh mint and its receiving pool.
-pub(super) struct MintReplicaSource<'a> {
+/// An already-available item can return straight from its mint intent without
+/// entering the provisioning loop. Restore its historic listing share as well.
+pub(super) async fn restore_completed_pool_mint(
+    data_dir: &Path,
+    registry: &ProviderRegistry,
+    mint_id: Digest32,
+    request_id: Digest32,
+    descriptor: Option<&SignedPoolDescriptorAnyV1>,
+    device_key: &elastos_runtime::signature::SigningKey,
+) -> anyhow::Result<()> {
+    let Some(descriptor) = descriptor else {
+        return Ok(());
+    };
+    if runtime_pool_mint_record(data_dir, mint_id)?.is_some() {
+        return Ok(());
+    }
+    let record = runtime_mint_journal(data_dir).load(mint_id)?;
+    let availability = record
+        .content_availability()
+        .ok_or_else(|| anyhow::anyhow!("completed pool mint lacks availability"))?;
+    anyhow::ensure!(
+        availability.expected_provider_did()
+            == elastos_identity::encode_did_key(&device_key.verifying_key())?,
+        "completed pool mint belongs to another Home"
+    );
+    let draft = record.draft();
+    let policy = resolve_runtime_rights_policy(
+        registry,
+        draft.encrypted_content(),
+        draft.content_access_id(),
+        RightsActionV1::View,
+    )
+    .await?;
+    record_runtime_pool_mint(
+        data_dir,
+        draft,
+        descriptor,
+        policy.body(),
+        device_key,
+        Some(request_id),
+    )?;
+    Ok(())
+}
+
+/// One immutable signed statement for custody dispatch, listing and availability.
+pub(super) struct PreparedPoolMint<'a> {
     data_dir: &'a Path,
     descriptor: &'a SignedPoolDescriptorAnyV1,
     statement: elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
 }
 
-impl<'a> MintReplicaSource<'a> {
-    pub(super) fn record(
+impl<'a> PreparedPoolMint<'a> {
+    pub(super) fn prepare(
         data_dir: &'a Path,
         draft: &RuntimeMintDraft,
         descriptor: Option<&'a SignedPoolDescriptorAnyV1>,
         policy: &RightsPolicyBodyV1,
         device_key: &elastos_runtime::signature::SigningKey,
+        request_id: Digest32,
     ) -> anyhow::Result<Option<Self>> {
-        use elastos_protected_content_contracts::SignedPoolMintShareAnyV1;
         let Some(descriptor) = descriptor else {
             return Ok(None);
         };
-        let record = record_runtime_pool_mint(data_dir, draft, descriptor, policy, device_key)?;
-        let statement: SignedPoolMintShareAnyV1 = decode_canonical_contract_base64(
-            &record.mint_share_base64,
-            MAX_RUNTIME_POOL_MINT_FILE_BYTES,
-            "mint replica share",
+        let statement = record_runtime_pool_mint(
+            data_dir,
+            draft,
+            descriptor,
+            policy,
+            device_key,
+            Some(request_id),
         )?;
-        anyhow::ensure!(
-            statement.pool() == descriptor.pool()
-                && statement.minter_runtime_issuer().as_bytes()
-                    == &device_key.verifying_key().to_bytes(),
-            "recorded mint replica share does not match this Home and pool"
-        );
-        statement
-            .verify_for_item_on_origin(
-                draft.key_envelope(),
-                draft.content_access_id(),
-                policy.chain_id(),
-                *policy.contract_address().as_bytes(),
-            )
-            .map_err(|_| anyhow::anyhow!("recorded mint replica share does not match this mint"))?;
-        // A provisioned V1 attempt keeps its original availability path. Only a
-        // chain- and contract-bound V2 share can authorize the pre-listing transfer.
-        if matches!(statement, SignedPoolMintShareAnyV1::V1(_)) {
-            return Ok(None);
-        }
         Ok(Some(Self {
             data_dir,
             descriptor,
             statement,
         }))
+    }
+
+    pub(super) fn provisioning(
+        &self,
+    ) -> elastos_protected_content_runtime::RuntimeMintPoolProvisioning {
+        elastos_protected_content_runtime::RuntimeMintPoolProvisioning::new(
+            self.descriptor.clone(),
+            self.statement.clone(),
+        )
     }
 }
 
@@ -220,7 +262,7 @@ pub(super) async fn publish_protected_mint_directory(
     registry: &ProviderRegistry,
     directory: &Path,
     requirement: &RuntimeContentAvailabilityRequirement,
-    replicas: Option<&MintReplicaSource<'_>>,
+    replicas: Option<&PreparedPoolMint<'_>>,
 ) -> anyhow::Result<(String, Vec<u8>)> {
     use crate::content::{ContentPublishRequirements, LOCAL_PIN_AVAILABILITY_POLICY};
     let requirements = ContentPublishRequirements::new(
@@ -239,7 +281,9 @@ pub(super) async fn publish_protected_mint_directory(
         )
     };
     let phase = RuntimeCustodyPhase::begin("content_publish", directory.display().to_string());
-    let Some(source) = replicas else {
+    // Legacy shares authorize custody provisioning only. They retain the complete
+    // original availability requirement and cannot open a pre-listing scope.
+    let Some(source) = replicas.filter(|source| source.statement.origin().is_some()) else {
         let cid = publish(requirements).await?;
         phase.ok();
         let phase = RuntimeCustodyPhase::begin("availability_receipt", &cid);
@@ -297,7 +341,7 @@ pub(super) async fn publish_and_verify_protected_content_dash_availability(
     protected_content_dir: &Path,
     head: &CencDashMediaIdentityV2,
     requirement: &RuntimeContentAvailabilityRequirement,
-    replicas: Option<&MintReplicaSource<'_>>,
+    replicas: Option<&PreparedPoolMint<'_>>,
     now_unix_seconds: impl Fn() -> u64,
 ) -> anyhow::Result<RuntimeVerifiedContentAvailability> {
     validate_protected_content_availability_requirement(requirement)?;
@@ -1112,6 +1156,15 @@ pub(crate) async fn publish_runtime_custody_library_object(
         mint_pool.completed_local_mint,
     )?;
     if let Some(mint_id) = mint_intent.completed_mint_id() {
+        restore_completed_pool_mint(
+            data_dir,
+            &registry,
+            mint_id,
+            mint_intent.request_id(),
+            used_pool.as_ref(),
+            &device_key,
+        )
+        .await?;
         return load_completed_runtime_mint_facts(&mint_journal, &input, mint_id);
     }
     if remote_enabled {
@@ -1143,6 +1196,15 @@ pub(crate) async fn publish_runtime_custody_library_object(
     }
     if mint_intent.protect_settled_closed_before_draft() {
         if let Some(mint_id) = adopt_settled_runtime_mint_record(&mint_journal, &mint_intent)? {
+            restore_completed_pool_mint(
+                data_dir,
+                &registry,
+                mint_id,
+                mint_intent.request_id(),
+                used_pool.as_ref(),
+                &device_key,
+            )
+            .await?;
             return load_completed_runtime_mint_facts(&mint_journal, &input, mint_id);
         }
     }
@@ -1203,15 +1265,16 @@ pub(crate) async fn publish_runtime_custody_library_object(
     )
     .map_err(|_| anyhow::anyhow!("Runtime custody mint coordinator is invalid"))?
     .with_dispatch_clock(crate::auth::now_ts);
-    if let Some(descriptor) = &used_pool {
-        coordinator = coordinator.with_pool_provisioning(
-            elastos_protected_content_runtime::RuntimeMintPoolProvisioning::new(
-                descriptor.clone(),
-                mint_intent.content_access_id(),
-                policy.body().chain_id(),
-                *policy.body().contract_address().as_bytes(),
-            ),
-        );
+    let replicas = PreparedPoolMint::prepare(
+        data_dir,
+        &mint_draft,
+        used_pool.as_ref(),
+        policy.body(),
+        &device_key,
+        mint_intent.request_id(),
+    )?;
+    if let Some(mint) = &replicas {
+        coordinator = coordinator.with_pool_provisioning(mint.provisioning());
     }
     match coordinator
         .provision(&mint_draft, &protected.envelope, now)
@@ -1234,13 +1297,6 @@ pub(crate) async fn publish_runtime_custody_library_object(
         nodes = mint_draft.nodes().len(),
         "runtime custody publish: custody provisioned"
     );
-    let replicas = MintReplicaSource::record(
-        data_dir,
-        &mint_draft,
-        used_pool.as_ref(),
-        policy.body(),
-        &device_key,
-    )?;
     let content_id = runtime_protected_content_id(mint_draft.encrypted_content())?;
     let publisher_profile_did = load_runtime_custody_profile_did(data_dir, &input.principal_id)?;
     let requirement = RuntimeContentAvailabilityRequirement::new(

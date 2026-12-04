@@ -1477,16 +1477,29 @@ async fn resumed_v1_document_mint_preserves_share_and_availability_route() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn interrupted_pool_mint_restores_the_terminal_v1_video_and_document_share() {
+    check_pool_mint_availability(PoolMintFixture::LegacyMissing { completed: true }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_pool_mint_restores_the_partial_v1_video_and_document_share() {
+    check_pool_mint_availability(PoolMintFixture::LegacyMissing { completed: false }).await;
+}
+
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum PoolMintFixture {
     Fresh,
     LegacyVideo,
     LegacyDocument,
+    LegacyMissing { completed: bool },
 }
 
 #[cfg(unix)]
 async fn check_pool_mint_availability(fixture: PoolMintFixture) {
-    use super::super::{MintReplicaSource, PROTECTED_CONTENT_REPLICATION_POLICY};
+    use super::super::{PreparedPoolMint, PROTECTED_CONTENT_REPLICATION_POLICY};
     use elastos_protected_content_contracts::test_fixtures::{
         key_envelope_for, pool_bundle, pool_descriptor_routed, POOL_AUTHORITY_SEED,
     };
@@ -1546,7 +1559,11 @@ async fn check_pool_mint_availability(fixture: PoolMintFixture) {
             1,
         ),
     ] {
+        if matches!(fixture, PoolMintFixture::LegacyMissing { .. }) && reported_replicas == 1 {
+            continue;
+        }
         let resume_v1 = match (fixture, &identity) {
+            (PoolMintFixture::LegacyMissing { .. }, _) => true,
             (PoolMintFixture::Fresh, _) => false,
             (PoolMintFixture::LegacyVideo, RuntimeContentIdentityV1::MediaDash(_))
             | (PoolMintFixture::LegacyDocument, RuntimeContentIdentityV1::Object(_)) => true,
@@ -1569,6 +1586,17 @@ async fn check_pool_mint_availability(fixture: PoolMintFixture) {
         )
         .unwrap();
         let path = super::super::runtime_pool_mint_path(home.path(), draft.mint_id());
+        let request_id = digest(91);
+        let attempt_path = super::super::runtime_pool_mint_attempt_path(home.path(), request_id);
+        let attempt_schema = if resume_v1 {
+            super::super::RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V1
+        } else {
+            super::super::RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V2
+        };
+        super::super::write_runtime_pool_mint_file(home.path(), &attempt_path, &json!({
+            "schema": attempt_schema,
+            "descriptor_base64": base64::engine::general_purpose::STANDARD.encode(descriptor.canonical_bytes().unwrap()),
+        })).unwrap();
         let original_record = if resume_v1 {
             use elastos_protected_content_contracts::{
                 PoolMintShareStatementV1, SignedPoolMintShareV1,
@@ -1581,25 +1609,89 @@ async fn check_pool_mint_availability(fixture: PoolMintFixture) {
                 .sign(&statement.canonical_bytes().unwrap())
                 .to_bytes();
             let v1 = SignedPoolMintShareV1::new(statement, sig.to_vec()).unwrap();
-            super::super::write_runtime_pool_mint_file(home.path(), &path, &json!({
-                "schema": super::super::RUNTIME_POOL_MINT_SHARE_SCHEMA_V1,
-                "mint_share_base64": base64::engine::general_purpose::STANDARD.encode(v1.canonical_bytes().unwrap()),
-            })).unwrap();
-            Some(fs::read(&path).unwrap())
+            let expected = super::super::RuntimePoolMintRecordV2 {
+                schema: super::super::RUNTIME_POOL_MINT_SHARE_SCHEMA_V1.to_owned(),
+                mint_share_base64: base64::engine::general_purpose::STANDARD
+                    .encode(v1.canonical_bytes().unwrap()),
+            };
+            if let PoolMintFixture::LegacyMissing { completed } = fixture {
+                let journal = runtime_mint_journal(home.path());
+                journal.persist_bound(&draft).unwrap();
+                for (i, node) in draft.nodes().iter().enumerate() {
+                    journal
+                        .mark_node_effect_started(draft.mint_id(), node.node_public_key())
+                        .unwrap();
+                    let seed = u8::try_from(i + 1).unwrap();
+                    journal
+                        .mark_node_receipt(
+                            draft.mint_id(),
+                            RuntimeMintNodeReceipt::new(
+                                node.node_public_key(),
+                                RuntimeCustodyProvisioningIdV1::new(digest(seed)).unwrap(),
+                                CustodyNodeProvisioningRecordIdentityV1::new(digest(seed + 3), 128)
+                                    .unwrap(),
+                                node.owner_state_root(),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    if !completed {
+                        break;
+                    }
+                }
+                if completed {
+                    journal.mark_custody_provisioned(draft.mint_id()).unwrap();
+                }
+                assert!(!path.exists());
+                // A current-format attempt would necessarily already have its canonical
+                // share. An unexplained loss cannot synthesize replacement authority.
+                let original = fs::read(&attempt_path).unwrap();
+                let mut current: Value = serde_json::from_slice(&original).unwrap();
+                current["schema"] = json!(super::super::RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V2);
+                super::super::write_runtime_pool_mint_file(home.path(), &attempt_path, &current)
+                    .unwrap();
+                assert!(PreparedPoolMint::prepare(
+                    home.path(),
+                    &draft,
+                    Some(&descriptor),
+                    &policy,
+                    &device_key,
+                    request_id
+                )
+                .is_err());
+                assert!(!path.exists());
+                super::super::write_owner_only_bytes(&attempt_path, &original).unwrap();
+            } else {
+                super::super::write_runtime_pool_mint_file(home.path(), &path, &expected).unwrap();
+            }
+            Some(serde_json::to_vec(&expected).unwrap())
         } else {
             None
         };
-        let source =
-            MintReplicaSource::record(home.path(), &draft, Some(&descriptor), &policy, &device_key)
-                .unwrap();
-        assert_eq!(source.is_none(), resume_v1);
+        let prepare = || {
+            PreparedPoolMint::prepare(
+                home.path(),
+                &draft,
+                Some(&descriptor),
+                &policy,
+                &device_key,
+                request_id,
+            )
+            .unwrap()
+        };
+        let source = prepare();
+        assert!(source.is_some());
+        let before_retry = fs::read(&path).unwrap();
+        let _ = prepare();
+        assert_eq!(before_retry, fs::read(&path).unwrap());
         let other_key = elastos_identity::derive_did(&[99; 32]).0;
-        assert!(MintReplicaSource::record(
+        assert!(PreparedPoolMint::prepare(
             home.path(),
             &draft,
             Some(&descriptor),
             &policy,
-            &other_key
+            &other_key,
+            request_id
         )
         .is_err());
         let provider = ContentAvailabilityTestProvider::new(

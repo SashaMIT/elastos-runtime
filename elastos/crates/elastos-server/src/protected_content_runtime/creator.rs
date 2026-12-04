@@ -3499,7 +3499,7 @@ pub(super) async fn publish_and_verify_mint_object_availability(
     protected_content_dir: &Path,
     object_identity: &ChunkedPayloadObjectIdentityV1,
     requirement: &RuntimeContentAvailabilityRequirement,
-    replicas: Option<&MintReplicaSource<'_>>,
+    replicas: Option<&PreparedPoolMint<'_>>,
     now_unix_seconds: impl Fn() -> u64,
 ) -> anyhow::Result<RuntimeVerifiedContentAvailability> {
     validate_protected_content_availability_requirement(requirement)?;
@@ -4458,6 +4458,15 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
         mint_pool.completed_local_mint,
     )?;
     if let Some(mint_id) = mint_intent.completed_mint_id() {
+        restore_completed_pool_mint(
+            data_dir,
+            &registry,
+            mint_id,
+            mint_intent.request_id(),
+            used_pool.as_ref(),
+            &device_key,
+        )
+        .await?;
         return load_completed_runtime_mint_object_facts(&mint_journal, &input, mint_id);
     }
     if remote_enabled {
@@ -4481,6 +4490,15 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
     }
     if mint_intent.protect_settled_closed_before_draft() {
         if let Some(mint_id) = adopt_settled_runtime_mint_record(&mint_journal, &mint_intent)? {
+            restore_completed_pool_mint(
+                data_dir,
+                &registry,
+                mint_id,
+                mint_intent.request_id(),
+                used_pool.as_ref(),
+                &device_key,
+            )
+            .await?;
             return load_completed_runtime_mint_object_facts(&mint_journal, &input, mint_id);
         }
     }
@@ -4542,15 +4560,16 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
     )
     .map_err(|_| anyhow::anyhow!("Runtime custody mint coordinator is invalid"))?
     .with_dispatch_clock(crate::auth::now_ts);
-    if let Some(descriptor) = &used_pool {
-        coordinator = coordinator.with_pool_provisioning(
-            elastos_protected_content_runtime::RuntimeMintPoolProvisioning::new(
-                descriptor.clone(),
-                mint_intent.content_access_id(),
-                policy.body().chain_id(),
-                *policy.body().contract_address().as_bytes(),
-            ),
-        );
+    let replicas = PreparedPoolMint::prepare(
+        data_dir,
+        &mint_draft,
+        used_pool.as_ref(),
+        policy.body(),
+        &device_key,
+        mint_intent.request_id(),
+    )?;
+    if let Some(mint) = &replicas {
+        coordinator = coordinator.with_pool_provisioning(mint.provisioning());
     }
     let step = RuntimeMintStep::begin("custody_provision", &request_id);
     match coordinator
@@ -4574,13 +4593,6 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
         mint_id = %hex::encode(mint_draft.mint_id().as_bytes()),
         "runtime custody publish: object custody provisioned"
     );
-    let replicas = MintReplicaSource::record(
-        data_dir,
-        &mint_draft,
-        used_pool.as_ref(),
-        policy.body(),
-        &device_key,
-    )?;
     let content_id = runtime_protected_content_id(mint_draft.encrypted_content())?;
     let publisher_profile_did = load_runtime_custody_profile_did(data_dir, &input.principal_id)?;
     let requirement = RuntimeContentAvailabilityRequirement::new(
