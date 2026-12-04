@@ -2223,7 +2223,7 @@ pub(crate) enum ServedPoolStatus {
 pub(crate) const CONSENT_ENDING_SECS: u64 = 7 * SECONDS_PER_DAY;
 
 /// Every served pool, for Hosting. `name_of` gives an owner DID's People
-/// name. A root not loaded comes first: it is the one to act on.
+/// name. An ended term takes precedence over the provider's restart state.
 pub(crate) async fn served_pool_items(
     data_dir: &Path,
     registry: Option<&Arc<ProviderRegistry>>,
@@ -2264,9 +2264,8 @@ pub(crate) async fn served_pool_items(
     Ok(items)
 }
 
-/// A served pool's status: a root not loaded needs a restart; an approved
-/// pool its owner has not confirmed waits; under seven days left, the
-/// consent is ending.
+/// A finished term has ended. For a current term, a root on disk needs a
+/// restart until loaded. An unconfirmed pool waits for its owner.
 pub(crate) fn served_pool_status(
     loaded: bool,
     term_end: Option<u64>,
