@@ -226,6 +226,16 @@ export function readLaunchContext(locationLike) {
   };
 }
 
+function requestOpenLibrary({ windowObject, locationObject, homeToken }) {
+  const homeOrigin = readSearchParam(locationObject, "home_origin");
+  if (windowObject.top !== windowObject && homeToken && /^https?:\/\//.test(homeOrigin)
+    && homeOrigin === locationObject.origin) {
+    windowObject.top.postMessage({ type: "home:open-target", target: "library", homeToken }, homeOrigin);
+    return;
+  }
+  windowObject.location.assign("/home/");
+}
+
 function parseJsonObject(text) {
   const value = JSON.parse(text);
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -595,6 +605,7 @@ export function createPlayerController({
   const status = documentObject.getElementById("player-status");
   const overlay = documentObject.getElementById("player-overlay");
   const overlayText = documentObject.getElementById("player-overlay-text");
+  const openLibraryButton = documentObject.getElementById("player-open-library");
   const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
   // Home renews this frame's launch authority before it expires; every
   // request reads the current token.
@@ -636,6 +647,11 @@ export function createPlayerController({
     overlayText.textContent = message;
   }
 
+  function setOpenLibraryVisible(visible) {
+    if (!openLibraryButton) return;
+    openLibraryButton.hidden = !visible;
+  }
+
   function clearRetry() {
     if (retryButton && typeof overlay.removeChild === "function") {
       try {
@@ -648,6 +664,7 @@ export function createPlayerController({
   function showOverlay(message, state = "info", action = null) {
     setStatus(message, state);
     overlay.hidden = false;
+    setOpenLibraryVisible(false);
     clearRetry();
     if (!action) return;
     const button = documentObject.createElement("button");
@@ -676,7 +693,12 @@ export function createPlayerController({
     status.textContent = message;
     status.dataset.state = "ready";
     overlay.hidden = true;
+    setOpenLibraryVisible(false);
   }
+
+  openLibraryButton?.addEventListener("click", () => {
+    requestOpenLibrary({ windowObject, locationObject, homeToken });
+  });
 
   function clearMedia() {
     renditionBuffers = [];
@@ -1055,6 +1077,12 @@ export function createPlayerController({
     // something is unavailable, which would describe an item never named.
     if (!mintId) {
       showOverlay(NOTHING_CHOSEN);
+      status.hidden = true;
+      video.controls = false;
+      setOpenLibraryVisible(true);
+      try {
+        openLibraryButton?.focus?.();
+      } catch {}
       return;
     }
     if (!MINT_ID_HEX_RE.test(mintId)) {

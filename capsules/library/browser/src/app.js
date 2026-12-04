@@ -1104,9 +1104,9 @@ import {
       return object?.metadata?.archive_support?.status === "policy_gated_unsupported_archive_family";
     }
 
-    function showArchiveSupport(object) {
+    async function showArchiveSupport(object) {
       const archiveViewer = viewerOptions(object).find((viewer) => viewer?.id === "archive-manager");
-      if (archiveViewer && openWithViewer(object, archiveViewer.id)) {
+      if (archiveViewer && await openWithViewer(object, archiveViewer.id)) {
         setStatus(`Opening ${object.name || "archive"} in Archive.`);
         return;
       }

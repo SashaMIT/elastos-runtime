@@ -80,10 +80,19 @@ body {
   cursor: default;
 }
 
+.reader-direct-launch[hidden] {
+  display: none;
+}
+
+.reader-stage,
+.reader-direct-launch {
+  grid-row: 2;
+  min-height: 0;
+}
+
 .reader-stage {
   position: relative;
   overflow: hidden;
-  min-height: 0;
 }
 
 .reader-status {

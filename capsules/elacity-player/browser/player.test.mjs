@@ -270,9 +270,10 @@ function harness({
   supported = () => true,
   srcObject = null,
   requestTimers = null,
+  windowObject = { addEventListener() {} },
 }) {
   const elements = new Map(
-    ["player-video", "player-status", "player-overlay", "player-overlay-text"].map((id) => [
+    ["player-video", "player-status", "player-overlay", "player-overlay-text", "player-open-library"].map((id) => [
       id,
       element(id),
     ]),
@@ -290,8 +291,8 @@ function harness({
       getElementById: (id) => elements.get(id),
       createElement: (tag) => element(`created-${tag}`),
     },
-    windowObject: { addEventListener() {} },
-    locationObject: { search, hash: `#home_token=${TOKEN}` },
+    windowObject,
+    locationObject: { origin: "https://home.example", search, hash: `#home_token=${TOKEN}` },
     async fetchImpl(url, options) {
       requests.push({
         url,
@@ -553,8 +554,35 @@ test("a launch with nothing chosen explains where media comes from, once", async
 
   assert.match(world.overlayText(), /Library/);
   assert.doesNotMatch(world.overlayText(), /unavailable/i);
+  assert.equal(world.elements.get("player-open-library").hidden, false);
+  assert.equal(world.elements.get("player-status").hidden, true);
+  assert.equal(world.elements.get("player-video").controls, false);
   assert.equal(world.requests.length, 0, "nothing is asked for");
   assert.equal(world.controller.getState().failed, false);
+});
+
+test("Open Library uses the current Player launch after Home renews it", async () => {
+  const posts = [];
+  const world = harness({
+    search: "?home_origin=https%3A%2F%2Fhome.example",
+    replies: [],
+    windowObject: { addEventListener() {}, top: { postMessage: (...args) => posts.push(args) } },
+  });
+  await world.controller.startPlayback();
+  world.controller.setHomeToken("renewed-token");
+  world.elements.get("player-open-library").listeners.click[0]();
+  assert.deepEqual(posts, [[{ type: "home:open-target", target: "library", homeToken: "renewed-token" }, "https://home.example"]]);
+});
+
+test("a standalone Player can return to Home", async () => {
+  let target = "";
+  const world = harness({
+    replies: [], search: "",
+    windowObject: { addEventListener() {}, location: { assign: (url) => { target = url; } } },
+  });
+  await world.controller.startPlayback();
+  world.elements.get("player-open-library").listeners.click[0]();
+  assert.equal(target, "/home/");
 });
 
 test("a rejected autoplay promise asks the person to tap Play", async () => {

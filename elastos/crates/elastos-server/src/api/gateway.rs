@@ -1565,6 +1565,7 @@ fn gateway_router_with_public_viewer(
             crate::custody_surface::ROUTE_PUBLIC_IPFS,
             get(creator_public_ipfs_read),
         )
+        .route("/api/apps/creator/recovery", get(creator_recovery_status))
         .route("/api/apps/chat-room/summary", get(chat_room_summary))
         .route(
             "/api/apps/chat-room/direct/conversations",

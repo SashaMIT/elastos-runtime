@@ -277,6 +277,16 @@ export function readLaunchContext(locationLike) {
   };
 }
 
+function requestOpenLibrary({ windowObject, locationObject, homeToken }) {
+  const homeOrigin = readSearchParam(locationObject, "home_origin");
+  if (windowObject.top !== windowObject && homeToken && /^https?:\/\//.test(homeOrigin)
+    && homeOrigin === locationObject.origin) {
+    windowObject.top.postMessage({ type: "home:open-target", target: "library", homeToken }, homeOrigin);
+    return;
+  }
+  windowObject.location.assign("/home/");
+}
+
 function parseJsonObject(text) {
   const value = JSON.parse(text);
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -510,6 +520,9 @@ export function createReaderController({
   clearTimeoutImpl = (handle) => clearTimeout(handle),
 } = {}) {
   const stage = documentObject.getElementById("reader-stage");
+  const directLaunch = documentObject.getElementById("reader-direct-launch");
+  const directLaunchCopy = documentObject.getElementById("reader-direct-launch-copy");
+  const openLibraryButton = documentObject.getElementById("reader-open-library");
   const status = documentObject.getElementById("reader-status");
   const kindLabel = documentObject.getElementById("reader-kind");
   const controls = documentObject.getElementById("reader-controls");
@@ -563,7 +576,28 @@ export function createReaderController({
     }
   }
 
+  function hideDirectLaunch() {
+    if (directLaunch) directLaunch.hidden = true;
+    if (stage) stage.hidden = false;
+  }
+
+  function showDirectLaunch(message = NOTHING_CHOSEN) {
+    releaseView();
+    retryButton = null;
+    if (directLaunchCopy) directLaunchCopy.textContent = message;
+    if (directLaunch) directLaunch.hidden = false;
+    if (stage) stage.hidden = true;
+    try {
+      openLibraryButton?.focus?.();
+    } catch {}
+  }
+
+  openLibraryButton?.addEventListener("click", () => {
+    requestOpenLibrary({ windowObject, locationObject, homeToken });
+  });
+
   function showEmpty(message, action = null) {
+    hideDirectLaunch();
     releaseView();
     retryButton = null;
     while (stage.firstChild) stage.removeChild(stage.firstChild);
@@ -963,8 +997,8 @@ export function createReaderController({
     // plainly: it names where files come from instead of reporting that one is
     // unavailable, which would describe a file that was never named.
     if (!mintId) {
-      showEmpty(NOTHING_CHOSEN);
-      setStatus(NOTHING_CHOSEN);
+      showDirectLaunch(NOTHING_CHOSEN);
+      setStatus("");
       return;
     }
     if (!MINT_ID_HEX_RE.test(mintId)) {

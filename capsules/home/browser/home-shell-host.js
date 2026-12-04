@@ -33,6 +33,7 @@ import {
   hideHomeUnlock,
   isHomeAuthError,
   refreshHomeSession,
+  canRequestAppPasskeyStepUp,
   requestPasskeyStepUp,
   profileReadinessActionTarget,
   showHomeUnlock,
@@ -112,7 +113,9 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
   "wallet-walletconnect": new Set(["inbox"]),
   "chat-room": new Set(["library", "people", "inbox"]),
   // META-PUBLIC A4: consent and Stop sharing live in Inbox.
-  creator: new Set(["library", "inbox", "system"]),
+  creator: new Set(["library", "inbox", "marketplace", "system"]),
+  "elacity-player": new Set(["library"]),
+  "elacity-reader": new Set(["library"]),
   "gba-emulator": new Set(["library"]),
   "home-cli": "visible-target",
   "home-gui": "visible-target",
@@ -128,7 +131,6 @@ const SHELL_MESSAGE_DELIVER_TARGET_SOURCES = Object.freeze({
   documents: new Set(["chat-room"]),
   library: new Set(["archive-manager", "browser", "chat-room"]),
 });
-const PASSKEY_STEP_UP_TARGETS = new Set(["custody", "inbox", SYSTEM_APP_ID, "wallet"]);
 const launchedAppContexts = new Map();
 // Archive is launchable but not in the Home summary, so the GUI may launch it
 // only for the exact open its owner app (Library) just asked for.
@@ -2148,7 +2150,7 @@ window.addEventListener("message", (event) => {
       : null;
     if (
       context.kind !== "app-frame"
-      || !PASSKEY_STEP_UP_TARGETS.has(context.targetId)
+      || !canRequestAppPasskeyStepUp(context.targetId, operation)
       || !hasExactMessageKeys(data, ["type", "requestId", "homeToken", "operation", "request"])
       || !requestId
       || requestId.length > 128
@@ -2362,6 +2364,21 @@ window.addEventListener("message", (event) => {
       refuseOpenTarget("Home refused this System settings open.");
       return;
     }
+  }
+  if (context.kind === "app-frame" && context.targetId === "creator" && target === "marketplace") {
+    if (!hasExactMessageKeys(openValidateData, ["type", "target", "query", "homeToken"])
+      || !data.query || typeof data.query !== "object" || Array.isArray(data.query)
+      || !hasExactMessageKeys(data.query, ["listing_uri"])
+      || typeof data.query.listing_uri !== "string" || !data.query.listing_uri.trim()
+      || data.query.listing_uri.length > 2048) {
+      refuseOpenTarget("Home refused this Marketplace listing.");
+      return;
+    }
+  }
+  if (context.kind === "app-frame" && ["elacity-player", "elacity-reader"].includes(context.targetId)
+    && target === "library" && !hasExactMessageKeys(openValidateData, ["type", "target", "homeToken"])) {
+    refuseOpenTarget("Open Library without a query.");
+    return;
   }
   // Marketplace selects a connection window; Wallet remains its launch owner.
   // Home constructs the payload, so app queries cannot become Wallet commands.

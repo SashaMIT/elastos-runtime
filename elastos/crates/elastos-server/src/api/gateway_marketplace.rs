@@ -1,7 +1,8 @@
 use super::*;
 
-const DEFAULT_POOL_CONNECT_OPERATION: &str = "protected_content.default_pool.connect";
-const DEFAULT_POOL_CONNECT_SCHEMA: &str = "elastos.protected-content.default-pool.connect/v1";
+pub(super) const DEFAULT_POOL_CONNECT_OPERATION: &str = "protected_content.default_pool.connect";
+pub(super) const DEFAULT_POOL_CONNECT_SCHEMA: &str =
+    "elastos.protected-content.default-pool.connect/v1";
 const DEFAULT_POOL_CONNECT_STEP_UP_MAX_AGE_SECS: u64 = 180;
 
 #[derive(Deserialize)]

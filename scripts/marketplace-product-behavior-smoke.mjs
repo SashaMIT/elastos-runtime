@@ -68,14 +68,21 @@ assert(
     && js.includes("lastHomeMenuManifestSignature"),
   "Marketplace must publish the accepted Home menu and deduplicate unchanged manifests.",
 );
+const homeCommands = js.slice(
+  js.indexOf("  function handleTrustedHomeMessage("),
+  js.indexOf("  function modelsQueryFromLocation("),
+);
 assert(
-  js.includes('if (event.origin !== "null" || event.source !== window.parent) {')
-    && js.includes('if (data?.type !== "elastos:menu-command" || typeof data.cmd !== "string") {')
-    && js.includes('data?.type === "elastos.marketplace.navigate/v1"')
+  homeCommands.includes('if (event.origin !== "null" || event.source !== window.parent) {')
+    && homeCommands.includes('if (data?.type !== "elastos:menu-command" || typeof data.cmd !== "string") {')
+    && homeCommands.includes('data?.type === "elastos.marketplace.navigate/v1"')
     && js.includes('target: "assistant"')
     && js.includes("function applyModelsLaunch")
     && !js.includes("window.location.origin")
-    && !js.includes('event.source !== window.top'),
+    && !homeCommands.includes('event.source !== window.top')
+    && js.includes('if (event.origin !== homeParentOrigin || event.source !== window.top) return;')
+    && js.includes('result?.type !== "elastos.home.passkey-step-up.result/v1"')
+    && js.includes('result.requestId !== requestId'),
   "Marketplace must accept inbound Home commands only from the opaque parent boundary.",
 );
 assert(
@@ -492,7 +499,9 @@ assert(
 assert(
   marketListingJs.includes('const TOP_OPTIONAL_KEYS = ["offers_truncated", "access_unknown", "custody_route", "access_subject", "no_reachable_holder"];')
     && marketListingJs.includes('export const MARKET_CUSTODY_ROUTES = ["pool", "unresolved"];')
-    && marketListingJs.includes('"This item\'s host servers are temporarily unreachable. Try again shortly."')
+    && marketListingJs.includes("Connect the default hosting pool, then try again.")
+    && cardJs.includes('data-action="connect-default-pool"')
+    && js.includes('if (action === "connect-default-pool")')
     && js.includes('const elsewhere = listing.custodyRoute === "unresolved";')
     && js.includes("notes.push(CUSTODY_ELSEWHERE_COPY);")
     && js.includes("owned: Boolean(ownership) || elsewhere,")
@@ -501,7 +510,7 @@ assert(
     && marketListingJs.includes('if (adoption === "custody_elsewhere") {\n    return CUSTODY_ELSEWHERE_PURCHASE_COPY;')
     && js.includes('showToast(buyRefusalCopy({ code: outcome.kind }), true);')
     && js.includes('showToast(buyRefusalCopy(error.answer) || publicError(error.message, "The purchase did not finish."), true);'),
-  "Marketplace must say an item whose pool this Home cannot reach waits for the pool to be added in Custody.",
+  "Marketplace must offer a default pool connection when this Home cannot reach the item’s pool.",
 );
 
 // A download takes minutes. Its control says so -- disabled, "Downloading…",

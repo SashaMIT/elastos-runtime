@@ -1,5 +1,6 @@
 import { createHomeWalletSignin } from "./wallet-signin-view.mjs?v=wallet-signin-2";
 import {
+  SYSTEM_APP_ID,
   clearHomeAuthorityToken,
   fetchJson,
   setHomeAuthorityToken,
@@ -315,6 +316,15 @@ export async function signOutHome() {
   } finally {
     clearHomeAuthorityToken();
   }
+}
+
+const PASSKEY_STEP_UP_TARGETS = new Set(["custody", "inbox", SYSTEM_APP_ID, "wallet"]);
+
+export function canRequestAppPasskeyStepUp(targetId, operation) {
+  if (targetId === "creator" || targetId === "marketplace") {
+    return operation === "protected_content.default_pool.connect";
+  }
+  return PASSKEY_STEP_UP_TARGETS.has(targetId);
 }
 
 export async function requestPasskeyStepUp(appToken, operation, request, { signal } = {}) {

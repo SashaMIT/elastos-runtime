@@ -123,6 +123,7 @@ const settle = async () => {
 
 const {
   addAccountPasskey,
+  canRequestAppPasskeyStepUp,
   bindHomeUnlock,
   clearPendingRegistration,
   recoveryImportIncompleteMessage,
@@ -178,6 +179,15 @@ test("a busy or unreachable Home is named, not shown as a status code", async ()
 test("passkey sign-in shows the server wait rounded up to whole seconds", async () => {
   routes["/api/auth/passkey/authenticate/begin"] = () => ({status:429,retryAfter:"181",body:"Busy"});
   assert.equal(await signInOnLockFace(), "Sign-in is busy. Try again in 181 seconds.");
+});
+
+test("Creator and Marketplace request passkey approval only for connecting the default pool", () => {
+  for (const actor of ["creator", "marketplace"]) {
+    assert.equal(canRequestAppPasskeyStepUp(actor, "protected_content.default_pool.connect"), true);
+    assert.equal(canRequestAppPasskeyStepUp(actor, "auth.passkey.add"), false);
+  }
+  assert.equal(canRequestAppPasskeyStepUp("library", "protected_content.default_pool.connect"), false);
+  assert.equal(canRequestAppPasskeyStepUp("system", "auth.passkey.add"), true);
 });
 
 test("adding a passkey takes a fresh approval first and carries the System launch", async () => {

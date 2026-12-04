@@ -366,15 +366,38 @@ test("the page going away stops the waiting and leaves nothing ticking", async (
   assert.equal(world.requests.length, 1, "a disposed page asks for nothing more");
 });
 
+function directLaunchElements() {
+  const directLaunch = element("reader-direct-launch");
+  directLaunch.hidden = true;
+  const copy = element("reader-direct-launch-copy");
+  directLaunch.appendChild(copy);
+  const openLibrary = element("reader-open-library");
+  directLaunch.appendChild(openLibrary);
+  const stage = element("reader-stage");
+  return new Map([
+    ["reader-direct-launch", directLaunch],
+    ["reader-direct-launch-copy", copy],
+    ["reader-open-library", openLibrary],
+    ["reader-stage", stage],
+    ["reader-status", element("reader-status")],
+    ["reader-kind", element("reader-kind")],
+    ["reader-controls", element("reader-controls")],
+    ["reader-previous", element("reader-previous")],
+    ["reader-next", element("reader-next")],
+    ["reader-position", element("reader-position")],
+  ]);
+}
+
 test("a launch with nothing chosen explains where files come from, once", async () => {
-  const world = harness({ replies: [] });
+  const elements = directLaunchElements();
+  const posts = [];
   const empty = createReaderController({
     documentObject: {
-      getElementById: (id) => world.elements.get(id),
+      getElementById: (id) => elements.get(id),
       createElement: (tag) => element(`created-${tag}`),
     },
-    windowObject: { addEventListener() {} },
-    locationObject: { search: "", hash: `#home_token=${TOKEN}` },
+    windowObject: { addEventListener() {}, top: { postMessage: (...args) => posts.push(args) } },
+    locationObject: { origin: "https://home.example", search: "?home_origin=https%3A%2F%2Fhome.example", hash: `#home_token=${TOKEN}` },
     fetchImpl: async () => {
       throw new Error("nothing should be asked for");
     },
@@ -383,8 +406,12 @@ test("a launch with nothing chosen explains where files come from, once", async 
 
   await empty.open();
 
-  assert.match(world.statusText(), /Library/);
-  assert.doesNotMatch(world.statusText(), /unavailable/i);
+  assert.match(elements.get("reader-direct-launch-copy").textContent, /Library/);
+  assert.equal(elements.get("reader-direct-launch").hidden, false);
+  assert.equal(elements.get("reader-status").hidden, true);
+  empty.setHomeToken("renewed-token");
+  elements.get("reader-open-library").listeners.click[0]();
+  assert.deepEqual(posts, [[{ type: "home:open-target", target: "library", homeToken: "renewed-token" }, "https://home.example"]]);
   assert.equal(empty.getState().failed, false);
 });
 

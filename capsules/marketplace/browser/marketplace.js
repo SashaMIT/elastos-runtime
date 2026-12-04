@@ -4192,7 +4192,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     window.top.postMessage({
       type: "home:open-target",
       target: "wallet",
-      query: { chain_namespace: "eip155:8453" },
       homeToken,
     }, homeParentOrigin);
   }

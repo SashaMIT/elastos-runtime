@@ -138,7 +138,7 @@ const methodContracts = [
   ["documents", "elastos.documents.editor", "document.publish", "privileged", "user", "full"],
   ["archive-manager", "elastos.archive.viewer", "entry.extract", "write", "user", "event"],
   ["chat-room", "elastos.chat.room", "guest.approve", "privileged", "user", "full"],
-  ["marketplace", "elastos.marketplace.catalog", "capsule.install", "privileged", "user", "full"],
+  ["marketplace", "elastos.marketplace.catalog", "capsules.browse", "read", "runtime_policy", "summary"],
   ["gba-ucity", "elastos.content.asset", "asset.open", "launch", "runtime_policy", "event"],
   ...["wallet-metamask", "wallet-unisat", "wallet-walletconnect"].map((name) => [name, "elastos.wallet.approval-method", "method.connect", "privileged", "user", "event"]),
   ["browser-engine-adapter", "elastos.provider.browser.engine", "launch", "launch", "runtime_policy", "event", "elastos://browser-engine/*", "launch"],

@@ -1507,7 +1507,7 @@ test("gate_open false opens the Creator", async (t) => {
   assert.equal(h.reads.count, 1, "no waiting on a Home that does not share");
 });
 
-test("the Home shell lets the Creator open Inbox and asks no passkey for it", () => {
+test("the Home shell lets Creator open Inbox, Marketplace and System security", () => {
   const host = readFileSync(new URL("../../home/browser/home-shell-host.js", import.meta.url), "utf8");
   const creatorTargets = host.split("\n").find((text) => text.trim().startsWith("creator: new Set("));
   assert.ok(creatorTargets, "the Creator's open targets are declared");
@@ -1518,9 +1518,7 @@ test("the Home shell lets the Creator open Inbox and asks no passkey for it", ()
     /context\.targetId === "creator" && target === "system"[\s\S]*data\.query\.settings !== "security"/,
     "Creator may open System security settings with a tight query",
   );
-  const stepUps = host.split("\n").find((text) => text.startsWith("const PASSKEY_STEP_UP_TARGETS"));
-  assert.ok(stepUps, "PASSKEY_STEP_UP_TARGETS is declared");
-  assert.doesNotMatch(stepUps, /"creator"/);
+  assert.match(creatorTargets, /"marketplace"/);
 });
 
 test("creatorSystemSecurityOpenPayload targets System security settings", () => {

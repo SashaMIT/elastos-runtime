@@ -37,16 +37,19 @@ test("unknown market prices render as unavailable and cannot be bought", () => {
   assert.doesNotMatch(control, /data-action="buy-/);
 });
 
-test("Wallet opens with Base account context", () => {
+test("Wallet opens from Marketplace with the Home token", () => {
   const posted = [];
   const open = new Function("window", "homeParentOrigin", "homeToken", "showToast", `${pageFunction("openWalletForApproval")}; return openWalletForApproval;`)(
-    { top: { postMessage: (message) => posted.push(message) } },
+    { top: { postMessage: (message, origin) => posted.push({ message, origin }) } },
     "https://home.test",
     "launch-token",
     assert.fail,
   );
   open();
-  assert.deepEqual(posted[0].query, { chain_namespace: "eip155:8453" });
+  assert.deepEqual(posted, [{
+    message: { type: "home:open-target", target: "wallet", homeToken: "launch-token" },
+    origin: "https://home.test",
+  }]);
 });
 
 test("Marketplace has a passkey-bound default pool connect request", () => {
