@@ -1210,6 +1210,16 @@ button {
   justify-content: flex-end;
 }
 
+.card-foot:has([data-action="view-offers"]),
+.card-actions:has(> [data-action="view-offers"]) {
+  flex-wrap: wrap;
+}
+
+.card-actions:has(> [data-action="view-offers"]) {
+  margin-inline-start: auto;
+  justify-content: flex-end;
+}
+
 /* A bought item's properties in the item sheet: a label and its value per
    line. Long values are already shortened; anything longer still wraps. */
 .item-properties-list {
