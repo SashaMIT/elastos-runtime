@@ -12998,7 +12998,7 @@ mod tests {
             RecoveryReassignmentTestFault::AuthStateSave,
         );
 
-        commit_recovered_root_reassignment_with_creator_recovery_wraps_for_test(
+        let error = commit_recovered_root_reassignment_with_creator_recovery_wraps_for_test(
             data_dir.path(),
             reassignment,
             prepared,
