@@ -387,6 +387,49 @@ fn lost_reply_retry_after_60_s_is_already_stored_without_replacing_the_record() 
 }
 
 #[test]
+fn pool_retry_preserves_the_exact_signed_mint_share() {
+    let test = pool_release_test(vec![(9, 1)], 1, 0x43);
+    let record = record(&test.envelope);
+    let kid = item_kid(&test);
+    let legacy = mint_share_of(&record, kid, MINTER);
+    let current = mint_share_v2_of(&record, kid, 8453, 0x11);
+    let other_chain = mint_share_v2_of(&record, kid, 1, 0x11);
+    let other_contract = mint_share_v2_of(&record, kid, 8453, 0x22);
+    let statement = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW);
+    let renewed = runtime_custody_provisioning(&record, MINTER, 0xf1, NOW + 90);
+    for accepted in [&legacy, &current] {
+        let temp = temp_root();
+        let shares = store(temp.path());
+        let first = provision(&shares, &record, &statement, accepted, NOW + 1).unwrap();
+        for retry in [&legacy, &current, &other_chain, &other_contract] {
+            let result = provision(&shares, &record, &renewed, retry, NOW + 91);
+            if retry == accepted {
+                let stored = result.unwrap();
+                assert!(stored.already_stored());
+                assert_eq!(
+                    stored.provisioned().receipt(),
+                    first.provisioned().receipt()
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.proves_not_stored());
+                assert!(matches!(
+                    error.into_cause(),
+                    CustodyError::NodeShareStore(NodeLocalShareStoreErrorV1::Conflict)
+                ));
+            }
+        }
+        assert_eq!(
+            shares
+                .accepted_pool_mint_share(runtime_issuer(MINTER), kid)
+                .unwrap()
+                .as_ref(),
+            Some(accepted)
+        );
+    }
+}
+
+#[test]
 fn guard_retry_with_another_kid_is_refused() {
     let temp = temp_root();
     let test = pool_release_test(vec![(9, 1)], 1, 0x43);

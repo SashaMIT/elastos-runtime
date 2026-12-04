@@ -1105,7 +1105,7 @@ impl ShareAuthority {
 
     fn matches_pool_retry(&self, incoming: &Self) -> Result<bool, crate::CustodyError> {
         match (self, incoming) {
-            (Self::PoolMint(_), Self::PoolMint(_)) => Ok(true),
+            (Self::PoolMint(stored), Self::PoolMint(incoming)) => Ok(stored == incoming),
             (Self::Remote(stored), Self::Remote(incoming)) => {
                 // The request stays fixed even when authorization is renewed.
                 // Both admissions are verified separately at their own times.
