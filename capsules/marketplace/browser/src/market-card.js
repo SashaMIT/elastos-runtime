@@ -91,7 +91,8 @@ export function catalogCardControl(listing, ctx) {
   }
   // This Home cannot reach the item's pool: nothing here can be bought,
   // downloaded or opened, held or not, until the pool is added in Custody.
-  const elsewhere = `<span class="store-row-state" ${watch} title="${escapeAttr(CUSTODY_ELSEWHERE_COPY)}">${CUSTODY_UNRESOLVED_LABEL}</span>`;
+  const connect = `<button class="btn btn-ghost ${size}" type="button" data-action="connect-default-pool" ${item}>Connect default hosting pool</button>`;
+  const elsewhere = `<span class="store-row-state" ${watch} title="${escapeAttr(CUSTODY_ELSEWHERE_COPY)}">${CUSTODY_UNRESOLVED_LABEL}</span>${connect}`;
   if (listing.accessState === "purchased" || listing.accessState === "creator") {
     const purchased = listing.accessState === "purchased";
     const details = purchased ? detailsButton(item, size, ctx) : "";
@@ -135,6 +136,9 @@ export function catalogCardControl(listing, ctx) {
       return `<button class="btn btn-primary ${size}" type="button" data-action="open-market-item" ${item} ${watch}${busy}>${ctx.downloading ? "Opening…" : "Open"}</button>`;
     }
     case "available": {
+      if (listing.accessState === "price_unavailable" || listing.price === "") {
+        return `<button class="btn btn-ghost ${size}" type="button" disabled aria-disabled="true" ${watch}>Price unavailable</button>`;
+      }
       // A local copy uses its mint; both paths require explicit no-access.
       if (mint) {
         return `<button class="btn btn-primary ${size}" type="button" data-action="buy-media" ${mint} ${watch}>Buy</button>`;

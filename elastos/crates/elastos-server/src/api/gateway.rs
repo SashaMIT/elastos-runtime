@@ -1162,6 +1162,10 @@ fn gateway_router_with_public_viewer(
             post(gateway_walletconnect::admission),
         )
         .route("/api/creator/channels", get(creator_channels))
+        .route(
+            "/api/protected-content/default-pool/connect",
+            post(protected_content_default_pool_connect),
+        )
         .route("/api/wallet/qr", post(wallet_receive_qr))
         .route(
             "/api/apps/wallet/wallet/managed",

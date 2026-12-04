@@ -77,11 +77,14 @@ pub(in crate::api::gateway) fn capsule_catalog_summary_for(
             capsule.launchable = false;
         }
     }
-    // Archive opens archives from Library only, so Marketplace offers no Open.
-    for capsule in capsules
-        .iter_mut()
-        .filter(|capsule| capsule.name == "archive-manager")
-    {
+    // These helpers open content from Library and Marketplace only, so Home
+    // does not show them as standalone launcher apps.
+    for capsule in capsules.iter_mut().filter(|capsule| {
+        matches!(
+            capsule.name.as_str(),
+            "archive-manager" | "elacity-player" | "elacity-reader"
+        )
+    }) {
         capsule.launchable = false;
     }
     let model_catalog_state = match crate::api::capsule_inventory::model_catalog_entries(data_dir) {
@@ -742,6 +745,52 @@ fn load_capsule_components(data_dir: &std::path::Path) -> BTreeMap<String, Capsu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standalone_protected_content_viewers_are_not_launcher_apps() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("config.toml"),
+            "protected_content = true\n",
+        )
+        .unwrap();
+        let mut external = serde_json::Map::new();
+        for name in ["elacity-player", "elacity-reader"] {
+            let capsule = root.path().join("capsules").join(name);
+            std::fs::create_dir_all(capsule.join("browser")).unwrap();
+            std::fs::write(capsule.join("browser/index.html"), "<!doctype html>").unwrap();
+            let source = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../capsules")
+                    .join(name)
+                    .join("capsule.json"),
+            )
+            .unwrap();
+            std::fs::write(capsule.join("capsule.json"), source).unwrap();
+            external.insert(
+                name.to_string(),
+                serde_json::json!({"install_path": format!("capsules/{name}"), "platforms": {}}),
+            );
+        }
+        std::fs::write(
+            root.path().join("components.json"),
+            serde_json::to_vec(&serde_json::json!({"profiles": {}, "external": external})).unwrap(),
+        )
+        .unwrap();
+
+        let targets = super::home_launch_targets(root.path());
+        let catalog =
+            super::capsule_catalog_summary_for(root.path(), &crate::setup::detect_platform());
+        for name in ["elacity-player", "elacity-reader"] {
+            assert!(targets.iter().any(|target| target.target == name), "{name}");
+            let viewer = catalog
+                .capsules
+                .iter()
+                .find(|row| row.name == name)
+                .expect("installed viewer should appear in the enabled catalog");
+            assert!(!viewer.launchable, "{name}");
+        }
+    }
+
     #[test]
     fn linux_marketplace_lists_browser_with_its_opt_in_command() {
         let root = tempfile::tempdir().unwrap();

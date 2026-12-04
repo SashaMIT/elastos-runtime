@@ -58,6 +58,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   let homeToken = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("home_token") || "";
   const contentReader = createContentReader({ token: homeToken });
   const homeParentOrigin = params.get("home_origin") || "";
+  const DEFAULT_POOL_CONNECT_API = "/api/protected-content/default-pool/connect";
+  const DEFAULT_POOL_CONNECT_OPERATION = "protected_content.default_pool.connect";
+  const DEFAULT_POOL_CONNECT_SCHEMA = "elastos.protected-content.default-pool.connect/v1";
   // Home renews this frame's launch authority before it expires (#532):
   // requests, content reads and an open model detail take the current token.
   createHomeNavigationClient({ homeToken, homeOrigin: homeParentOrigin, target: "marketplace",
@@ -154,6 +157,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   const pendingMediaBuys = new Map();
   const pendingDownloads = new Set();
   let importInFlight = false;
+  let defaultPoolConnectPending = false;
   const BUY_POLL_MS = 4000;
   // A first market read that fails is asked once more, after this long, and
   // then the page waits for the person. One retry per page open.
@@ -358,6 +362,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     await loadData();
     render();
     applyModelsLaunch(modelsQueryFromLocation());
+    const listingUri = params.get("listing_uri");
+    if (listingUri) {
+      await importListing(listingUri);
+    }
   }
 
   function announceHomeChrome() {
@@ -509,7 +517,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           || keys[0] !== "homeToken" || keys[1] !== "query" || keys[2] !== "type") {
         return;
       }
-      applyModelsLaunch(data.query);
+      if (
+        data.query &&
+        typeof data.query === "object" &&
+        !Array.isArray(data.query) &&
+        Object.keys(data.query).length === 1 &&
+        typeof data.query.listing_uri === "string"
+      ) {
+        void importListing(data.query.listing_uri);
+      } else {
+        applyModelsLaunch(data.query);
+      }
       return;
     }
     if (data?.type !== "elastos:menu-command" || typeof data.cmd !== "string") {
@@ -854,13 +872,17 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // which says what it cannot show.
       contentKind: ["media", "object"].includes(entry && entry.contentKind) ? entry.contentKind : "",
       quantity: `0x${Math.max(0, Number(entry && entry.quantity) || 0).toString(16)}`,
-      price: `0x${(BigInt(String(entry && entry.price || "0"))).toString(16)}`,
+      price: accessState === "price_unavailable"
+        ? ""
+        : `0x${(BigInt(String(entry && entry.price || "0"))).toString(16)}`,
       payToken: String(entry && entry.payToken || ""),
       sellerAddress: String(entry && entry.sellerAddress || ""),
       publishedAt: Number(entry && entry.publishedAt) || 0,
       views: Number(entry && entry.views) || 0,
       metadataCid: cidOrEmpty(entry && entry.metadataCid),
-      accessState: ACCESS_STATES.includes(accessState) ? accessState : "available",
+      accessState: accessState === "price_unavailable" || ACCESS_STATES.includes(accessState)
+        ? accessState
+        : "available",
       purchaseInFlight: false,
       availability: null,
       // What this Home can do about it. An item it holds no listing for can be
@@ -2201,6 +2223,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (listing.accessState === "creator") {
       return "mine";
     }
+    if (listing.price === "" || listing.accessState === "price_unavailable") {
+      return "unavailable";
+    }
     return isSoldOut(listing) ? "soldout" : "default";
   }
 
@@ -2220,6 +2245,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   function priceBlock(listing, state) {
     if (state === "owned") {
       return `<div class="price owned">✓ ${escapeHtml(ownedLabel(listing))}</div>`;
+    }
+    if (listing.price === "" || listing.accessState === "price_unavailable") {
+      return '<div class="price sold">Price unavailable</div>';
     }
     const money = formatMoney(listing);
     return `<div class="price${state === "soldout" ? " sold" : ""}" title="${escapeAttr(money.title)}">${escapeHtml(money.value)}${money.unit ? ` <small>${escapeHtml(money.unit)}</small>` : ""}</div>`;
@@ -2316,6 +2344,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const mint = escapeAttr(listing.mintId);
     if (state === "soldout") {
       return `<button class="btn btn-ghost ${size}" type="button" disabled>Sold out</button>`;
+    }
+    if (state === "unavailable") {
+      return `<button class="btn btn-ghost ${size}" type="button" disabled>Buy unavailable</button>`;
     }
     // Share and Download both answer to a mint this Home holds. A catalog
     // item known only to the index has none, so it offers neither -- only
@@ -4161,9 +4192,94 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     window.top.postMessage({
       type: "home:open-target",
       target: "wallet",
-      query: {},
+      query: { chain_namespace: "eip155:8453" },
       homeToken,
     }, homeParentOrigin);
+  }
+
+  function requestHomePasskeyStepUp(operation, request) {
+    return new Promise((resolve, reject) => {
+      if (!homeToken || !homeParentOrigin || !window.top || window.top === window) {
+        reject(new Error("Open Marketplace from Home to confirm this action."));
+        return;
+      }
+      const requestId = window.crypto?.randomUUID?.()
+        || `passkey-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const finish = (error, token) => {
+        window.removeEventListener("message", receive);
+        window.clearTimeout(timer);
+        if (error) reject(error);
+        else resolve(token);
+      };
+      const receive = (event) => {
+        if (event.origin !== homeParentOrigin || event.source !== window.top) return;
+        const result = event.data;
+        if (
+          result?.type !== "elastos.home.passkey-step-up.result/v1" ||
+          result.requestId !== requestId
+        ) return;
+        const stepUpToken = typeof result.stepUpToken === "string" ? result.stepUpToken.trim() : "";
+        const expectedKeys = stepUpToken
+          ? ["requestId", "stepUpToken", "type"]
+          : ["error", "requestId", "type"];
+        const actualKeys = result && typeof result === "object" && !Array.isArray(result)
+          ? Object.keys(result).sort()
+          : [];
+        if (
+          actualKeys.length !== expectedKeys.length ||
+          !actualKeys.every((key, index) => key === expectedKeys[index])
+        ) {
+          finish(new Error("Passkey confirmation returned an invalid result."));
+          return;
+        }
+        finish(
+          stepUpToken ? null : new Error(result.error || "Passkey confirmation was refused."),
+          stepUpToken,
+        );
+      };
+      window.addEventListener("message", receive);
+      const timer = window.setTimeout(
+        () => finish(new Error("Passkey confirmation timed out.")),
+        120000,
+      );
+      window.top.postMessage({
+        type: "elastos.home.passkey-step-up.request/v1",
+        homeToken,
+        operation,
+        request,
+        requestId,
+      }, homeParentOrigin);
+    });
+  }
+
+  async function connectDefaultHostingPool(ledger, tokenId) {
+    if (defaultPoolConnectPending) return;
+    defaultPoolConnectPending = true;
+    const request = { schema: DEFAULT_POOL_CONNECT_SCHEMA };
+    try {
+      const stepUpToken = await requestHomePasskeyStepUp(DEFAULT_POOL_CONNECT_OPERATION, request);
+      const response = await fetch(DEFAULT_POOL_CONNECT_API, {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          "x-elastos-home-token": homeToken,
+        },
+        body: JSON.stringify({ ...request, step_up_token: stepUpToken }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok || (body.connected !== true && body.configured !== true)) {
+        throw new Error(body.detail || body.error || "The default hosting pool could not be connected.");
+      }
+      const key = catalogLedgerKey({ ledger, tokenId });
+      accessWatch.forget(key);
+      await openCatalogPurchase(ledger, tokenId);
+      showToast("Default hosting pool connected.", false);
+    } catch (error) {
+      showToast(String(error?.message || "The default hosting pool could not be connected."), true);
+    } finally {
+      defaultPoolConnectPending = false;
+    }
   }
 
   function bindAppActions(root) {
@@ -4297,6 +4413,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         }
         if (action === "open-wallet") {
           openWalletForApproval();
+        }
+        if (action === "connect-default-pool") {
+          void connectDefaultHostingPool(target.dataset.ledger, target.dataset.token);
         }
         if (action === "retry-access") {
           // One card's failed read, asked again now (D5, STAB-26).

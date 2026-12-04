@@ -620,7 +620,12 @@ fn market_catalog_item(
                 .get("price")
                 .and_then(|value| base_units(value, decimals))
         })
-        .unwrap_or_else(|| "0".to_string());
+        .unwrap_or_default();
+    let access_state = if price.is_empty() {
+        "price_unavailable"
+    } else {
+        "available"
+    };
     Some(MarketCatalogItem {
         ledger,
         token_id,
@@ -671,7 +676,7 @@ fn market_catalog_item(
         // holds nothing for is one to buy.
         mint_id: String::new(),
         content_kind: String::new(),
-        access_state: "available".to_string(),
+        access_state: access_state.to_string(),
     })
 }
 
