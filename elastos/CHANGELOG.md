@@ -13,33 +13,76 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
   unfinished test, ends with one PASS or FAIL verdict, and stops its workers
   when the gate exits. Plain smoke scripts finish naturally with process.exitCode.
 
-## [2.1.0] - 2026-12-03
+## [2.1.0] - 2026-12-04
 
 ### Added
 
-- Protected-content apps are ready for opt-in testing by running elastos config set protected_content true.
-- Custody includes a Pools and Nodes console for setting up 2-of-3 custody pools, rotating pool members across epochs, checking pool health and configuring node hosting.
-- Creators can protect and list media from Library directly into Creator, follow a five-step protection checklist and back up a Recovery Kit before their first sale.
-- Marketplace adds a Media tab with Explore, Shops, My listings and a field to paste an elastos:// or base.ela.city link directly.
-- Reader renews playback sessions during long media files and offers a clear retry screen when a custody pool is briefly unavailable.
+- The standard Home installation includes Creator, Elacity Player and Elacity Reader. To use them for protected content, run elastos config set protected_content true.
+- In Custody you can set up a pool of three Homes, check its health and choose which pools this Home hosts. Two members must be available to open a protected item.
+- From Library you can send a file to Creator, follow the five steps to protect and list it, and back up a Recovery Kit before your first sale.
+- In Creator you can connect your Home to the default hosting pool by confirming with your passkey.
+- Marketplace adds Explore, Shops and My listings to the Media tab. Paste an elastos:// or base.ela.city link to open a shared listing in Home.
+- In Custody you can dismiss a node approval or choose Leave hosted pool. Custody asks you to confirm before your Home leaves.
+- When you open Elacity Player or Elacity Reader without an item, choose Open Library to find one.
 
 ### Changed
 
-- Everyday Homes hide Custody until a pool is configured or hosted on that computer, keeping the dock focused on Marketplace, Creator and Library.
-- Protected media playback fails over automatically across available custody hosts when one host goes offline.
-- Pool records support long-horizon hosting terms and keep earlier pool epochs readable after a node replacement.
-- Wallet screens keep readable text sizes and clean scrolling across narrow windows.
+- For a new protected item, Creator waits for the hosting pool to confirm it has the encrypted file before listing it.
+- When one member of a three-member pool goes offline during protected video playback, Player can continue through the two remaining members.
+- Custody stays out of the dock on everyday Homes until a pool is configured or hosted on that computer.
+- Marketplace shows Price unavailable when a listing has no price. You can find it by title, and either price sort puts it after listings with a known price.
+- Wallet keeps its text readable and its lists scrollable in narrow windows.
 
 ### Fixed
 
-- Installing and updating accept linked component binaries in libexec and browser-vm image folders without rejecting valid setups.
-- Home cleans up stale host locks left after a crash, reconciles dead background runtimes and closes timed-out network sockets cleanly.
-- Recovery Kit export and update retries handle transient failures without leaving System stuck.
+- Updates accept linked program files in the installation's libexec and Browser image folders.
+- Home clears stale locks after a crash so it can start again, and closes timed-out network connections.
+- System waits for recovery status before it enables Download Recovery Kit. If you start typing the optional password while you wait, the cursor stays in that field.
+- Full Recovery Kit backups keep the records Creator needs to recover your protected items, including when you save another kit.
+- If a protection attempt stops before it finishes, Creator shows the last known step when you return.
+- Elacity Reader can open supported protected documents up to 100 MiB and renews access during a read. Elacity Player offers Retry after a video playback error.
 
 ### Security
 
 - Importing a full Recovery Kit asks for your passkey again before restoring Home data.
-- Protected-content features stay off by default unless protected_content is turned on in Home config, and public metadata sharing and pool hosting require explicit approval in Inbox.
+- Protected content is off by default. Public metadata sharing and pool hosting require separate approval in Inbox.
+- Known issue: a replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647).
+- Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
+
+## [2.1.0-rc.2] - 2026-12-04
+
+### Added
+
+- The standard Home installation includes Creator, Elacity Player and Elacity Reader. To use them for protected content, run elastos config set protected_content true.
+- In Custody you can set up a pool of three Homes, check its health and choose which pools this Home hosts. Two members must be available to open a protected item.
+- From Library you can send a file to Creator, follow the five steps to protect and list it, and back up a Recovery Kit before your first sale.
+- In Creator you can connect your Home to the default hosting pool by confirming with your passkey.
+- Marketplace adds Explore, Shops and My listings to the Media tab. Paste an elastos:// or base.ela.city link to open a shared listing in Home.
+- In Custody you can dismiss a node approval or choose Leave hosted pool. Custody asks you to confirm before your Home leaves.
+- When you open Elacity Player or Elacity Reader without an item, choose Open Library to find one.
+
+### Changed
+
+- Since 2.1.0-rc.1, Creator waits for the hosting pool to confirm it has the encrypted file before listing a new protected item.
+- When one member of a three-member pool goes offline during protected video playback, Player can continue through the two remaining members.
+- Custody stays out of the dock on everyday Homes until a pool is configured or hosted on that computer.
+- Marketplace shows Price unavailable when a listing has no price. You can find it by title, and either price sort puts it after listings with a known price.
+- Wallet keeps its text readable and its lists scrollable in narrow windows.
+
+### Fixed
+
+- Updates accept linked program files in the installation's libexec and Browser image folders.
+- Home clears stale locks after a crash so it can start again, and closes timed-out network connections.
+- System waits for recovery status before it enables Download Recovery Kit. If you start typing the optional password while you wait, the cursor stays in that field.
+- Full Recovery Kit backups keep the records Creator needs to recover your protected items, including when you save another kit.
+- If a protection attempt stops before it finishes, Creator shows the last known step when you return.
+- Elacity Reader can open supported protected documents up to 100 MiB and renews access during a read. Elacity Player offers Retry after a video playback error.
+
+### Security
+
+- Importing a full Recovery Kit asks for your passkey again before restoring Home data.
+- Protected content is off by default. Public metadata sharing and pool hosting require separate approval in Inbox.
+- Known issue: a replacement pool member cannot yet serve an existing item. The item still needs enough members of its original pool (#647).
 - Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173), and on Linux the Browser helper is installed without a hash check (#406).
 
 ## [2.1.0-rc.1] - 2026-12-03
