@@ -853,6 +853,12 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return null;
     }
     const accessState = String(entry && entry.accessState || "available");
+    // A local holding can change the access state while its index price remains unknown.
+    const rawPrice = String(entry.price ?? "");
+    const amount = /^(?:[0-9]{1,78}|0x[0-9a-f]{1,64})$/i.test(rawPrice) ? BigInt(rawPrice) : null;
+    const price = accessState !== "price_unavailable" && amount !== null && amount < (1n << 256n)
+      ? `0x${amount.toString(16)}`
+      : "";
     return {
       // A catalog item is identified by its asset until this Home holds a
       // listing for it; then it answers to that listing's mint like any other.
@@ -872,9 +878,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       // which says what it cannot show.
       contentKind: ["media", "object"].includes(entry && entry.contentKind) ? entry.contentKind : "",
       quantity: `0x${Math.max(0, Number(entry && entry.quantity) || 0).toString(16)}`,
-      price: accessState === "price_unavailable"
-        ? ""
-        : `0x${(BigInt(String(entry && entry.price || "0"))).toString(16)}`,
+      price,
       payToken: String(entry && entry.payToken || ""),
       sellerAddress: String(entry && entry.sellerAddress || ""),
       publishedAt: Number(entry && entry.publishedAt) || 0,
@@ -1768,6 +1772,10 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     if (state.exploreSort === "price-asc" || state.exploreSort === "price-desc") {
       const direction = state.exploreSort === "price-asc" ? 1n : -1n;
       return sorted.sort((left, right) => {
+        // Either price order puts unpriced listings after all known prices, including zero.
+        if (left.price === "" || right.price === "") {
+          return Number(left.price === "") - Number(right.price === "");
+        }
         const difference = (BigInt(left.price) - BigInt(right.price)) * direction;
         return difference === 0n ? 0 : difference < 0n ? -1 : 1;
       });
@@ -2165,7 +2173,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     const previewIcon = exploreGroupId(listing) === "images" ? "i-eye" : "i-play";
     // Only a mint this Home holds opens here; a bought market item without
     // one has nothing for the play control to open.
-    const play = state !== "soldout" && listing.accessState !== "available" && !listing.catalogOnly
+    const play = (state === "owned" || state === "mine") && !listing.catalogOnly
       ? `<button class="play" type="button" data-action="open-media" data-mint="${mint}" aria-label="Open ${escapeAttr(title)}">${spriteIcon(previewIcon, "fill", "width:22px;height:22px")}</button>`
       : "";
     return `
@@ -2267,6 +2275,9 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
   // confident wrong one. The native token (the zero address) is the one
   // exception, because its decimals are the chain's, not a contract's.
   function formatMoney(listing) {
+    if (listing.price === "") {
+      return { value: "Price unavailable", unit: "", title: "" };
+    }
     const full = uint256Decimal(listing.price);
     const payToken = String(listing.payToken || "").toLowerCase();
     // The zero address is the chain's native token: 18 decimals whether or
@@ -2491,7 +2502,8 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         listing.mimeType,
         listing.codecs || "",
         `quantity ${uint256Decimal(listing.quantity)}`,
-        `price ${money.value} ${money.title}`,
+        listing.accessState === "purchased" ? ownedLabel(listing) : money.value,
+        money.title && `price ${money.value} ${money.title}`,
         listing.payToken,
         listing.accessState,
       ].join(" ").toLowerCase();
@@ -2531,29 +2543,6 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
           ${rowSubtitle(app) ? `<div class="store-row-sub">${escapeHtml(rowSubtitle(app))}</div>` : ""}
         </div>
         ${actionButton(app)}
-      </article>
-    `;
-  }
-
-  function renderMediaRow(listing) {
-    return `
-      <article class="store-row store-row-static store-row-media" data-mint="${escapeAttr(listing.mintId)}">
-        <span class="app-icon gradient-blue store-row-icon" aria-hidden="true">${icons.media}</span>
-        <div class="store-row-text">
-          <div class="store-row-title">${escapeHtml(listing.displayName)}</div>
-          <div class="store-row-sub">${escapeHtml(mediaSubtitle(listing))}</div>
-          <div class="store-row-facts">
-            <span class="store-row-fact">Quantity ${escapeHtml(uint256Decimal(listing.quantity))}</span>
-            <span class="store-row-fact">Price ${escapeHtml(uint256Decimal(listing.price))} base units</span>
-            <span class="store-row-fact">Token ${escapeHtml(abbreviateAddress(listing.payToken))}</span>
-            <span class="store-row-fact">${escapeHtml(availabilitySummary(listing.availability))}</span>
-            <span class="store-row-fact">${escapeHtml(accessStateLabel(listing.accessState))}</span>
-          </div>
-          <div class="store-row-facts">
-            ${buyStateNoteMarkup(listing)}
-          </div>
-        </div>
-        ${mediaActionButton(listing)}
       </article>
     `;
   }
