@@ -2357,7 +2357,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
       return `<button class="btn btn-ghost ${size}" type="button" disabled>Sold out</button>`;
     }
     if (state === "unavailable") {
-      return `<button class="btn btn-ghost ${size}" type="button" disabled>Buy unavailable</button>`;
+      return catalogActionButton(listing, size);
     }
     // Share and Download both answer to a mint this Home holds. A catalog
     // item known only to the index has none, so it offers neither -- only
@@ -4256,13 +4256,13 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         body: JSON.stringify({ ...request, step_up_token: stepUpToken }),
       });
       const body = await response.json().catch(() => ({}));
-      if (!response.ok || (body.connected !== true && body.configured !== true)) {
+      if (!response.ok || body.configured !== true) {
         throw new Error(body.detail || body.error || "The default hosting pool could not be connected.");
       }
       const key = catalogLedgerKey({ ledger, tokenId });
       accessWatch.forget(key);
       await openCatalogPurchase(ledger, tokenId);
-      showToast("Default hosting pool connected.", false);
+      showToast(body.connected === true ? "Default hosting pool connected." : "This Home already uses the default hosting pool.", false);
     } catch (error) {
       showToast(String(error?.message || "The default hosting pool could not be connected."), true);
     } finally {
@@ -4431,7 +4431,7 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
         if (action === "open-media") {
           openMedia(target.dataset.mint);
         }
-        if (action === "buy-listing") {
+        if (action === "buy-listing" || action === "view-offers") {
           buyCatalogItem(target.dataset.ledger, target.dataset.token);
         }
         if (action === "view-listing") {

@@ -1949,11 +1949,11 @@ function bootCreatorApp() {
         body: JSON.stringify({ ...request, step_up_token: stepUpToken }),
       });
       const body = await response.json().catch(() => ({}));
-      if (!response.ok || (body.connected !== true && body.configured !== true)) {
+      if (!response.ok || body.configured !== true) {
         throw new Error(body.detail || body.error || "The default hosting pool could not be connected.");
       }
       await loadChannels();
-      setStatus("Default hosting pool connected.", "ok");
+      setStatus(body.connected === true ? "Default hosting pool connected." : "This Home already uses the default hosting pool.", "ok");
     } catch (error) {
       setStatus(String(error?.message || "The default hosting pool could not be connected."), "err");
     } finally {

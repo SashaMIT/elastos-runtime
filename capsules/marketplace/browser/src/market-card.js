@@ -65,9 +65,17 @@ export function catalogCardControl(listing, ctx) {
   // access watch, so a settled card is re-read on its TTL and after an
   // account switch, not only while it says "Checking…".
   const watch = `data-access-key="${escapeAttr(ctx.key)}"`;
-  const mint = ctx.mint && listing.accessState === "available"
+  const mint = ctx.mint && ["available", "price_unavailable"].includes(listing.accessState)
     ? `data-mint="${escapeAttr(ctx.mint)}"`
     : "";
+  const unpriced = listing.accessState === "price_unavailable" || listing.price === "";
+  const locallyOwned = listing.accessState === "purchased" || listing.accessState === "creator";
+  if (unpriced && !locallyOwned && (ctx.finalityPending || ctx.access !== "held")) {
+    const offers = !ctx.finalityPending && ctx.access === "available"
+      ? `<button class="btn btn-ghost ${size}" type="button" data-action="view-offers" ${item}>View offers</button>`
+      : "";
+    return `<button class="btn btn-ghost ${size}" type="button" disabled aria-disabled="true" title="Price unavailable" ${watch}>Buy unavailable</button>${offers}`;
+  }
   if (ctx.finalityPending) {
     // Disabled and with no action until a listing read says the item is
     // final; the card's note says why. The label is what this account's
@@ -136,9 +144,6 @@ export function catalogCardControl(listing, ctx) {
       return `<button class="btn btn-primary ${size}" type="button" data-action="open-market-item" ${item} ${watch}${busy}>${ctx.downloading ? "Opening…" : "Open"}</button>`;
     }
     case "available": {
-      if (listing.accessState === "price_unavailable" || listing.price === "") {
-        return `<button class="btn btn-ghost ${size}" type="button" disabled aria-disabled="true" ${watch}>Price unavailable</button>`;
-      }
       // A local copy uses its mint; both paths require explicit no-access.
       if (mint) {
         return `<button class="btn btn-primary ${size}" type="button" data-action="buy-media" ${mint} ${watch}>Buy</button>`;

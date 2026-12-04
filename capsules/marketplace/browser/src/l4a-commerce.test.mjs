@@ -38,6 +38,23 @@ test("unknown market prices render as unavailable and cannot be bought", () => {
   assert.doesNotMatch(control, /data-action="buy-/);
 });
 
+test("an unpriced catalog card keeps verified access and opens current offers for review", () => {
+  const listing = { ledger: "0x" + "ab".repeat(20), tokenId: "0x1", price: "", accessState: "price_unavailable" };
+  const render = (ctx) => catalogCardControl(listing, { key: "asset", ...ctx });
+  const unknown = render({ access: "checking" });
+  assert.match(unknown, /data-access-key="asset"/);
+  assert.match(unknown, /disabled[^>]*>Buy unavailable/);
+  assert.doesNotMatch(unknown, /data-action=/);
+  const held = render({ access: "held", mint: "a".repeat(64) });
+  assert.match(held, /data-action="open-media"/);
+  assert.doesNotMatch(held, /data-action="buy-/);
+  const offers = render({ access: "available" });
+  assert.match(offers, /disabled[^>]*>Buy unavailable/);
+  assert.match(offers, /data-action="view-offers"[^>]*>View offers/);
+  assert.doesNotMatch(offers, /data-action="buy-/);
+  assert.doesNotMatch(render({ access: "available", finalityPending: true }), /View offers/);
+});
+
 test("Explore searches and sorts known prices without pricing an unavailable item at zero", () => {
   const state = { catalog: [], mediaListings: [], mediaTab: "explore" };
   const functions = [
