@@ -279,12 +279,25 @@ export async function copyTextToClipboard(text, doc = document) {
   }
 }
 
-/** Plain error copy for banners; hides chain/runtime jargon. */
-export function creatorPublicErrorMessage(message) {
+/** Use the server's typed failure to name the step that needs attention. */
+export function creatorPublicErrorMessage(message, error) {
+  switch (error?.poolNodeRefused?.code) {
+    case "provisioning_refused":
+      return "A hosting pool node declined the key share for this file.";
+    case "storage_full":
+      return "A hosting pool node has run out of storage.";
+    case "storage_max_unset":
+      return "A hosting pool node needs a storage limit before it can accept this file.";
+  }
+  if (error?.walletDefault) {
+    return "Open Wallet and check the default account for this network, then try again.";
+  }
+  if (error?.walletDrift) {
+    return "This file was started with a different account. Open Wallet and select its original account as the default.";
+  }
   const text = String(message || "").trim();
-  if (!text) return "Protecting this file failed.";
-  if (/\beip155:\d+/i.test(text) || /\bruntime custody\b/i.test(text)) {
-    return "This Home could not finish the wallet step. Open Wallet and check your default account, then try again.";
+  if (!text || /\beip155:\d+/i.test(text) || /\bruntime custody\b/i.test(text)) {
+    return "This Home could not protect the file.";
   }
   return text;
 }
@@ -892,17 +905,12 @@ export function attemptConflictFrom(envelope) {
   return read;
 }
 
-/**
- * STAB-33: reads the server's typed refusal of a pool node that would not
- * keep the mint's key share for its host storage (full, or no maximum set).
- * Returns null when the envelope carries no such refusal.
- */
+/** Read the share refusal the pool adapter reported to Creator. */
 export function poolNodeRefusedFrom(envelope) {
-  const refused = envelope && envelope.pool_node_refused;
-  if (!refused || typeof refused !== "object" || Array.isArray(refused)) return null;
-  const code = textOf(refused.code);
-  if (!code) return null;
-  return { code, poolDid: textOf(refused.pool_did), action: textOf(refused.action) };
+  const refused = envelope?.pool_node_refused;
+  if (refused?.code === "provisioning_refused") return { code: refused.code };
+  if (refused?.code !== "storage_full" && refused?.code !== "storage_max_unset") return null;
+  return { code: refused.code, poolDid: textOf(refused.pool_did), action: textOf(refused.action) };
 }
 
 /**
@@ -920,7 +928,7 @@ export function recoveryActionsFor(error) {
   }
   // STAB-33: nothing was minted; once the pool node's host has room, the same
   // publish goes through.
-  if (error?.poolNodeRefused) {
+  if (error?.poolNodeRefused?.action === "host_storage") {
     return ["retry"];
   }
   if (error?.creatorMint) {
@@ -1112,7 +1120,7 @@ export function failureDetailRows(error) {
   }
 
   const poolNodeRefused = error?.poolNodeRefused;
-  if (poolNodeRefused) {
+  if (poolNodeRefused?.action === "host_storage") {
     const why =
       poolNodeRefused.code === "storage_full"
         ? "its host storage is full"
@@ -3524,7 +3532,7 @@ function bootCreatorApp() {
     applyServerProgress(error?.progress);
     const failed = failedStageFrom(error?.progress);
     if (failed) setStage(failed, "err");
-    const actionable = creatorPublicErrorMessage(error?.detail || error?.message);
+    const actionable = creatorPublicErrorMessage(error?.detail || error?.message, error);
     setStatus(String(actionable || "Protecting this file failed."), "err");
     clearFailureDetails();
     renderFailureDetails(error);

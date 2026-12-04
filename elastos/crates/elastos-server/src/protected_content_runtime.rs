@@ -1523,10 +1523,8 @@ pub(crate) struct RuntimeCustodyLibraryPublishFacts {
     pub capsule_uri: Option<String>,
 }
 
-/// STAB-33: a pool node refused this mint's key share because its host is out
-/// of storage, or has no storage maximum set. Creator names the pool and the
-/// host-storage action instead of only "Runtime custody mint failed", and
-/// offers the same publish again once that host has room.
+/// A pool node declined the mint's key share. Only a storage refusal carries
+/// the pool identity and a host action.
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeCustodyMintPoolNodeRefused {
     code: &'static str,
@@ -1534,26 +1532,10 @@ pub(crate) struct RuntimeCustodyMintPoolNodeRefused {
 }
 
 impl RuntimeCustodyMintPoolNodeRefused {
-    /// The host-storage refusal the pool's nodes reported, if any.
-    fn reported(
-        diagnostics: &RuntimeCustodyCallDiagnostics,
-        pool_did: Option<String>,
-    ) -> Option<Self> {
-        let recorded = diagnostics.recorded();
-        [
-            crate::host_trust::HOST_STORAGE_FULL,
-            crate::host_trust::HOST_STORAGE_MAX_UNSET,
-        ]
-        .into_iter()
-        .find(|code| {
-            recorded
-                .iter()
-                .any(|line| line.split(": ").any(|part| part.trim() == *code))
-        })
-        .map(|code| Self { code, pool_did })
-    }
-
     pub(crate) fn as_json(&self) -> Value {
+        if self.code == "provisioning_refused" {
+            return json!({ "code": self.code });
+        }
         json!({
             "code": self.code,
             "pool_did": self.pool_did,
@@ -1564,6 +1546,10 @@ impl RuntimeCustodyMintPoolNodeRefused {
 
 impl std::fmt::Display for RuntimeCustodyMintPoolNodeRefused {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.code == "provisioning_refused" {
+            return formatter
+                .write_str("A hosting pool node declined the key share for this file.");
+        }
         let why = if self.code == crate::host_trust::HOST_STORAGE_FULL {
             "its host storage is full"
         } else {
@@ -1578,14 +1564,13 @@ impl std::fmt::Display for RuntimeCustodyMintPoolNodeRefused {
 
 impl std::error::Error for RuntimeCustodyMintPoolNodeRefused {}
 
-/// The error an aborted custody fan-out answers with: typed when a pool node
-/// refused for its host storage (STAB-33), else the plain failure.
+/// Project a known share refusal into the public mint error.
 pub(crate) fn runtime_custody_mint_failed(
     diagnostics: &RuntimeCustodyCallDiagnostics,
     pool_did: Option<String>,
 ) -> anyhow::Error {
-    match RuntimeCustodyMintPoolNodeRefused::reported(diagnostics, pool_did) {
-        Some(refused) => anyhow::Error::new(refused),
+    match diagnostics.mint_share_refusal() {
+        Some(code) => anyhow::Error::new(RuntimeCustodyMintPoolNodeRefused { code, pool_did }),
         None => anyhow::anyhow!("Runtime custody mint failed"),
     }
 }
