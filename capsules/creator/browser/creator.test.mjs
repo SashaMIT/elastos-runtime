@@ -975,10 +975,10 @@ test("unfinishedDialogModel names each file and where its protection stopped", (
     PAY_TOKENS,
   );
   assert.equal(model.items.length, 2);
-  assert.equal(model.items[0].line, "clip.mp4 — protection stopped at Wallet approval.");
+  assert.equal(model.items[0].line, "For clip.mp4, protection stopped at Wallet approval.");
   assert.equal(model.items[0].termsText, "10 copies at 1 ELA");
   assert.equal(model.items[0].canStartOver, true);
-  assert.equal(model.items[1].line, "book.pdf — protection stopped at Store on your Home.");
+  assert.equal(model.items[1].line, "For book.pdf, protection stopped at Store on your Home.");
   assert.match(model.items[1].termsText, /enter them again/);
 });
 
@@ -1067,7 +1067,7 @@ test("renderUnfinishedDialog writes names as text and Resume posts the recorded 
     onStartOver: () => assert.fail("Resume must not start over"),
   });
   const nodes = root.all();
-  assert.ok(nodes.some((node) => node.textContent === `${hostile} — protection stopped at Wallet approval.`));
+  assert.ok(nodes.some((node) => node.textContent === `For ${hostile}, protection stopped at Wallet approval.`));
   assert.ok(!nodes.some((node) => node.tag === "img"));
   const buttons = nodes.filter((node) => node.tag === "button");
   assert.deepEqual(buttons.map((button) => button.textContent), ["Resume", "Start over"]);
@@ -1228,7 +1228,7 @@ test("a connector approval is listed as waiting in the external wallet", () => {
     { unfinished: [unfinishedEntry({ stage: "approval_in_connector", can_start_over: false })] },
     PAY_TOKENS,
   );
-  assert.equal(model.items[0].line, "clip.mp4 — protection stopped at Wallet approval.");
+  assert.equal(model.items[0].line, "For clip.mp4, protection stopped at Wallet approval.");
   assert.equal(model.items[0].canStartOver, false);
 });
 

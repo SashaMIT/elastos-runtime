@@ -1331,7 +1331,7 @@ export function unfinishedDialogModel(answer, payTokens) {
       : `${mints.length} protections did not finish`,
     items: mints.map((entry) => ({
       entry,
-      line: `${entry.name} — protection stopped at ${
+      line: `For ${entry.name}, protection stopped at ${
         Object.hasOwn(UNFINISHED_STAGE_LABELS, entry.stage)
           ? UNFINISHED_STAGE_LABELS[entry.stage]
           : "an unfinished step"
