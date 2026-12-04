@@ -394,7 +394,6 @@ pub async fn run_with_data_dir(
         &platform,
         &components,
         media_tools_dir.as_deref(),
-        signed_setup.is_some(),
         admission,
         FirstPartyCarrierContext::Setup,
     )
@@ -1437,7 +1436,6 @@ pub async fn prepare_installed_home_media(data_dir: &Path) -> anyhow::Result<()>
             &detect_platform(),
             &[String::from("media-provider")],
             None,
-            true,
             &admitted.admission,
             FirstPartyCarrierContext::Runtime,
         )
@@ -3576,7 +3574,6 @@ async fn prepare_selected_component_prerequisites(
     platform: &str,
     components: &[String],
     supplied_tools: Option<&Path>,
-    signed_release: bool,
     admission: &crate::capsule_record::Admission,
     carrier_context: FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
@@ -3646,7 +3643,9 @@ async fn prepare_selected_component_prerequisites(
         let managed_tools = fs::canonicalize(data_dir)?.join("tools/media-tools/bin");
         // Only the installed signed release may replace a differing private
         // pair, and only with bytes hashed from an archive verified just now.
-        let trust = if signed_release && runtime_media_import_differs(data_dir, &managed_tools)? {
+        let replace_tools =
+            admission.is_signed() && runtime_media_import_differs(data_dir, &managed_tools)?;
+        let trust = if replace_tools {
             let archive = fetch_first_party_component_via_carrier(
                 data_dir,
                 &admission.row(name, info)?,
@@ -3982,7 +3981,6 @@ pub(crate) async fn refresh_installed_components_for_update_in_context(
             platform,
             &[String::from("media-provider")],
             None,
-            true,
             &records.next,
             carrier_context,
         )
@@ -5572,7 +5570,6 @@ pub(crate) mod tests {
             &detect_platform(),
             &["shell".to_string()],
             None,
-            false,
             &crate::capsule_record::Admission::unsigned_home(temp.path(), &manifest).unwrap(),
             FirstPartyCarrierContext::Setup,
         )
@@ -5721,7 +5718,6 @@ pub(crate) mod tests {
             &platform,
             &selected,
             None,
-            false,
             &crate::capsule_record::Admission::unsigned_home(&data, &manifest).unwrap(),
             FirstPartyCarrierContext::Setup,
         )
@@ -5747,7 +5743,6 @@ pub(crate) mod tests {
             &platform,
             &selected,
             None,
-            false,
             &crate::capsule_record::Admission::unsigned_home(&existing, &manifest).unwrap(),
             FirstPartyCarrierContext::Setup,
         )
@@ -5771,7 +5766,6 @@ pub(crate) mod tests {
             &platform,
             &selected,
             None,
-            false,
             &crate::capsule_record::Admission::unsigned_home(&existing, &manifest).unwrap(),
             FirstPartyCarrierContext::Setup,
         )
@@ -5832,7 +5826,6 @@ pub(crate) mod tests {
             &platform,
             &selected,
             None,
-            false,
             &crate::capsule_record::Admission::unsigned_home(&data, &manifest).unwrap(),
             FirstPartyCarrierContext::Setup,
         )
@@ -5941,7 +5934,6 @@ pub(crate) mod tests {
             &platform,
             &selected,
             None,
-            false,
             &crate::capsule_record::Admission::unsigned_home(&data, &manifest).unwrap(),
             FirstPartyCarrierContext::Setup,
         )

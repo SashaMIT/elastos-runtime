@@ -287,6 +287,10 @@ impl Admission {
         }
     }
 
+    pub(crate) fn is_signed(&self) -> bool {
+        self.signed
+    }
+
     pub(crate) fn records(&self) -> Option<&CapsuleRecords> {
         self.records.as_ref()
     }
