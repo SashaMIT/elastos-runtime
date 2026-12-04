@@ -157,7 +157,7 @@ test("a stalled read frees its slot after the deadline, and later reads proceed"
   await clk.advance(100);
   assert.equal(p.label(OLD), "Checking…");
   await clk.advance(READ_DEADLINE_MS + 16_000);
-  assert.equal(p.label(OLD), "Host unreachable", "the stalled card is retried and settles");
+  assert.equal(p.label(OLD), "Pool not connected", "the stalled card is retried and settles");
 });
 
 test("two stalled reads do not freeze the page", async () => {
@@ -177,9 +177,9 @@ test("two stalled reads do not freeze the page", async () => {
   p.finality.estimate(NEW, mintSecs + 20 * 60);
   p.render();
   await clk.advance(25 * 60_000);
-  assert.equal(p.label(NEW), "Host unreachable");
-  assert.equal(p.label(OLD), "Host unreachable");
-  assert.equal(p.label(THIRD), "Host unreachable");
+  assert.equal(p.label(NEW), "Pool not connected");
+  assert.equal(p.label(OLD), "Pool not connected");
+  assert.equal(p.label(THIRD), "Pool not connected");
 });
 
 test("a finality re-check that stalls is re-armed and the card settles without a reload", async () => {
@@ -192,7 +192,7 @@ test("a finality re-check that stalls is re-armed and the card settles without a
   p.finality.estimate(NEW, mintSecs + 20 * 60);
   p.render();
   await clk.advance(60 * 60_000);
-  assert.equal(p.label(NEW), "Host unreachable");
+  assert.equal(p.label(NEW), "Pool not connected");
 });
 
 test("confirming to final flips the card to its settled state", async () => {
@@ -210,7 +210,7 @@ test("confirming to final flips the card to its settled state", async () => {
   // card is neutral, never Buy.
   assert.match(p.label(NEW), /Checking… \[Confirming on Base/);
   await clk.advance(25 * 60_000);
-  assert.equal(p.label(NEW), "Host unreachable");
+  assert.equal(p.label(NEW), "Pool not connected");
 });
 
 test("transient to settled: the failed read is retried and the card settles", async () => {
@@ -220,7 +220,7 @@ test("transient to settled: the failed read is retried and the card settles", as
   await clk.advance(100);
   assert.equal(p.label(OLD), "Try again", "D5 (STAB-26): a failed read is settled, not Checking…");
   await clk.advance(16_000);
-  assert.equal(p.label(OLD), "Host unreachable");
+  assert.equal(p.label(OLD), "Pool not connected");
 });
 
 test("a listing no reachable Home serves settles as Unavailable at once and is not read again", async () => {
@@ -249,7 +249,7 @@ test("a retry timer that fires 1 ms before the wall clock says due still re-read
   const p = page({ clk, catalog: [OLD], server: (key, n) => (n === 1 ? unavailable : { listing: elsewhereListing(key) }) });
   p.render();
   await clk.advance(25 * 60_000);
-  assert.equal(p.label(OLD), "Host unreachable");
+  assert.equal(p.label(OLD), "Pool not connected");
 });
 
 test("access pending is read again once the finality watch lets go without a listing", async () => {
@@ -261,5 +261,5 @@ test("access pending is read again once the finality watch lets go without a lis
   });
   p.render();
   await clk.advance(25 * 60_000);
-  assert.equal(p.label(OLD), "Host unreachable");
+  assert.equal(p.label(OLD), "Pool not connected");
 });

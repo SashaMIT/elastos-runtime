@@ -97,12 +97,15 @@ test("an unavailable card says Unavailable, disabled, with nothing to press -- n
   assert.equal(control.accessKey, KEY);
 });
 
-test("an item whose pool this Home cannot reach offers nothing to press, held or not", () => {
+test("an item whose pool is not connected offers the default pool connect action", () => {
   for (const listing of [item(), item("purchased")]) {
     const found = elements(render(listing, { access: "elsewhere", readability: "verified", hasItem: true }));
     assert.equal(found[0].tag, "span");
-    assert.equal(found[0].text, "Host unreachable");
-    assert.match(found[0].title, /host servers are temporarily unreachable/i);
+    assert.equal(found[0].text, "Pool not connected");
+    assert.match(found[0].title, /hosting pool is not connected/i);
+    assert.ok(found.some((element) =>
+      element.text === "Connect default hosting pool" && element.action === "connect-default-pool"),
+    );
     assert.ok(!found.some((element) => ["buy-listing", "download-market-copy", "open-market-item"].includes(element.action)));
   }
 });

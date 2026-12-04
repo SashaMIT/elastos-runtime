@@ -1073,6 +1073,23 @@ pub fn ensure_default_chain_provider_config(data_dir: &Path) -> anyhow::Result<b
 /// own and have not pinned one. The value is a generic `elastos-pool:`
 /// address; deployments may point it at any pool.
 pub(crate) const DEFAULT_CUSTODY_POOL_ADDRESS_ENV: &str = "ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS";
+pub(crate) const DEFAULT_WCI_RC2_POOL_ADDRESS: &str = "elastos-pool:ZWxhc3Rvcy5wcm90ZWN0ZWQtY29udGVudC5wb29sLWFkZHJlc3MvdjIAPazunw7Fp_auaKXR_eJRJcWp9p3fGFAu7lUjbDX9fnMAOGRpZDprZXk6ejZNa282ZXZUcVB4eVhvRHdKVXBxdFZwR3VCWXZLekRnZ1k3VDFzeEhYYVI3M3Z2";
+
+pub(crate) fn configured_or_default_custody_pool_address() -> Option<String> {
+    configured_or_default_custody_pool_address_with_env(|key| std::env::var(key))
+}
+
+fn configured_or_default_custody_pool_address_with_env(
+    getenv: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Option<String> {
+    Some(
+        getenv(DEFAULT_CUSTODY_POOL_ADDRESS_ENV)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_WCI_RC2_POOL_ADDRESS.to_string()),
+    )
+}
 
 fn custody_pool_auto_pin_candidate(
     custom_configured: bool,
@@ -1191,10 +1208,6 @@ pub(crate) fn custom_custody_pool_configured(data_dir: &Path) -> anyhow::Result<
 /// retains its signed member routes. This function supplies no WCI-specific
 /// identity or endpoint; a custom pool and a future deployment use the same
 /// path.
-#[allow(
-    dead_code,
-    reason = "reserved for an authenticated admin setup flow; catalog reads cannot call it"
-)]
 pub(crate) async fn ensure_default_custody_pool(
     _write: &crate::custody_consent::CustodyWriteGuard,
     data_dir: &Path,
@@ -2928,8 +2941,7 @@ pub(crate) mod tests {
             .to_string()
             .contains("node public keys"));
         let mut duplicate_custody_key = read_descriptors();
-        duplicate_custody_key[2].custody_public_key =
-            duplicate_custody_key[1].custody_public_key;
+        duplicate_custody_key[2].custody_public_key = duplicate_custody_key[1].custody_public_key;
         assert!(distinct_custody_node_descriptors(duplicate_custody_key)
             .err()
             .expect("duplicate custody keys must fail")
@@ -3226,6 +3238,27 @@ pub(crate) mod tests {
         );
         assert_eq!(custody_pool_auto_pin_candidate(false, None), None);
         assert_eq!(custody_pool_auto_pin_candidate(false, Some("  ")), None);
+    }
+
+    #[test]
+    fn explicit_default_pool_address_uses_an_override_or_the_rc2_pool() {
+        crate::custody_pool_descriptor::parse_pool_address(DEFAULT_WCI_RC2_POOL_ADDRESS).unwrap();
+        assert_eq!(
+            configured_or_default_custody_pool_address_with_env(|_| {
+                Err(std::env::VarError::NotPresent)
+            }),
+            Some(DEFAULT_WCI_RC2_POOL_ADDRESS.to_string())
+        );
+        assert_eq!(
+            configured_or_default_custody_pool_address_with_env(|_| Ok("  ".to_string())),
+            Some(DEFAULT_WCI_RC2_POOL_ADDRESS.to_string())
+        );
+        assert_eq!(
+            configured_or_default_custody_pool_address_with_env(|_| {
+                Ok(" elastos-pool:custom ".to_string())
+            }),
+            Some("elastos-pool:custom".to_string())
+        );
     }
 
     #[cfg(unix)]

@@ -743,7 +743,7 @@ test("a completed purchase of an item whose pool cannot be reached says so as it
   assert.equal(answer.adoption, "custody_elsewhere");
 });
 
-test("unresolved_copy_names_unreachable_hosts_for_buyers", () => {
+test("unresolved copy names the hosting pool that is not connected", () => {
   const failure = Object.assign(new Error("Your items could not be loaded."), {
     answer: {
       status: "error",
@@ -753,10 +753,10 @@ test("unresolved_copy_names_unreachable_hosts_for_buyers", () => {
   });
   assert.equal(downloadRefusalCopy(failure), CUSTODY_ELSEWHERE_COPY);
   for (const copy of [CUSTODY_ELSEWHERE_COPY, CUSTODY_ELSEWHERE_PURCHASE_COPY, CUSTODY_ELSEWHERE_REFUSAL_COPY]) {
-    assert.match(copy, /host servers/i);
-    assert.doesNotMatch(copy, /Custody|pool cannot be reached/i);
+    assert.match(copy, /hosting pool is not connected/i);
+    assert.doesNotMatch(copy, /temporarily unreachable/i);
   }
-  assert.equal(CUSTODY_UNRESOLVED_LABEL, "Host unreachable");
+  assert.equal(CUSTODY_UNRESOLVED_LABEL, "Pool not connected");
 });
 
 // --- downloadControl ------------------------------------------------------
@@ -780,7 +780,7 @@ test("with no download in flight the control is Download copy and says nothing",
 test("a completed purchase of an item whose pool cannot be reached says it was bought and what to do", () => {
   assert.equal(offerCompletionMessage("custody_elsewhere"), CUSTODY_ELSEWHERE_PURCHASE_COPY);
   assert.match(CUSTODY_ELSEWHERE_PURCHASE_COPY, /^Bought\./);
-  assert.match(CUSTODY_ELSEWHERE_PURCHASE_COPY, /host servers/i);
+  assert.match(CUSTODY_ELSEWHERE_PURCHASE_COPY, /hosting pool is not connected/i);
   assert.equal(offerCompletionMessage("adopted"), "Bought. The item is in your Library.");
   assert.equal(offerCompletionMessage("foreign"), "Bought. It opens on ela.city.");
   assert.equal(offerCompletionMessage("pending"), "Bought. Use Download copy to add it to your Library here.");

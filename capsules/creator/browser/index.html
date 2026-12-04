@@ -29,7 +29,7 @@
       <p id="recovery-bundle-nudge-text" class="nudge-text">Save your Recovery Kit before your first sale. Creator protects your files on this Home. The Recovery Kit is how you get those files back if you lose access to Home.</p>
       <div class="success-actions nudge-actions">
         <button id="recovery-bundle-open-system" class="btn btn-primary" type="button">Open Recovery settings</button>
-        <button id="recovery-bundle-dismiss" class="btn btn-secondary" type="button">I've backed up</button>
+        <button id="recovery-bundle-dismiss" class="btn btn-secondary" type="button">Dismiss for now</button>
       </div>
     </section>
 
@@ -44,7 +44,7 @@
       <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose a file to protect and list">
         <strong id="drop-title" class="drop-title">Choose a file</strong>
         <p id="drop-meta" class="drop-meta">
-          <span id="drop-meta-text">Any file &middot; click or drop</span>
+          <span id="drop-meta-text">Supported file types &middot; click or drop</span>
           <span id="drop-badge" class="badge hidden"></span>
         </p>
         <input id="file-input" class="hidden" type="file" aria-label="Choose a file">
@@ -132,6 +132,11 @@
         </div>
       </div>
 
+      <div id="pool-readiness" class="field">
+        <p class="hint">Connect a hosting pool before Creator uploads a file.</p>
+        <button id="pool-connect-button" class="btn" type="button">Connect default hosting pool</button>
+      </div>
+
       <div class="row">
         <div class="field">
           <label for="copies-input">Copies</label>
@@ -217,8 +222,8 @@
         <summary>Protection progress</summary>
         <ul id="progress-steps" class="steps" aria-label="Progress">
           <li data-stage="analyze"><span class="dot"></span> Analyze source</li>
-          <li data-stage="transcode" class="hidden"><span class="dot"></span> Transcode &amp; fragment</li>
-          <li data-stage="encrypt"><span class="dot"></span> Encrypt &amp; escrow</li>
+          <li data-stage="transcode" class="hidden"><span class="dot"></span> Prepare protected copy</li>
+          <li data-stage="encrypt"><span class="dot"></span> Encrypt and protect access</li>
           <li data-stage="publish"><span class="dot"></span> Store on your Home</li>
           <li data-stage="public_metadata"><span class="dot"></span> Publish metadata on IPFS</li>
           <li data-stage="assemble"><span class="dot"></span> Assemble listing</li>
@@ -241,6 +246,7 @@
         <p id="listing-uri-text" class="hint listing-uri hidden" hidden></p>
         <div class="success-actions">
           <button id="copy-listing-link-button" class="btn btn-primary hidden" type="button" disabled>Copy link</button>
+          <button id="open-marketplace-button" class="btn hidden" type="button" disabled>View in Marketplace</button>
           <button id="open-library-button" class="btn" type="button">Open in Library</button>
           <button id="reset-button" class="btn btn-secondary" type="button">Protect another file</button>
         </div>
@@ -256,6 +262,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="creator.js?v=creator-20261128a"></script>
+  <script type="module" src="creator.js?v=creator-20261203a"></script>
 </body>
 </html>

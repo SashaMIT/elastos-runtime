@@ -404,15 +404,15 @@ export function downloadControl(downloading) {
  * downloads and opens here. The wire code stays `custody_elsewhere`.
  */
 export const CUSTODY_ELSEWHERE_COPY =
-  "This item's host servers are temporarily unreachable. Try again shortly.";
+  "This item's hosting pool is not connected to this Home yet. Connect the default hosting pool, then try again.";
 /** The card's short state for such an item; its title is the copy above. */
-export const CUSTODY_UNRESOLVED_LABEL = "Host unreachable";
+export const CUSTODY_UNRESOLVED_LABEL = "Pool not connected";
 /** What a completed purchase of such an item says. */
 export const CUSTODY_ELSEWHERE_PURCHASE_COPY =
-  "Bought. This item's host servers are temporarily unreachable. Try again shortly.";
+  "Bought. This item's hosting pool is not connected to this Home yet. Connect the default hosting pool to open it.";
 /** What a buy refused before payment, for the same reason, says. */
 export const CUSTODY_ELSEWHERE_REFUSAL_COPY =
-  "Nothing was paid. This item's host servers are temporarily unreachable. Try again shortly.";
+  "Nothing was paid. This item's hosting pool is not connected to this Home yet. Connect the default hosting pool, then try again.";
 
 /**
  * What a completed `buy_offer` says, by how far adoption got: only an
