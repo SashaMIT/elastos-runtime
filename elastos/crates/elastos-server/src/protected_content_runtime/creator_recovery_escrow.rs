@@ -270,6 +270,13 @@ fn mint_id_from_sidecar_name(name: &std::ffi::OsStr) -> anyhow::Result<Option<Di
     Ok(Some(Digest32::new(bytes)))
 }
 
+fn check_creator_recovery_wrap_count(count: usize) -> anyhow::Result<()> {
+    if count > MAX_CREATOR_RECOVERY_WRAP_COUNT {
+        anyhow::bail!("full recovery bundle has too many creator recovery wraps");
+    }
+    Ok(())
+}
+
 fn creator_recovery_bundle_entry(mint_id: Digest32, canonical_wrap: &[u8]) -> serde_json::Value {
     json!({
         "mint_id": hex::encode(mint_id.as_bytes()),
@@ -290,9 +297,7 @@ pub(crate) fn prepare_creator_recovery_wraps_from_bundle(
     let entries = value.as_array().ok_or_else(|| {
         anyhow::anyhow!("full recovery bundle creator_recovery_wraps must be an array")
     })?;
-    if entries.len() > MAX_CREATOR_RECOVERY_WRAP_COUNT {
-        anyhow::bail!("full recovery bundle has too many creator recovery wraps");
-    }
+    check_creator_recovery_wrap_count(entries.len())?;
 
     crate::auth::verify_recovery_kit_material(kit)?;
     let data_key = zeroize::Zeroizing::new(crate::auth::recovery_kit_data_key(kit)?);
@@ -460,6 +465,7 @@ pub(crate) fn export_creator_recovery_wraps_for_principal(
         .map_err(|_| {
             anyhow::anyhow!("Runtime custody creator recovery sidecar is not recoverable")
         })?;
+        check_creator_recovery_wrap_count(exported.len() + 1)?;
         exported.push(creator_recovery_bundle_entry(mint_id, &bytes));
     }
     exported.sort_by(|left, right| left["mint_id"].as_str().cmp(&right["mint_id"].as_str()));
