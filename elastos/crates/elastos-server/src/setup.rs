@@ -1403,6 +1403,58 @@ pub(crate) fn admit_installed_components(
     }))
 }
 
+/// A Home started by an older update controller can have the new provider but
+/// still lack its private tool pair. The controller owns the writer through
+/// readiness and rollback. Only the accepted Home may import this prerequisite.
+pub async fn prepare_installed_home_media(data_dir: &Path) -> anyhow::Result<()> {
+    let Some(source) = installed_release_source(data_dir)? else {
+        return Ok(());
+    };
+    let binary = Path::new(&source.install_path);
+    let admitted = loop {
+        if !crate::install_transaction::InstallTransaction::has_pending_recovery(binary) {
+            match admit_installed_components(data_dir, FirstPartyCarrierContext::Runtime) {
+                Ok(Some(admitted)) => break admitted,
+                Ok(None) => return Ok(()),
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+                        || crate::install_transaction::InstallTransaction::has_pending_recovery(
+                            binary,
+                        ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    };
+    if crate::protected_content_runtime::protected_content_enabled(data_dir)
+        && home_profile_includes_media(&admitted.manifest)
+    {
+        prepare_selected_component_prerequisites(
+            data_dir,
+            &admitted.manifest,
+            &detect_platform(),
+            &[String::from("media-provider")],
+            None,
+            true,
+            &admitted.admission,
+            FirstPartyCarrierContext::Runtime,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn home_profile_includes_media(manifest: &ComponentsManifest) -> bool {
+    manifest.profiles.get("home").is_some_and(|profile| {
+        profile
+            .components
+            .iter()
+            .any(|name| name == "media-provider")
+    })
+}
+
 /// Each component of the installed signed release whose row for this platform
 /// matches its capsule record, with the publisher DID that signed the record.
 /// Empty for a Home without a signed release (a source or CI Home) and for a
@@ -3923,14 +3975,7 @@ pub(crate) async fn refresh_installed_components_for_update_in_context(
         carrier_context,
     )
     .await?;
-    if home
-        && new_manifest.profiles.get("home").is_some_and(|profile| {
-            profile
-                .components
-                .iter()
-                .any(|name| name == "media-provider")
-        })
-    {
+    if home && home_profile_includes_media(&new_manifest) {
         prepare_selected_component_prerequisites(
             data_dir,
             &new_manifest,
@@ -4909,11 +4954,14 @@ fn replacement_scratch(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
 /// name is free.
 fn remove_replacement_leftover(path: &Path, owner: u32) -> anyhow::Result<bool> {
     use std::os::unix::fs::MetadataExt;
+    local_model_engine_receipt::clear_tombstone(&local_model_engine_receipt::removal_tombstone(
+        path,
+    )?)?;
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error.into()),
         Ok(metadata) if metadata.is_dir() && metadata.uid() == owner => {
-            fs::remove_dir_all(path)?;
+            local_model_engine_receipt::remove_protected_tree(path)?;
             Ok(true)
         }
         Ok(_) => {
@@ -4978,11 +5026,11 @@ fn refuse_reserved_install_targets(
     for target in manifest_install_targets(manifest, platform) {
         anyhow::ensure!(
             !Path::new(target).components().any(|part| {
-                part.as_os_str()
-                    .to_string_lossy()
-                    .ends_with(REPLACEMENT_SUFFIX)
+                let name = part.as_os_str().to_string_lossy();
+                name.ends_with(REPLACEMENT_SUFFIX)
+                    || name.starts_with(local_model_engine_receipt::REMOVAL_PREFIX)
             }),
-            "install path {target} uses the reserved replacement suffix {REPLACEMENT_SUFFIX}"
+            "install path {target} uses a reserved replacement suffix or removal prefix"
         );
     }
     Ok(())
@@ -5200,6 +5248,8 @@ pub(crate) mod tests {
         for collides in [
             "tools/.bundle.elastos-replace",
             "tools/.bundle.elastos-replace/bar",
+            "tools/.elastos.removing.bundle",
+            "tools/.elastos.removing.bundle/bar",
         ] {
             let root = tempfile::tempdir().unwrap();
             let data = root.path();
@@ -7223,7 +7273,29 @@ pub(crate) mod tests {
             fs::Permissions::from_mode(0o400),
         )
         .unwrap();
+        let stale_replace =
+            replacement_scratch(bundle.parent().unwrap(), bundle.file_name().unwrap());
+        fs::create_dir_all(&stale_replace).unwrap();
+        fs::write(stale_replace.join("llama-server"), b"stale replace\n").unwrap();
+        fs::set_permissions(
+            stale_replace.join("llama-server"),
+            fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        fs::set_permissions(&stale_replace, fs::Permissions::from_mode(0o500)).unwrap();
+        let stale_tombstone =
+            local_model_engine_receipt::removal_tombstone(&stale_replace).unwrap();
+        fs::create_dir_all(&stale_tombstone).unwrap();
+        fs::write(stale_tombstone.join("llama-server"), b"stale tombstone\n").unwrap();
+        fs::set_permissions(
+            stale_tombstone.join("llama-server"),
+            fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        fs::set_permissions(&stale_tombstone, fs::Permissions::from_mode(0o500)).unwrap();
         atomic_copy_dir(&replacement, &bundle).expect("sealed bundle must replace");
+        assert!(!stale_replace.exists());
+        assert!(!stale_tombstone.exists());
         write_cache_metadata(&manifest, Some(info), &platform, "llama-server", &bundle)
             .expect("replacement bundle must re-seal cleanly");
         local_model_engine_receipt::verify(
@@ -7244,7 +7316,9 @@ pub(crate) mod tests {
                 .read_dir()
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
-                .any(|name| name.to_string_lossy().contains(".removing")),
+                .any(|name| name
+                    .to_string_lossy()
+                    .starts_with(local_model_engine_receipt::REMOVAL_PREFIX)),
             "replacement must not leave tombstones"
         );
         local_model_engine_receipt::remove_protected_tree(&bundle)
@@ -7255,7 +7329,9 @@ pub(crate) mod tests {
                 .read_dir()
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
-                .any(|name| name.to_string_lossy().contains(".removing")),
+                .any(|name| name
+                    .to_string_lossy()
+                    .starts_with(local_model_engine_receipt::REMOVAL_PREFIX)),
             "uninstall must not leave tombstones"
         );
         restore_engine_tree_for_cleanup(&data);
@@ -9313,7 +9389,21 @@ pub(crate) mod tests {
         let engine = fs::read("/usr/bin/true").unwrap();
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut archive = tar::Builder::new(encoder);
-        for name in ["llama-server", "libfixture.so"] {
+        let media = fault == "home-media";
+        let (archive_root, names, release_path) = if media {
+            (
+                "media-tools/bin",
+                ["ffmpeg", "ffprobe"],
+                "media-tools.tar.gz",
+            )
+        } else {
+            (
+                "llama-fixture",
+                ["llama-server", "libfixture.so"],
+                "llama-fixture.tar.gz",
+            )
+        };
+        for name in names {
             let mut header = tar::Header::new_gnu();
             header.set_size(engine.len() as u64);
             header.set_mode(0o755);
@@ -9321,7 +9411,7 @@ pub(crate) mod tests {
             archive
                 .append_data(
                     &mut header,
-                    format!("llama-fixture/{name}"),
+                    format!("{archive_root}/{name}"),
                     engine.as_slice(),
                 )
                 .unwrap();
@@ -9341,6 +9431,16 @@ pub(crate) mod tests {
                 "install_path":relative
             }}
         });
+        if media {
+            components["profiles"]["home"] = serde_json::json!({"components":["media-provider"]});
+            components["external"]["media-tools"] = serde_json::json!({
+                "version":"fixture", "platforms":{platform.clone():{
+                    "release_path":release_path,
+                    "checksum":format!("sha256:{:x}", sha2::Sha256::digest(&bytes)),
+                    "size":bytes.len(), "extract_path":"media-tools", "install_path":"tools/media-tools"
+                }}
+            });
+        }
         if matches!(fault, "source-build" | "local-copy") {
             components["external"]["llama-server"]["platforms"][&platform]["strategy"] =
                 serde_json::json!(fault);
@@ -9468,7 +9568,7 @@ pub(crate) mod tests {
                         .await
                         .unwrap();
                     let request: serde_json::Value = serde_json::from_str(&request).unwrap();
-                    assert_eq!(request["path"], "llama-fixture.tar.gz");
+                    assert_eq!(request["path"], release_path);
                     assert!(crate::install_transaction::InstallationGuard::acquire(&data).is_err());
                     requests += 1;
                     send.write_all(&(bytes.len() as u64).to_be_bytes())
@@ -9510,6 +9610,78 @@ pub(crate) mod tests {
             assert!(!dest.exists());
         }
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn restarted_home_waits_for_release_acceptance_before_importing_signed_media() {
+        let root = crate::protected_content_config::tests::safe_ancestor_tempdir();
+        let data = fs::canonicalize(root.path()).unwrap();
+        fs::set_permissions(&data, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        fs::write(
+            data.join("components.json"),
+            br#"{"external":{},"profiles":{}}"#,
+        )
+        .unwrap();
+        let (server, serving, _) = signed_engine_fixture(&data, "home-media").await;
+        let guard = crate::install_transaction::InstallationGuard::acquire(&data).unwrap();
+        let journal = data.join(".elastos.update-journal.json");
+        fs::write(&journal, b"prior controller owns restart").unwrap();
+        fs::write(
+            data.join("config.toml"),
+            "protected_content = true\ncarrier_bind_addr = \"127.0.0.1:0\"\n",
+        )
+        .unwrap();
+        let prepare = prepare_installed_home_media(&data);
+        tokio::pin!(prepare);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut prepare)
+                .await
+                .is_err()
+        );
+        assert!(!data.join("protected-content").exists());
+        assert!(!data.join("tools").exists());
+        fs::remove_file(journal).unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(550), &mut prepare)
+                .await
+                .is_err()
+        );
+        assert!(!data.join("protected-content").exists());
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(30), &mut prepare)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            crate::protected_content_runtime::load_runtime_media_provider_bridge_config(&data)
+                .unwrap()
+                .is_some()
+        );
+        let bridge = data.join("protected-content/media-provider");
+        let config_path = bridge.join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config["timeout_ms"] = serde_json::json!(5000);
+        let tuned = serde_json::to_vec_pretty(&config).unwrap();
+        fs::write(&config_path, &tuned).unwrap();
+        let private_tool = bridge.join("tools/ffmpeg");
+        let mode = fs::metadata(&private_tool).unwrap().permissions();
+        fs::set_permissions(
+            &private_tool,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        fs::write(&private_tool, b"previous version").unwrap();
+        fs::set_permissions(&private_tool, mode).unwrap();
+        prepare_installed_home_media(&data).await.unwrap();
+        assert_eq!(
+            fs::read(private_tool).unwrap(),
+            fs::read(data.join("tools/media-tools/bin/ffmpeg")).unwrap()
+        );
+        assert_eq!(fs::read(config_path).unwrap(), tuned);
+        prepare_installed_home_media(&data).await.unwrap();
+        server.close().await;
+        assert_eq!(serving.await.unwrap(), 2);
     }
 
     #[tokio::test]
@@ -10436,7 +10608,7 @@ pub(crate) mod tests {
     async fn update_refresh_prepares_media_tools_when_home_requires_media_provider() {
         use std::os::unix::fs::PermissionsExt;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::protected_content_config::tests::safe_ancestor_tempdir();
         let data_dir = temp.path().join("data");
         let package = temp.path().join("package/media-tools/bin");
         fs::create_dir_all(&package).unwrap();

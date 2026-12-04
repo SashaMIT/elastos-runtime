@@ -300,48 +300,58 @@ pub(super) fn write(
 /// permission; the sealed bundle can stay read-only until the tombstone is removed.
 #[cfg(unix)]
 pub(crate) fn remove_protected_tree(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
+    let tombstone = removal_tombstone(path)?;
+    // The installation writer serializes changes to these two exact names.
+    clear_tombstone(&tombstone)?;
     let metadata = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let uid = unsafe { libc::geteuid() };
-    if metadata.uid() != uid {
-        anyhow::bail!("refusing to remove bundle owned by another user");
-    }
-    if metadata.file_type().is_symlink() {
+    anyhow::ensure!(
+        metadata.uid() == unsafe { libc::geteuid() },
+        "refusing to remove a bundle owned by another user"
+    );
+    if metadata.is_dir() {
+        fs::rename(path, &tombstone)?;
+        clear_tombstone(&tombstone)?;
+    } else {
         fs::remove_file(path)?;
-        return Ok(());
     }
-    if !metadata.is_dir() {
-        if metadata.permissions().mode() & 0o200 == 0 {
-            fs::set_permissions(
-                path,
-                fs::Permissions::from_mode(metadata.permissions().mode() | 0o200),
-            )?;
-        }
-        fs::remove_file(path)?;
-        return Ok(());
-    }
+    Ok(())
+}
+
+pub(super) const REMOVAL_PREFIX: &str = ".elastos.removing.";
+
+#[cfg(unix)]
+pub(super) fn removal_tombstone(path: &Path) -> anyhow::Result<PathBuf> {
+    let mut name = std::ffi::OsString::from(REMOVAL_PREFIX);
+    name.push(
+        path.file_name()
+            .ok_or_else(|| anyhow::anyhow!("bundle has no leaf name"))?,
+    );
+    Ok(path.with_file_name(name))
+}
+
+#[cfg(unix)]
+pub(super) fn clear_tombstone(path: &Path) -> anyhow::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() },
+        "refusing to remove unrecognized bundle tombstone {}",
+        path.display()
+    );
     if let Err(error) = fs::remove_dir_all(path) {
         if error.kind() != std::io::ErrorKind::PermissionDenied {
             return Err(error.into());
         }
-    } else {
-        return Ok(());
+        grant_user_write_tree(path)?;
+        fs::remove_dir_all(path)?;
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("bundle has no parent"))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("bundle has no leaf name"))?;
-    let tombstone = tombstone_path(parent, name);
-    fs::rename(path, &tombstone)?;
-    grant_user_write_tree(&tombstone)?;
-    fs::remove_dir_all(&tombstone)?;
     Ok(())
 }
 
@@ -357,32 +367,28 @@ pub(crate) fn remove_protected_tree(path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn tombstone_path(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
-    let stem = name.to_string_lossy();
-    let mut candidate = parent.join(format!("{stem}.removing"));
-    let mut suffix = 0u32;
-    while fs::symlink_metadata(&candidate).is_ok() {
-        suffix += 1;
-        candidate = parent.join(format!("{stem}.removing.{suffix}"));
-    }
-    candidate
-}
-
-#[cfg(unix)]
 fn grant_user_write_tree(root: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::OpenOptionsExt;
 
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.is_dir() {
-            for child in fs::read_dir(&path)? {
-                pending.push(child?.path());
-            }
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)?;
+        let meta = directory.metadata()?;
+        anyhow::ensure!(
+            meta.uid() == unsafe { libc::geteuid() },
+            "refusing to change a directory owned by another user"
+        );
+        if meta.mode() & 0o200 == 0 {
+            directory.set_permissions(fs::Permissions::from_mode(meta.mode() | 0o200))?;
         }
-        let mode = meta.permissions().mode();
-        if meta.uid() == unsafe { libc::geteuid() } && mode & 0o200 == 0 {
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o200))?;
+        for child in fs::read_dir(path)? {
+            let child = child?;
+            if child.file_type()?.is_dir() {
+                pending.push(child.path());
+            }
         }
     }
     Ok(())

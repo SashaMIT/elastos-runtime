@@ -1346,6 +1346,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
 import sys
 
 # What a release installs in the data directory: the Runtime writer's
@@ -1384,22 +1385,6 @@ def data_root(home, data_dir):
     return True
 
 
-def refuse_active_install_or_update(install_dir):
-    if not install_dir.is_dir():
-        return
-    lock = install_dir / ".elastos.install.lock"
-    descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
-    except BlockingIOError:
-        raise OSError("an install or update is running; retry after it finishes")
-    finally:
-        os.close(descriptor)
-    if lstat(install_dir / ".elastos.update-journal.json") is not None:
-        raise OSError("an install or update was interrupted; run install.sh again to restore it")
-
-
 def release_entries(data_dir):
     entries = []
     for name in RELEASE_FILES:
@@ -1418,42 +1403,114 @@ def release_entries(data_dir):
     return entries
 
 
-def uninstall(home, mode, install_dir, data_dir, remove_data):
+def prepare_engine_removal(data_dir):
+    # The engine has sealed directories. Grant write access only to directories
+    # opened below the real libexec root. Files and link targets keep their modes.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    def raise_error(error):
+        raise error
+    data_fd = os.open(data_dir, flags)
+    try:
+        try:
+            libexec = os.open("libexec", flags, dir_fd=data_fd)
+        except FileNotFoundError:
+            return
+        try:
+            for _, _, _, directory in os.fwalk("llama.cpp", dir_fd=libexec,
+                                               follow_symlinks=False, onerror=raise_error):
+                metadata = os.fstat(directory)
+                if metadata.st_uid == os.geteuid() and not metadata.st_mode & stat.S_IWUSR:
+                    os.fchmod(directory, stat.S_IMODE(metadata.st_mode) | stat.S_IWUSR)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(libexec)
+    finally:
+        os.close(data_fd)
+
+
+def remove_tree_keeping_lock(path, lock):
+    # A custom binary directory can be inside a release tree. Keep the one
+    # inode shared with future installers and remove its other contents.
+    canonical = Path(os.path.realpath(path))
+    if canonical not in lock.parents:
+        shutil.rmtree(path)
+        return
+    if not stat.S_ISDIR(os.lstat(path).st_mode):
+        raise OSError(f"{path} changed during uninstall")
+    for child in path.iterdir():
+        if canonical / child.name == lock:
+            continue
+        if stat.S_ISDIR(os.lstat(child).st_mode):
+            remove_tree_keeping_lock(child, lock)
+        else:
+            child.unlink()
+
+
+def uninstall(home, install_dir, data_dir, remove_data):
     binary = install_dir / "elastos"
     metadata = lstat(binary)
     if metadata is not None and stat.S_ISDIR(metadata.st_mode):
         raise OSError(f"{binary} is a directory, not the Runtime")
     has_data = data_root(home, data_dir)
-    entries = release_entries(data_dir) if has_data else []
-    refuse_active_install_or_update(install_dir)
-    if mode == "check":
-        return
+    if has_data:
+        release_entries(data_dir)
+    # An orphaned data root still shares its writer with a future installation.
+    # Pin the real parent and keep the lock inode for the next writer.
+    install_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    install_dir = install_dir.resolve(strict=True)
     lock = install_dir / ".elastos.install.lock"
-    if install_dir.is_dir():
-        # The same lock as the Runtime's installation writer.
-        descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    parent = os.open(install_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        directory = os.fstat(parent)
+        if directory.st_uid != os.geteuid() or directory.st_mode & stat.S_IWOTH:
+            raise OSError(f"{install_dir} must be a directory you own with world write disabled")
+        descriptor = os.open(".elastos.install.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                             0o600, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        owner = os.fstat(descriptor)
+        if (not stat.S_ISREG(owner.st_mode) or owner.st_uid != os.geteuid()
+                or owner.st_nlink != 1 or owner.st_mode & 0o022):
+            raise OSError("unsafe installation lock")
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise OSError("an install or update is running; retry after it finishes")
         if lstat(install_dir / ".elastos.update-journal.json") is not None:
             raise OSError("an install or update was interrupted; run install.sh again to restore it")
-    binary.unlink(missing_ok=True)
-    # rmtree removes links inside a tree without following them.
-    if has_data and remove_data:
-        shutil.rmtree(data_dir)
-        entries = []
-    for path, is_dir in entries:
-        if is_dir:
-            shutil.rmtree(path)
-        else:
-            path.unlink()
-    lock.unlink(missing_ok=True)
+        has_data = data_root(home, data_dir)
+        entries = release_entries(data_dir) if has_data else []
+        print("Stopping this installation's verified Runtime processes...", flush=True)
+        stop = subprocess.run(
+            ["bash", "-c", 'installer_runtime_control "$1" "$2" true', "uninstall-stop", str(data_dir), str(binary)],
+            close_fds=True,
+            check=False,
+        )
+        if stop.returncode != 0:
+            raise OSError("Close this installation's Runtime and retry; nothing was removed")
+        if has_data:
+            prepare_engine_removal(data_dir)
+        if has_data and remove_data:
+            print(f"Warning: Deleting {data_dir}: your identity, wallets, recovery material and files", file=sys.stderr, flush=True)
+            print("Warning: A Recovery Kit restores only the keys saved in that file, and the Profile if the file has one. It does not contain your files.", file=sys.stderr, flush=True)
+            remove_tree_keeping_lock(data_dir, lock)
+            entries = []
+        (install_dir / "elastos").unlink(missing_ok=True)
+        # rmtree removes links inside a tree without following them.
+        for path, is_dir in entries:
+            if is_dir:
+                remove_tree_keeping_lock(path, lock)
+            else:
+                path.unlink()
+    finally:
+        os.close(descriptor)
 
 
 if __name__ == "__main__":
     try:
-        uninstall(sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5] == "true")
+        uninstall(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4] == "true")
     except OSError as error:
         print("Uninstall stopped: " + str(error), file=sys.stderr)
         sys.exit(1)
@@ -1477,21 +1534,17 @@ uninstall_installation() {
         info "If you turned Browser on, close Browser and remove its host access before uninstalling:"
         printf '  sudo /usr/bin/python3 -I /usr/local/lib/elastos/browser-vm-linux-network.py remove --user %q\n' "$(id -un)"
     fi
-    uninstall_files check "$install_dir" "$data_dir" "$remove_data" \
-        || die "Nothing was stopped or removed"
-    info "Stopping this installation's verified Runtime processes..."
-    installer_runtime_control "$data_dir" "$binary" true \
-        || die "Close this installation's Runtime and retry; nothing was removed"
-    if [[ "$remove_data" == true ]]; then
-        warn "Deleting $(display_path "$data_dir"): your identity, wallets, recovery material and files"
-        warn "A Recovery Kit restores only the keys saved in that file, and the Profile if the file has one. It does not contain your files."
-    fi
-    uninstall_files remove "$install_dir" "$data_dir" "$remove_data" \
-        || die "Uninstall did not finish; run it again after fixing the reason above"
+    export -f installer_runtime_control
+    uninstall_files "$install_dir" "$data_dir" "$remove_data" \
+        || die "Fix the reported problem, then run uninstall again"
     ok "Removed the Runtime and its components"
     show_login_profile_lines "$install_dir"
     if [[ "$remove_data" == true ]]; then
-        ok "Deleted the data directory"
+        if [[ -d "$data_dir" ]]; then
+            ok "Deleted the installation data and kept the writer lock in $(display_path "$install_dir")"
+        else
+            ok "Deleted the data directory"
+        fi
     else
         ok "Kept your data in $(display_path "$data_dir")"
         info "Installing again continues with the same identity. To delete the data too, run the uninstall again with --remove-data."
