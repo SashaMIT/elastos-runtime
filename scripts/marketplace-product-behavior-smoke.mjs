@@ -2,6 +2,7 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { catalogCardControl } from "../capsules/marketplace/browser/src/market-card.js";
 
 function assert(condition, message, details = undefined) {
   if (!condition) {
@@ -460,7 +461,6 @@ assert(
     && cardJs.includes('disabled aria-disabled="true" aria-busy="true" ${watch}>Checking')
     && cardJs.includes('const watch = `data-access-key=')
     && cardAccessTests.includes("settled cards are re-read and repainted when the account switches")
-    && !/data-access-key=[^>]*data-action=/.test(js + cardJs)
     && cardJs.includes('data-action="open-market-item"')
     && cardTests.includes("no answer yet is a disabled Checking… that names the card for the watch -- never Buy")
     && cardTests.includes("a settled unknown is an enabled View that opens the sheet, never Buy")
@@ -473,6 +473,24 @@ assert(
     && marketAccessTests.includes("a failed read is retried with backoff, then settles as unavailable -- never endlessly"),
   "Marketplace must offer Open for an item the chain grants, never Buy before the answer, and bound its reads.",
 );
+
+// A watched price-unavailable card can show a separate action for inspecting
+// chain offers, while its purchase control stays disabled and has no action.
+const unpricedRow = { ledger: "0x" + "ab".repeat(20), tokenId: "0x1", price: "", accessState: "price_unavailable" };
+for (const access of ["checking", "available", "held"]) {
+  const controls = catalogCardControl(unpricedRow, { key: "watched-item", access });
+  const buttons = controls.match(/<button\b[^>]*>/g) || [];
+  assert(controls.includes('data-access-key="watched-item"'), "An unpriced card keeps its access watch.");
+  assert(!controls.includes('data-action="buy-'), "An unpriced card cannot start a purchase.");
+  if (access === "held") {
+    assert(controls.includes('data-action="open-market-item"'), "A confirmed holder can open the item.");
+  } else {
+    assert(buttons.some(button => button.includes(" disabled") && button.includes("data-access-key=")
+      && !button.includes("data-action=")), "The disabled purchase control is watched and has no action.");
+    assert(controls.includes('data-action="view-offers"') === (access === "available"),
+      "The offer sheet is available once Runtime has checked access.");
+  }
+}
 
 // One function reads every listing answer into a card state. A listing no
 // reachable Home serves, or an item the chain does not name, is a final
