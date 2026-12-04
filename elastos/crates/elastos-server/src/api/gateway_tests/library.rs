@@ -14843,6 +14843,10 @@ struct TwoRuntimeMarketAsset {
 /// Runtime A mints and publishes. Nothing is shared with a buyer but the
 /// content plane and the chain.
 async fn publish_two_runtime_market_asset() -> TwoRuntimeMarketAsset {
+    publish_two_runtime_market_file("market-asset-proof.mp4", b"media").await
+}
+
+async fn publish_two_runtime_market_file(name: &str, bytes: &[u8]) -> TwoRuntimeMarketAsset {
     let shared_content = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     let runtime_a = tempfile::tempdir().unwrap();
     enable_protected_content(runtime_a.path());
@@ -14895,10 +14899,10 @@ async fn publish_two_runtime_market_asset() -> TwoRuntimeMarketAsset {
     .await;
     let app_a = gateway_router(state_a);
     let creator_uri = format!(
-        "{}/Documents/market-asset-proof.mp4",
+        "{}/Documents/{name}",
         crate::auth::principal_localhost_root(&creator.principal_id)
     );
-    write_library_bytes(&app_a, &creator_token, &creator_uri, b"media").await;
+    write_library_bytes(&app_a, &creator_token, &creator_uri, bytes).await;
     let publish_body = json!({
         "uri": creator_uri,
         "protection": {
@@ -15530,6 +15534,152 @@ async fn adopted_listing_opens_through_the_existing_viewer_path() {
     crate::protected_content_runtime::tests::assert_no_unresolved_runtime_custody_release_for_test(
         buyer.runtime.path(),
     );
+}
+
+#[cfg(unix)]
+async fn keep_market_asset_pool(
+    asset: &TwoRuntimeMarketAsset,
+    buyer: &AdoptionBuyer,
+    now: u64,
+) -> (
+    elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
+    String,
+) {
+    use elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1;
+    let descriptor =
+        crate::protected_content_runtime::tests::process_fixture_pool_descriptor_for_test(
+            &asset.process_fixture,
+            RuntimeOperationIssuerKeyV1::new(
+                ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            )
+            .unwrap(),
+            now,
+        );
+    let verified = descriptor.verify(now).unwrap();
+    let pool_address = crate::custody_pool_descriptor::encode_pool_address(
+        &elastos_protected_content_contracts::PoolAddressV2::new(
+            *descriptor.pool(),
+            verified.members()[0].route().clone(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let write = crate::custody_consent::lock_custody_writes().await;
+    crate::custody_pool_resolver::keep_known_pool_for_test(
+        &write,
+        buyer.runtime.path(),
+        &pool_address,
+        &descriptor,
+        now,
+    )
+    .unwrap();
+    drop(write);
+    (descriptor, pool_address)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn v2_pool_share_adoption_verifies_the_sealed_origin_for_video_and_pdf() {
+    use elastos_protected_content_contracts::{
+        KeyEnvelopeIdentityV1, PoolMintShareStatementV2, RightsPolicyBodyV1,
+        RuntimeOperationIssuerKeyV1, SignedPoolMintShareV2,
+    };
+    let _guard = protected_content_gateway_mock_test_guard().lock().await;
+    for (name, bytes) in [
+        ("paid.mp4", b"media".as_slice()),
+        ("paid.pdf", b"%PDF-1.4\nfixture"),
+    ] {
+        reset_mock_chain_raw_requests();
+        reset_mock_protected_content_chain_mode();
+        reset_mock_protected_content_purchase_fixture();
+        set_mock_protected_content_purchase_native();
+        let asset = publish_two_runtime_market_file(name, bytes).await;
+        let package = &asset.package;
+        let buyer = adoption_buyer_on(&asset, BuyerPool::None).await;
+        let (descriptor, _) = keep_market_asset_pool(&asset, &buyer, crate::auth::now_ts()).await;
+        let base64 = base64::engine::general_purpose::STANDARD;
+        let envelope = KeyEnvelopeIdentityV1::from_canonical_bytes(
+            &base64
+                .decode(&package.key_envelope_identity_base64)
+                .unwrap(),
+        )
+        .unwrap();
+        let seal = RightsPolicyBodyV1::from_canonical_bytes(
+            &base64
+                .decode(package.sealed_rights_policy_base64.as_ref().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        // The sale and KID stay the same. A valid signature for another rights
+        // contract cannot authorize adoption of either content type.
+        let set_signed_origin = |contract| {
+            let minter = ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32]);
+            let statement = PoolMintShareStatementV2::new(
+                *descriptor.pool(),
+                RuntimeOperationIssuerKeyV1::new(minter.verifying_key().to_bytes()).unwrap(),
+                envelope.clone(),
+                seal.content_access_id(),
+                seal.chain_id(),
+                contract,
+            )
+            .unwrap();
+            let signature = minter.sign(&statement.canonical_bytes().unwrap());
+            let share =
+                SignedPoolMintShareV2::new(statement, signature.to_bytes().to_vec()).unwrap();
+            let mut folders = asset.shared_content.lock().unwrap();
+            let folder = folders.get_mut(&package.metadata_cid).unwrap();
+            let mut doc: Value = serde_json::from_slice(&folder["metadata.json"]).unwrap();
+            let protection = &mut doc["asset"]["protections"][0];
+            assert_eq!(protection["rights_policy_seal_required"], true);
+            protection["pool_mint_share_base64"] =
+                json!(base64.encode(share.canonical_bytes().unwrap()));
+            folder.insert("metadata.json".into(), serde_json::to_vec(&doc).unwrap());
+        };
+        assert_ne!(*seal.contract_address().as_bytes(), [0xee; 20]);
+        set_signed_origin([0xee; 20]);
+        let paid = complete_adoption_market_purchase(&buyer, package).await;
+        assert_eq!(paid["adoption"], "pending", "{name}: {paid}");
+        let saved = || {
+            crate::protected_content_market::load_completed_runtime_market_purchase_by_key(
+                buyer.runtime.path(),
+                &buyer.buyer.principal_id,
+                &package.chain_namespace,
+                &package.ledger,
+                &package.token_id,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let before = saved();
+        assert!(before.adopted_mint_id.is_none());
+        set_signed_origin(*seal.contract_address().as_bytes());
+        let (_, copy) = post_library(
+            buyer.app.clone(),
+            &buyer.library_token,
+            "download_owned_copy",
+            json!({"item": adoption_buy_offer_body(package)["item"]}),
+        )
+        .await;
+        assert_eq!(copy["status"], "ok", "{name}: {copy}");
+        let after = saved();
+        assert_eq!(after.progress, before.progress);
+        let mint = after.adopted_mint_id.unwrap();
+        assert_eq!(copy["data"]["mint_id"], mint);
+        assert_eq!(copy["data"]["acquisition"], "market");
+        assert_eq!(
+            copy["data"]["content_kind"],
+            if name.ends_with(".pdf") {
+                "object"
+            } else {
+                "media"
+            }
+        );
+        assert!(copy["data"]["capsule_uri"]
+            .as_str()
+            .is_some_and(|uri| !uri.is_empty()));
+    }
 }
 
 /// R39 (T8-I1): a Home that already holds a listing of the mint -- imported
@@ -18270,7 +18420,7 @@ async fn assert_paid_add_legacy_readers_and_access(
 #[cfg(unix)]
 #[tokio::test]
 async fn add_listing_imports_a_composition_mint_on_an_independent_known_pool_home() {
-    use elastos_protected_content_contracts::{KeyEnvelopeIdentityV1, RuntimeOperationIssuerKeyV1};
+    use elastos_protected_content_contracts::KeyEnvelopeIdentityV1;
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     reset_mock_chain_raw_requests();
     reset_mock_protected_content_chain_mode();
@@ -18307,36 +18457,7 @@ async fn add_listing_imports_a_composition_mint_on_an_independent_known_pool_hom
         .is_none()
     );
     let now = crate::auth::now_ts();
-    let descriptor =
-        crate::protected_content_runtime::tests::process_fixture_pool_descriptor_for_test(
-            &asset.process_fixture,
-            RuntimeOperationIssuerKeyV1::new(
-                ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32])
-                    .verifying_key()
-                    .to_bytes(),
-            )
-            .unwrap(),
-            now,
-        );
-    let verified = descriptor.verify(now).unwrap();
-    let pool_address = crate::custody_pool_descriptor::encode_pool_address(
-        &elastos_protected_content_contracts::PoolAddressV2::new(
-            *descriptor.pool(),
-            verified.members()[0].route().clone(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let write = crate::custody_consent::lock_custody_writes().await;
-    crate::custody_pool_resolver::keep_known_pool_for_test(
-        &write,
-        buyer.runtime.path(),
-        &pool_address,
-        &descriptor,
-        now,
-    )
-    .unwrap();
-    drop(write);
+    let (descriptor, pool_address) = keep_market_asset_pool(&asset, &buyer, now).await;
     let envelope = KeyEnvelopeIdentityV1::from_canonical_bytes(
         &base64::engine::general_purpose::STANDARD
             .decode(&asset.package.key_envelope_identity_base64)

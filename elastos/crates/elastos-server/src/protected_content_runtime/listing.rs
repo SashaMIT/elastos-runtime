@@ -722,6 +722,19 @@ impl RuntimePortableListingPackage {
         Ok(Some(policy))
     }
 
+    fn canonical_content_access_id(&self) -> anyhow::Result<ContentAccessIdV1> {
+        let content_access_id = ContentAccessIdV1::new(
+            decode_0x_hex(&self.content_access_id)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?,
+        )
+        .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
+        if self.content_access_id != format!("0x{}", hex::encode(content_access_id.as_bytes())) {
+            anyhow::bail!("Runtime custody portable listing is invalid");
+        }
+        Ok(content_access_id)
+    }
+
     pub(super) fn decode_and_validate(&self) -> anyhow::Result<DecodedRuntimePortableAsset> {
         // The token URI names the metadata DIRECTORY. It used to name the
         // `metadata.json` inside it, which is what put a doubled path on chain
@@ -819,15 +832,7 @@ impl RuntimePortableListingPackage {
             &self.rights_policy_identity_base64,
             MAX_RUNTIME_PORTABLE_LISTING_BYTES as usize,
         )?;
-        let content_access_id = ContentAccessIdV1::new(
-            decode_0x_hex(&self.content_access_id)
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(|| anyhow::anyhow!("Runtime custody portable listing is invalid"))?,
-        )
-        .map_err(|_| anyhow::anyhow!("Runtime custody portable listing is invalid"))?;
-        if self.content_access_id != format!("0x{}", hex::encode(content_access_id.as_bytes())) {
-            anyhow::bail!("Runtime custody portable listing is invalid");
-        }
+        let content_access_id = self.canonical_content_access_id()?;
         let content_key_commitment = Digest32::new(
             decode_runtime_portable_base64(&self.content_key_commitment_base64, 32)?
                 .try_into()
@@ -2241,7 +2246,8 @@ async fn build_adopted_runtime_listing(
         sealed_rights_policy_base64: None,
         remote_seal: None,
     };
-    let decoded = package.decode_and_validate()?;
+    // A V2 pool share binds the rights origin. Resolve the required item seal
+    // before validating the share against that origin.
     if dataset.rights_policy_seal_required {
         let item = elastos_protected_content_runtime::RuntimeMintedItemV1::from_parts(
             &package.chain_namespace,
@@ -2251,8 +2257,8 @@ async fn build_adopted_runtime_listing(
         )?;
         let policy = resolve_runtime_rights_policy_for_item(
             registry,
-            decoded.content_identity.encrypted_content(),
-            decoded.content_access_id,
+            dataset.content_identity.encrypted_content(),
+            package.canonical_content_access_id()?,
             RightsActionV1::View,
             Some(item.expected_item()),
         )
@@ -2261,8 +2267,8 @@ async fn build_adopted_runtime_listing(
         package.sealed_rights_policy_base64 = Some(
             base64::engine::general_purpose::STANDARD.encode(policy.body().canonical_bytes()?),
         );
-        package.sealed_policy()?;
     }
+    let decoded = package.decode_and_validate()?;
     let (draft, verified_availability) = rebuild_runtime_portable_content(
         data_dir,
         registry,
