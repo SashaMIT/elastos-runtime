@@ -503,6 +503,12 @@ mod tests {
     }
 
     #[test]
+    fn creator_recovery_wrap_count_accepts_the_last_entry_and_rejects_the_next() {
+        assert!(check_creator_recovery_wrap_count(4_096).is_ok());
+        assert!(check_creator_recovery_wrap_count(4_097).is_err());
+    }
+
+    #[test]
     fn legacy_principal_without_recovery_kit_has_no_creator_key() {
         let data_dir = tempfile::tempdir().unwrap();
         assert!(
