@@ -68,11 +68,12 @@ export function catalogCardControl(listing, ctx) {
   const mint = ctx.mint && ["available", "price_unavailable"].includes(listing.accessState)
     ? `data-mint="${escapeAttr(ctx.mint)}"`
     : "";
+  const loading = ctx.listingLoading ? ' aria-busy="true" aria-disabled="true"' : "";
   const unpriced = listing.accessState === "price_unavailable" || listing.price === "";
   const locallyOwned = listing.accessState === "purchased" || listing.accessState === "creator";
   if (unpriced && !locallyOwned && (ctx.finalityPending || ctx.access !== "held")) {
     const offers = !ctx.finalityPending && ctx.access === "available"
-      ? `<button class="btn btn-ghost ${size}" type="button" data-action="view-offers" ${item}>View offers</button>`
+      ? `<button class="btn btn-ghost ${size}" type="button" data-action="view-offers" ${item}${loading}>View offers</button>`
       : "";
     return `<button class="btn btn-ghost ${size}" type="button" disabled aria-disabled="true" title="Price unavailable" ${watch}>Buy unavailable</button>${offers}`;
   }
@@ -149,7 +150,6 @@ export function catalogCardControl(listing, ctx) {
         return `<button class="btn btn-primary ${size}" type="button" data-action="buy-media" ${mint} ${watch}>Buy</button>`;
       }
       // A known account with no access: Buy opens the sheet.
-      const loading = ctx.listingLoading ? ' aria-busy="true" aria-disabled="true"' : "";
       return `<button class="btn btn-primary ${size}" type="button" data-action="buy-listing" ${item} ${watch}${loading}>Buy</button>`;
     }
     case "no_account":
