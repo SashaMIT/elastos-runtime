@@ -318,6 +318,36 @@ async fn request_media_provider_status(
     .map_err(|_| anyhow::anyhow!("media-provider status request failed"))
 }
 
+async fn launch_media_provider(
+    registry: &provider::ProviderRegistry,
+    path: &Path,
+    config: provider::BridgeProviderConfig,
+) -> anyhow::Result<()> {
+    let bridge = Arc::new(provider::ProviderBridge::spawn(path, config).await?);
+    start_media_provider(registry, bridge, MEDIA_PROVIDER_STATUS_TIMEOUT).await?;
+    tracing::info!("media-provider capsule from verified install");
+    Ok(())
+}
+
+async fn register_installed_home_media(
+    registry: &provider::ProviderRegistry,
+    data_dir: &Path,
+) -> anyhow::Result<()> {
+    if binaries::resolve_verified_native_provider_binary(MEDIA_PROVIDER_ID)?.is_none() {
+        return Ok(());
+    }
+    elastos_server::setup::prepare_installed_home_media(data_dir).await?;
+    if elastos_server::protected_content_runtime::protected_content_enabled(data_dir) {
+        if let (Some(path), Some(config)) = (
+            binaries::resolve_verified_native_provider_binary(MEDIA_PROVIDER_ID)?,
+            media_provider_bridge_config(data_dir)?,
+        ) {
+            launch_media_provider(registry, &path, config).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn start_media_provider(
     registry: &provider::ProviderRegistry,
     bridge: Arc<provider::ProviderBridge>,
@@ -1145,39 +1175,14 @@ async fn setup_server_infrastructure_impl(
     }
 
     if elastos_server::protected_content_runtime::protected_content_enabled(&data_dir) {
-        match binaries::resolve_verified_native_provider_binary(MEDIA_PROVIDER_ID) {
-        Ok(Some(path)) => match media_provider_bridge_config(&data_dir) {
-            Ok(Some(media_config)) => {
-                match provider::ProviderBridge::spawn(&path, media_config).await {
-                    Ok(bridge) => {
-                        let bridge = Arc::new(bridge);
-                        match start_media_provider(
-                            &provider_registry,
-                            bridge,
-                            MEDIA_PROVIDER_STATUS_TIMEOUT,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                tracing::info!("media-provider capsule from verified install")
-                            }
-                            Err(_) => {
-                                tracing::warn!("Skipping media-provider because startup failed")
-                            }
-                        }
-                    }
-                    Err(_) => tracing::warn!("Skipping media-provider because startup failed"),
-                }
+        let registry = provider_registry.clone();
+        let data_dir = data_dir.clone();
+        // A restart controller keeps the installation writer until Home is ready.
+        tokio::spawn(async move {
+            if let Err(error) = register_installed_home_media(&registry, &data_dir).await {
+                tracing::warn!("Could not prepare media-provider: {error}");
             }
-            Ok(None) => tracing::info!("media-provider is installed but unconfigured"),
-            Err(_) => tracing::warn!("Skipping media-provider due to invalid private config"),
-        },
-        // Protected content ships after 0.8.0; its providers install with `setup --with`.
-        Ok(None) => tracing::debug!(
-            "media-provider binary is not installed; protected-content media sessions will fail closed"
-        ),
-        Err(_) => tracing::warn!("Skipping media-provider due to verification failure"),
-    }
+        });
     }
 
     match binaries::resolve_verified_native_provider_binary("ipfs-provider") {

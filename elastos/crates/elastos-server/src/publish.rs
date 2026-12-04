@@ -36,6 +36,9 @@ const HOME_PUBLISH_CAPSULES: &[&str] = &[
     "chat-room",
     "assistant",
     "model-provider",
+    "creator",
+    "elacity-player",
+    "elacity-reader",
 ];
 const RETIRED_PRODUCT_CAPSULES: &[&str] = &["agent", "chat", "home-agent"];
 pub(crate) use crate::sources::source_discovery_uri;

@@ -1498,10 +1498,12 @@ the resulting composition end to end.
 
 ## Remaining work
 
-Protected content is an opt-in configuration. A fresh Home leaves out the
-protected-content providers, Creator, Custody, Elacity Player and Elacity
-Reader; each stays published for `elastos setup --with <name>`. Home shows
-their surfaces only after `elastos config set protected_content true`.
+The managed Home profile in `components.json` installs Creator, Elacity Player,
+Elacity Reader, `media-provider`, `protected-content-protect-provider`, and
+`protected-content-decrypt-provider`. Operators can add `custody` and
+`custody-provider` with `elastos setup --with`. The protected-content setting
+controls access to the apps. Custody entry points also require operator or
+pool policy.
 [#388](https://github.com/elastos/elastos-runtime/issues/388) owns the ordered
 installed proof and acceptance. The source interfaces described here do not
 replace that gate.
