@@ -15,6 +15,7 @@ const previousWindow = globalThis.window;
 globalThis.window = { addEventListener() {} };
 globalThis.document = { querySelector: () => null };
 const { createHomeWalletSignin } = await import("../capsules/home/browser/wallet-signin-view.mjs");
+const { SYSTEM_APP_ID } = await import("../capsules/home/browser/shell-core.js");
 if (previousDocument === undefined) delete globalThis.document;
 else globalThis.document = previousDocument;
 if (previousWindow === undefined) delete globalThis.window;
@@ -80,6 +81,7 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
     };
     let opened = null;
     const context = vm.createContext({
+      SYSTEM_APP_ID,
       ownerRecoveryCommand, createHomeWalletSignin, readSigninChoice:()=>readSigninChoice(signinStorage), location: { origin: "https://home.test", hostname: "home.test" },
       document: { querySelector: element, querySelectorAll: () => [], getElementById: id => element("#" + id), body: element("body") },
       window: { PublicKeyCredential: {}, location: { protocol: "https:" }, sessionStorage: storage, atob, btoa,
