@@ -179,6 +179,21 @@ async fn default_pool_connect_accepts_one_admin_passkey_approval_per_commerce_la
         )
         .await;
         let approved = json!({ "schema": intent["schema"], "step_up_token": approval });
+        if count == 2 {
+            let before = crate::custody_pool_resolver::known_pools(&data).unwrap();
+            let _different_default = MarketplaceCatalogEnvRestore::set(
+                crate::protected_content_config::DEFAULT_WCI_RC2_POOL_ADDRESS,
+            );
+            let (status, result) =
+                commerce_request(&app, &launch, CONNECT, Some(approved.clone())).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{result}");
+            assert_eq!(result["code"], "custom_pool_configured");
+            assert!(result["detail"].as_str().unwrap().contains("Open Custody"));
+            assert_eq!(
+                crate::custody_pool_resolver::known_pools(&data).unwrap(),
+                before
+            );
+        }
         let (status, result) =
             commerce_request(&app, &launch, CONNECT, Some(approved.clone())).await;
         assert_eq!(status, StatusCode::OK, "{actor}: {result}");
