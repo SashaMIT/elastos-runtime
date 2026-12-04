@@ -1461,6 +1461,31 @@ async fn dash_publish_twin_verifies_every_published_file_and_binds_the_head_root
 #[cfg(unix)]
 #[tokio::test]
 async fn fresh_mint_replica_import_and_ensure_bind_both_formats_to_their_pool() {
+    check_pool_mint_availability(PoolMintFixture::Fresh).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resumed_v1_video_mint_preserves_share_and_availability_route() {
+    check_pool_mint_availability(PoolMintFixture::LegacyVideo).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resumed_v1_document_mint_preserves_share_and_availability_route() {
+    check_pool_mint_availability(PoolMintFixture::LegacyDocument).await;
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum PoolMintFixture {
+    Fresh,
+    LegacyVideo,
+    LegacyDocument,
+}
+
+#[cfg(unix)]
+async fn check_pool_mint_availability(fixture: PoolMintFixture) {
     use super::super::{MintReplicaSource, PROTECTED_CONTENT_REPLICATION_POLICY};
     use elastos_protected_content_contracts::test_fixtures::{
         key_envelope_for, pool_bundle, pool_descriptor_routed, POOL_AUTHORITY_SEED,
@@ -1477,7 +1502,7 @@ async fn fresh_mint_replica_import_and_ensure_bind_both_formats_to_their_pool() 
     let now = crate::auth::now_ts();
     let bundle = pool_bundle(xwing_public_key_bytes, now);
     let member_did = |n: u8| elastos_identity::derive_did(&[n; 32]).1;
-    let descriptor =
+    let descriptor: elastos_protected_content_contracts::SignedPoolDescriptorAnyV1 =
         pool_descriptor_routed(&bundle, 1, now, POOL_AUTHORITY_SEED, &member_did).into();
     let nodes: Vec<_> = bundle
         .signed_epoch()
@@ -1521,6 +1546,12 @@ async fn fresh_mint_replica_import_and_ensure_bind_both_formats_to_their_pool() 
             1,
         ),
     ] {
+        let resume_v1 = match (fixture, &identity) {
+            (PoolMintFixture::Fresh, _) => false,
+            (PoolMintFixture::LegacyVideo, RuntimeContentIdentityV1::MediaDash(_))
+            | (PoolMintFixture::LegacyDocument, RuntimeContentIdentityV1::Object(_)) => true,
+            _ => continue,
+        };
         let envelope = key_envelope_for(&bundle, identity.encrypted_content());
         let policy = policy_body_for(
             identity.encrypted_content().clone(),
@@ -1537,10 +1568,31 @@ async fn fresh_mint_replica_import_and_ensure_bind_both_formats_to_their_pool() 
             nodes.clone(),
         )
         .unwrap();
+        let path = super::super::runtime_pool_mint_path(home.path(), draft.mint_id());
+        let original_record = if resume_v1 {
+            use elastos_protected_content_contracts::{
+                PoolMintShareStatementV1, SignedPoolMintShareV1,
+            };
+            let issuer =
+                RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes()).unwrap();
+            let statement =
+                PoolMintShareStatementV1::new(*descriptor.pool(), issuer, envelope, kid).unwrap();
+            let sig = device_key
+                .sign(&statement.canonical_bytes().unwrap())
+                .to_bytes();
+            let v1 = SignedPoolMintShareV1::new(statement, sig.to_vec()).unwrap();
+            super::super::write_runtime_pool_mint_file(home.path(), &path, &json!({
+                "schema": super::super::RUNTIME_POOL_MINT_SHARE_SCHEMA_V1,
+                "mint_share_base64": base64::engine::general_purpose::STANDARD.encode(v1.canonical_bytes().unwrap()),
+            })).unwrap();
+            Some(fs::read(&path).unwrap())
+        } else {
+            None
+        };
         let source =
             MintReplicaSource::record(home.path(), &draft, Some(&descriptor), &policy, &device_key)
-                .unwrap()
                 .unwrap();
+        assert_eq!(source.is_none(), resume_v1);
         let other_key = elastos_identity::derive_did(&[99; 32]).0;
         assert!(MintReplicaSource::record(
             home.path(),
@@ -1583,7 +1635,7 @@ async fn fresh_mint_replica_import_and_ensure_bind_both_formats_to_their_pool() 
                     directory,
                     head,
                     &requirement,
-                    Some(&source),
+                    source.as_ref(),
                     || NOW,
                 )
                 .await
@@ -1594,7 +1646,7 @@ async fn fresh_mint_replica_import_and_ensure_bind_both_formats_to_their_pool() 
                     directory,
                     object,
                     &requirement,
-                    Some(&source),
+                    source.as_ref(),
                     || NOW,
                 )
                 .await
@@ -1603,6 +1655,20 @@ async fn fresh_mint_replica_import_and_ensure_bind_both_formats_to_their_pool() 
         };
         assert_eq!(result.is_ok(), reported_replicas == 3, "{result:?}");
         let requests = provider.requests().await;
+        if let Some(original_record) = original_record {
+            assert_eq!(fs::read(path).unwrap(), original_record);
+            assert_eq!(requests[0]["op"], "publish");
+            assert_eq!(
+                requests[0]["availability_policy"],
+                PROTECTED_CONTENT_REPLICATION_POLICY
+            );
+            assert_eq!(requests[0]["availability_requirements"]["min_replicas"], 3);
+            assert!(requests.iter().all(|request| request["op"] != "ensure"
+                && request["availability_requirements"]
+                    .get(crate::content::MINT_REPLICA_SCOPE)
+                    .is_none()));
+            continue;
+        }
         assert_eq!(requests[0]["availability_policy"], "local_pin");
         assert_eq!(requests[0]["availability_requirements"]["min_replicas"], 1);
         assert!(requests[0]["availability_requirements"]

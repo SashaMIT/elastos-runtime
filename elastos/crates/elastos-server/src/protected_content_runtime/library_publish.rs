@@ -190,8 +190,7 @@ impl<'a> MintReplicaSource<'a> {
             "mint replica share",
         )?;
         anyhow::ensure!(
-            matches!(statement, SignedPoolMintShareAnyV1::V2(_))
-                && statement.pool() == descriptor.pool()
+            statement.pool() == descriptor.pool()
                 && statement.minter_runtime_issuer().as_bytes()
                     == &device_key.verifying_key().to_bytes(),
             "recorded mint replica share does not match this Home and pool"
@@ -204,6 +203,11 @@ impl<'a> MintReplicaSource<'a> {
                 *policy.contract_address().as_bytes(),
             )
             .map_err(|_| anyhow::anyhow!("recorded mint replica share does not match this mint"))?;
+        // A provisioned V1 attempt keeps its original availability path. Only a
+        // chain- and contract-bound V2 share can authorize the pre-listing transfer.
+        if matches!(statement, SignedPoolMintShareAnyV1::V1(_)) {
+            return Ok(None);
+        }
         Ok(Some(Self {
             data_dir,
             descriptor,
