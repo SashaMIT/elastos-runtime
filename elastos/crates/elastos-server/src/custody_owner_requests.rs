@@ -920,16 +920,12 @@ pub(crate) fn dismiss_request(
             })
             .ok_or_else(|| CustodyRefusal::new("bad_request"))?;
         let approval = &records[selected];
-        let owner = approval.local_profile_did.clone();
-        let contact = approval.recipient_profile_did.clone();
         let home = approval.recipient_home.clone();
         let approved_at = (approval.decided_at, approval.created_at);
         // An earlier term for the same node was superseded by this approval.
         // Retire it in the same write so reloading cannot refill the slot.
         for record in records.iter_mut().filter(|record| {
             record.state == OwnerRequestState::Approved
-                && record.local_profile_did == owner
-                && record.recipient_profile_did == contact
                 && record.recipient_home == home
                 && (record.decided_at, record.created_at) <= approved_at
         }) {
