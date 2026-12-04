@@ -499,6 +499,7 @@ pub(crate) fn prepare_creator_recovery_wraps_from_bundle(
     Ok(PreparedCreatorRecoveryWraps { entries: prepared })
 }
 
+#[cfg(test)]
 pub(crate) fn restore_prepared_creator_recovery_wraps(
     data_dir: &Path,
     prepared: PreparedCreatorRecoveryWraps,

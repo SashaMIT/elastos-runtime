@@ -3851,10 +3851,13 @@ async fn recovery_kit_import_inner_with_creator_recovery_wraps(
             });
         }
 
-        crate::auth::attach_recovery_archive(&state.data_dir, &mut protection, &kit)?;
-        crate::auth::store_principal_root_protection(&state.data_dir, protection)?;
-        crate::auth::append_audit_event(
+        crate::auth::commit_current_root_recovery(
             &state.data_dir,
+            &protection_activation,
+            protection,
+            &kit,
+            creator_recovery_wraps.take(),
+            &context.grant_id,
             audit_event(AuditEventInput {
                 event_type: "auth.recovery_kit.imported",
                 principal_id: Some(principal.principal_id.clone()),
@@ -3877,12 +3880,6 @@ async fn recovery_kit_import_inner_with_creator_recovery_wraps(
             system_token: None,
         })
     })()?;
-    if let Some(prepared) = creator_recovery_wraps {
-        crate::protected_content_runtime::restore_prepared_creator_recovery_wraps(
-            &state.data_dir,
-            prepared,
-        )?;
-    }
     if let Err(error) = super::gateway::retire_inactive_walletconnect_attempts(state).await {
         tracing::warn!(
             %error,
@@ -5935,6 +5932,82 @@ mod tests {
         )
         .await
         .unwrap();
+
+        // The same-account import must reject a conflict before recording a
+        // successful import or replacing this Home's existing protector.
+        let current_wrap = source
+            .path()
+            .join("protected-content/creator-recovery-wraps")
+            .join(format!("{}.bin", hex::encode(mint_id.as_bytes())));
+        let prior_wrap = std::fs::read(&current_wrap).unwrap();
+        crate::protected_content_runtime::write_owner_only_bytes(
+            &current_wrap,
+            b"conflicting wrap",
+        )
+        .unwrap();
+        let old_protection = || {
+            serde_json::to_value(
+                crate::auth::load_principal_root_protection(
+                    source.path(),
+                    &owner.principal_id,
+                    &owner.localhost_root,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let success_count = || {
+            crate::auth::load_auth_state(source.path())
+                .unwrap()
+                .audit
+                .iter()
+                .filter(|event| event.event_type == "auth.recovery_kit.imported")
+                .count()
+        };
+        let protection_before = old_protection();
+        let events_before = success_count();
+        let current_request = FullRecoveryBundleImportRequest {
+            schema: FULL_RECOVERY_BUNDLE_IMPORT_REQUEST_SCHEMA.to_string(),
+            principal_id: owner.principal_id.clone(),
+            localhost_root: owner.localhost_root.clone(),
+            bundle: Some(bundle.clone()),
+            package: None,
+            password: None,
+            reassign_to_current_principal: false,
+            did_recovery_proof: None,
+        };
+        let current_body = full_recovery_import_body(&current_request);
+        let current_step_up = super::super::gateway::issue_passkey_step_up_token_for_test(
+            source.path(),
+            &owner.system_token,
+            super::super::gateway::SYSTEM_CAPSULE_ID,
+            "auth.full-recovery-bundle.import",
+            &full_recovery_bundle_import_intent(&current_body),
+        )
+        .unwrap();
+        let mut current_headers = full_recovery_import_headers(&owner.system_token);
+        current_headers.insert("x-elastos-step-up-token", current_step_up.parse().unwrap());
+        let refused = full_recovery_bundle_import(
+            State(source_state.clone()),
+            current_headers,
+            axum::body::Bytes::from(current_body),
+        )
+        .await;
+        assert_ne!(refused.status(), StatusCode::OK);
+        let refusal = axum::body::to_bytes(refused.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&refusal)
+                .contains("creator recovery wrap conflicts with an existing mint"),
+            "{}",
+            String::from_utf8_lossy(&refusal)
+        );
+        assert_eq!(old_protection(), protection_before);
+        assert_eq!(success_count(), events_before);
+        assert_eq!(std::fs::read(&current_wrap).unwrap(), b"conflicting wrap");
+        crate::protected_content_runtime::write_owner_only_bytes(&current_wrap, &prior_wrap)
+            .unwrap();
 
         let destination = tempfile::tempdir().unwrap();
         let admin = passkey_add_account(
