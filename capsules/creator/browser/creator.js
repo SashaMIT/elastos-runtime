@@ -1744,6 +1744,8 @@ function bootCreatorApp() {
     poolSelect: document.querySelector("#pool-select"),
     poolReadiness: document.querySelector("#pool-readiness"),
     poolConnectButton: document.querySelector("#pool-connect-button"),
+    poolRefresh: document.querySelector("#pool-refresh"),
+    poolRefreshButton: document.querySelector("#pool-refresh-button"),
 
     copiesInput: document.querySelector("#copies-input"),
     category: document.querySelector("#category"),
@@ -1807,6 +1809,7 @@ function bootCreatorApp() {
   let offeredPayTokens = [];
   let offeredPools = [];
   let poolsReady = false;
+  let confirmedPoolMessage = "";
   let customThumbnail = null;
   // All three are connected. The method travels with the listing terms and
   // decides the channel's `opType`: free creates no operative at all, buy once
@@ -1960,13 +1963,36 @@ function bootCreatorApp() {
       if (!response.ok || body.configured !== true) {
         throw new Error(body.detail || body.error || "The default hosting pool could not be connected.");
       }
-      await loadChannels();
-      setStatus(body.connected === true ? "Default hosting pool connected." : "This Home already uses the default hosting pool.", "ok");
+      confirmedPoolMessage = body.connected === true
+        ? "Default hosting pool connected."
+        : "This Home already uses the default hosting pool.";
+      els.poolReadiness.classList.add("hidden");
+      els.poolRefresh.classList.remove("hidden");
+      await refreshConnectedPool();
     } catch (error) {
       setStatus(String(error?.message || "The default hosting pool could not be connected."), "err");
     } finally {
       if (els.poolConnectButton) els.poolConnectButton.disabled = false;
       refreshSubmitEnabled();
+    }
+  }
+
+  async function refreshConnectedPool() {
+    if (!confirmedPoolMessage || els.poolRefreshButton.disabled) return;
+    els.poolRefreshButton.disabled = true;
+    setStatus("Refreshing hosting pools...");
+    try {
+      await loadChannels();
+      if (confirmedPoolMessage) {
+        setStatus(confirmedPoolMessage + " The pool is not in Creator’s list yet.");
+      }
+    } catch {
+      if (confirmedPoolMessage) {
+        renderChannels("Channel list unavailable. Type the address instead.", "Unavailable");
+        setStatus(confirmedPoolMessage + " Creator couldn’t refresh the hosting pool list.", "err");
+      }
+    } finally {
+      els.poolRefreshButton.disabled = false;
     }
   }
 
@@ -2308,6 +2334,9 @@ function bootCreatorApp() {
     els.royaltyAdd.addEventListener("click", () => addRoyaltyRow("", ""));
     els.poolConnectButton?.addEventListener("click", () => {
       void connectDefaultHostingPool();
+    });
+    els.poolRefreshButton.addEventListener("click", () => {
+      void refreshConnectedPool();
     });
 
     els.previewEnabled.addEventListener("change", () => {
@@ -2708,10 +2737,7 @@ function bootCreatorApp() {
       // capability comes from the token, never from the route.
       headers: { accept: "application/json", "x-elastos-home-token": homeToken },
     });
-    if (!response.ok) {
-      renderChannels("Channel list unavailable — type the address instead.");
-      return;
-    }
+    if (!response.ok) throw new Error("Channel list unavailable.");
     const answer = await response.json();
     offeredChannels = Array.isArray(answer.channels) ? answer.channels : [];
     offeredPayTokens = Array.isArray(answer.payTokens) ? answer.payTokens : [];
@@ -2833,7 +2859,12 @@ function bootCreatorApp() {
       els.poolSelect.append(option);
     }
     els.poolRow.classList.toggle("hidden", pools.length < 2);
-    els.poolReadiness?.classList.toggle("hidden", pools.length > 0);
+    if (pools.length && confirmedPoolMessage) {
+      setStatus(confirmedPoolMessage, "ok");
+      confirmedPoolMessage = "";
+    }
+    els.poolReadiness?.classList.toggle("hidden", pools.length > 0 || Boolean(confirmedPoolMessage));
+    els.poolRefresh.classList.toggle("hidden", !confirmedPoolMessage);
     refreshSubmitEnabled();
   }
 
