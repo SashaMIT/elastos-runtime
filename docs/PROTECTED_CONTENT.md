@@ -914,8 +914,14 @@ in place if a lost import reply leaves the backend's use of the spool uncertain.
 An exact import retry reuses the import charge, which remains in the host total
 after the spool is removed.
 
-The source policy is exactly 2-of-3 across distinct operators and failure
-domains. Each custody node stores one share and checks the exact signed Runtime
+Runtime enforces a 2-of-3 threshold for key release. Each Home in the pool
+needs its own node public key and custody public key. Pool setup allows at
+most one local route and requires a distinct Carrier peer DID for each remote
+route. The pool owner chooses independent operators and checks that their
+nodes use separate physical failure domains. Runtime accepts repeated
+operator and failure-domain labels.
+
+Each custody node stores one share and checks the exact signed Runtime
 operation, Wallet subject, KID, full encrypted-content identity, action,
 custody epoch, policy, finalized rights evidence, recipient authorization, and
 time window.

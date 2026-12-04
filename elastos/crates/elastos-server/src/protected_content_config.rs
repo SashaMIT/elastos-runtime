@@ -203,10 +203,10 @@ pub enum ProtectedContentConfigCommand {
         /// Runtime operation issuer this custody node will trust (0x + 64 lowercase hex).
         #[arg(long)]
         trusted_runtime_issuer: String,
-        /// Operator label for this node (distinct across the three nodes).
+        /// Name of the operator who runs this node. Other nodes may use the same label.
         #[arg(long)]
         operator: String,
-        /// Failure-domain label for this node (distinct across the three nodes).
+        /// Label for this node's physical failure domain. Other nodes may use the same label.
         #[arg(long)]
         failure_domain: String,
         /// Carrier peer DID route to this node; omit for the single local route.
