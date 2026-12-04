@@ -1530,7 +1530,7 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
   async function useApproval(profileDid) {
     const finder = state.finder;
     const index = finder?.slot;
-    if (index === undefined || state.slots[index]?.kind !== "empty") {
+    if (index === undefined || finder.asking || state.slots[index]?.kind !== "empty") {
       return;
     }
     const records = readNodeRequests(state.summary?.node_requests);
@@ -1568,8 +1568,8 @@ export function bootCustodyApp({ createClipboard = null, createNavigation = null
       }
       contact.request = "dismissed";
       state.releasedRequests.add(record.requestId);
-      syncRequestSlots(readNodeRequests(state.summary?.node_requests));
-      slotsChanged();
+      // Runtime also retires superseded terms. Restore slots from that saved state.
+      await refreshSummary();
     } catch (error) {
       finder.askError = requestErrorView(error);
     } finally {

@@ -913,18 +913,32 @@ pub(crate) fn dismiss_request(
         return Err(CustodyRefusal::new("bad_request").into());
     }
     with_records(data_dir, now, |records| {
-        let record = records
-            .iter_mut()
-            .find(|record| record.request_id == request_id)
+        let selected = records
+            .iter()
+            .position(|record| {
+                record.request_id == request_id && record.state == OwnerRequestState::Approved
+            })
             .ok_or_else(|| CustodyRefusal::new("bad_request"))?;
-        if record.state != OwnerRequestState::Approved {
-            return Err(CustodyRefusal::new("bad_request").into());
+        let approval = &records[selected];
+        let owner = approval.local_profile_did.clone();
+        let contact = approval.recipient_profile_did.clone();
+        let home = approval.recipient_home.clone();
+        let approved_at = (approval.decided_at, approval.created_at);
+        // An earlier term for the same node was superseded by this approval.
+        // Retire it in the same write so reloading cannot refill the slot.
+        for record in records.iter_mut().filter(|record| {
+            record.state == OwnerRequestState::Approved
+                && record.local_profile_did == owner
+                && record.recipient_profile_did == contact
+                && record.recipient_home == home
+                && (record.decided_at, record.created_at) <= approved_at
+        }) {
+            record.state = OwnerRequestState::Dismissed;
+            record.card = None;
+            record.envelope = None;
+            record.decided_at = Some(now);
         }
-        record.state = OwnerRequestState::Dismissed;
-        record.card = None;
-        record.envelope = None;
-        record.decided_at = Some(now);
-        Ok(NodeRequestOutView::of(record))
+        Ok(NodeRequestOutView::of(&records[selected]))
     })
 }
 

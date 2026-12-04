@@ -1604,6 +1604,32 @@ fn install_follows_the_nodes_latest_approval() {
 }
 
 #[test]
+fn dismiss_retires_superseded_terms_and_preserves_later_approvals() {
+    let dir = safe_ancestor_tempdir();
+    let data_dir = dir.path().join("owner");
+    owner_only_dir(&data_dir);
+    let card = labelled_card("Bob", "Oslo", STORAGE);
+    for days in [182, 365, 730] {
+        plant_approved(&data_dir, &card, days);
+    }
+    let records = node_requests_view(&data_dir, NOW + 70).unwrap();
+    let selected = records
+        .iter()
+        .find(|record| record.term_days == 365)
+        .unwrap();
+    dismiss_request(&data_dir, &selected.request_id, NOW + 80).unwrap();
+    for record in node_requests_view(&data_dir, NOW + 90).unwrap() {
+        if record.term_days == 730 {
+            assert_eq!(record.state, OwnerRequestState::Approved);
+            assert!(record.card.is_some());
+        } else {
+            assert_eq!(record.state, OwnerRequestState::Dismissed);
+            assert!(record.card.is_none());
+        }
+    }
+}
+
+#[test]
 fn dismiss_request_marks_approved_as_dismissed_persists_and_refuses_other_states() {
     let dir = safe_ancestor_tempdir();
     let data_dir = dir.path().join("owner");
