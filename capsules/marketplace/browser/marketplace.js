@@ -3714,11 +3714,11 @@ import { createHomeNavigationClient } from "/apps/home/home-navigation-client.js
     }
   }
 
-  // An Explore Buy says it is working while its listing is read. The flag is
+  // Both Explore controls show when they are reading the listing. The flag is
   // set on whatever card controls are on screen now; `catalogActionButton`
   // reads `catalogListingLoading` so a repaint in between keeps it.
   function markCatalogListingBusy(ledger, tokenId, busy) {
-    for (const node of document.querySelectorAll('[data-action="buy-listing"]')) {
+    for (const node of document.querySelectorAll('[data-action="buy-listing"], [data-action="view-offers"]')) {
       if (node.dataset.ledger !== ledger || node.dataset.token !== tokenId) {
         continue;
       }

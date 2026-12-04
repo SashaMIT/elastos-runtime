@@ -23,6 +23,7 @@ const expiredHandoffMessage = "This request expired. Your wallet may still have 
 // cannot be reached at all. Both hold one listing of this Home's own.
 const marketRetryToken = "marketplace-market-retry-token";
 const marketDownToken = "marketplace-market-down-token";
+const marketUnpricedToken = "marketplace-unpriced-token";
 const marketCardRetryToken = "marketplace-card-retry-token";
 const mediaCreatorMint = "a".repeat(64);
 const mediaPurchasedMint = "b".repeat(64);
@@ -873,6 +874,17 @@ function startServer() {
     [mediaEmptyToken]: { catalogFailuresRemaining: 0 },
     [marketRetryToken]: firstLoadScenario(1),
     [marketDownToken]: firstLoadScenario(Number.POSITIVE_INFINITY),
+    [marketUnpricedToken]: {
+      catalogFailuresRemaining: 0,
+      mediaListings: [],
+      catalogItems: [{
+        ...firstLoadMarketItem,
+        ledger: marketExploreLedger,
+        tokenId: marketExploreTokenId,
+        price: "",
+        accessState: "price_unavailable",
+      }],
+    },
     [marketCardRetryToken]: {
       ...firstLoadScenario(0),
       firstMarketBarrier: null,
@@ -2136,6 +2148,52 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
   }
 }
 
+async function runUnpricedOffersScenario(browser, port) {
+  const page = await browser.newPage();
+  const pending = createBarrier();
+  let reads = 0;
+  try {
+    await page.route("**/api/apps/marketplace/listing", async (route) => {
+      if (route.request().postDataJSON()?.card_access) {
+        return route.continue();
+      }
+      reads += 1;
+      if (reads === 1) {
+        await pending.promise;
+        return route.fulfill({ status: 503, json: { code: "unavailable" } });
+      }
+      return route.continue();
+    });
+    await page.goto(`http://127.0.0.1:${port}/fixture-token/${marketUnpricedToken}`);
+    const frame = await waitForMarketplaceFrame(page);
+    await frame.locator('[data-destination="media"]').click();
+    const card = frame.locator(`[data-id="${marketExploreLedger}:${marketExploreTokenId}"]`);
+    const offers = card.getByRole("button", { name: "View offers", exact: true });
+    const buy = card.getByRole("button", { name: "Buy unavailable", exact: true });
+    assert(await buy.isDisabled() && await offers.isEnabled(), "Only View offers can start the read");
+    await offers.click();
+    assert(await offers.isDisabled() && await offers.getAttribute("aria-busy") === "true",
+      "View offers must report its pending listing read");
+    await offers.press("Enter");
+    await frame.locator("#search-input").fill(firstLoadMarketItem.displayName);
+    assert(await offers.isDisabled() && await offers.getAttribute("aria-busy") === "true",
+      "A repainted View offers must keep its pending state");
+    assert(await buy.isDisabled() && await buy.getAttribute("aria-busy") === null,
+      "Buy unavailable must stay disabled independently of the offer read");
+    pending.release();
+    await waitForToastText(frame, "The market couldn’t be reached. Try again.");
+    assert(reads === 1 && await offers.isEnabled() && await offers.getAttribute("aria-busy") === null,
+      "A failed read must restore View offers after exactly one request", reads);
+    await offers.click();
+    await frame.locator("#detail-modal.active .offer-list").waitFor();
+    assert(reads === 2 && await offers.isEnabled() && await buy.isDisabled(),
+      "Retry must open the sheet once and keep Buy unavailable disabled", reads);
+  } finally {
+    pending.release();
+    await page.close();
+  }
+}
+
 async function runCardAccessRetryScenario(browser, port, state, requestLog) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const { accessRetry: retry, importReply } = state[marketCardRetryToken];
@@ -2195,6 +2253,7 @@ async function run() {
     const address = server.address();
     assert(address && typeof address === "object", "fixture server did not bind");
     const port = address.port;
+    await runUnpricedOffersScenario(browser, port);
     await runFinalityScenario(browser, port, state, requestLog, notFoundPaths);
     await runCardAccessRetryScenario(browser, port, state, requestLog);
 
@@ -3294,7 +3353,7 @@ async function run() {
     await exploreFilmCard.locator('[data-action="buy-listing"]').dispatchEvent("click");
     await page.waitForTimeout(200);
     assert(
-      exploreBuyBusy === "true"
+      exploreBuyBusy === "true" && await filmBuy.isDisabled()
         && filmListingRequests().length === listingRequestsBeforeExplore + 1,
       "Explore's Buy must show it is busy while the listing is read, and a second press must not read it again",
       { exploreBuyBusy },
@@ -3314,6 +3373,9 @@ async function run() {
       (await frame.locator("#detail-modal .offer-row").count()) === 1,
       "Explore's Buy must open the same offer sheet a pasted link opens",
     );
+
+    assert(await filmBuy.isEnabled() && await filmBuy.getAttribute("aria-busy") === null,
+      "Buy must become available again after its listing read");
 
     // Cross-item race: this seller's offer never answers past `wait`, so
     // starting a buy on it and closing the sheet leaves a poll loop running
