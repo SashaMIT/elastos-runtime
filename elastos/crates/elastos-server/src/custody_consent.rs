@@ -1907,6 +1907,9 @@ pub(crate) struct MemberCopyV1 {
     /// record's earlier shape.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) borrowed: bool,
+    /// A mint copy starts serving peers when its verified listing arrives.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) prelisting: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1990,6 +1993,7 @@ pub(crate) fn record_member_copy(data_dir: &Path, copy: MemberCopyV1) -> anyhow:
         {
             // M0R2-F2: a commit that pinned an absent CID owns it from now.
             kept.borrowed &= copy.borrowed;
+            kept.prelisting &= copy.prelisting;
             kept.bytes = copy.bytes;
             return Ok(false);
         }
@@ -2209,7 +2213,7 @@ pub(crate) fn member_copy_kept_for(data_dir: &Path, cid: &str, pool: &str) -> bo
     member_copies(data_dir).is_ok_and(|copies| {
         copies
             .iter()
-            .any(|copy| copy.cid == cid && copy.pool_fingerprint == pool)
+            .any(|copy| !copy.prelisting && copy.cid == cid && copy.pool_fingerprint == pool)
     })
 }
 
@@ -2385,7 +2389,9 @@ pub(crate) fn served_member_copies(data_dir: &Path, cid: &str) -> Vec<MemberCopy
     member_copies(data_dir)
         .unwrap_or_default()
         .into_iter()
-        .filter(|copy| copy.cid == cid && served.contains(&copy.pool_fingerprint))
+        .filter(|copy| {
+            !copy.prelisting && copy.cid == cid && served.contains(&copy.pool_fingerprint)
+        })
         .collect()
 }
 

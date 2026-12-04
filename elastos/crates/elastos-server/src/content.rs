@@ -2530,6 +2530,8 @@ pub(crate) struct ContentPublishRequirements {
     /// MEMBER-COPIES: the Carrier DIDs the remote placement targets, every
     /// one of them, instead of the one placement the shortfall asks for.
     placement_targets: Vec<String>,
+    /// A scoped mint placement can only use this active transfer's signed grants.
+    mint_replica_scope: Option<String>,
     include_file_cids: bool,
 }
 
@@ -2546,6 +2548,7 @@ impl ContentPublishRequirements {
             require_live_multi_peer_proof,
             availability_policy: None,
             placement_targets: Vec::new(),
+            mint_replica_scope: None,
             include_file_cids: false,
         })
     }
@@ -2553,6 +2556,11 @@ impl ContentPublishRequirements {
     /// MEMBER-COPIES: every one of `targets` is asked to keep a copy.
     pub(crate) fn with_placement_targets(mut self, targets: Vec<String>) -> Self {
         self.placement_targets = targets;
+        self
+    }
+
+    pub(crate) fn with_mint_replica_scope(mut self, scope: &str) -> Self {
+        self.mint_replica_scope = Some(scope.to_owned());
         self
     }
 
@@ -2572,6 +2580,9 @@ impl ContentPublishRequirements {
         });
         if !self.placement_targets.is_empty() {
             requirements[PLACEMENT_TARGETS] = json!(self.placement_targets);
+        }
+        if let Some(scope) = &self.mint_replica_scope {
+            requirements[MINT_REPLICA_SCOPE] = json!(scope);
         }
         requirements
     }
@@ -2716,9 +2727,14 @@ pub(crate) async fn publish_directory_via_provider_with_kind_links_and_requireme
 pub(crate) async fn ensure_placement_via_provider(
     registry: &ProviderRegistry,
     cid: &str,
+    identity: Option<(&str, &str)>,
     requirements: ContentPublishRequirements,
 ) -> anyhow::Result<Value> {
     let mut request = json!({ "op": "ensure", "cid": cid });
+    if let Some((object_did, publisher_did)) = identity {
+        request["object_did"] = json!(object_did);
+        request["publisher_did"] = json!(publisher_did);
+    }
     requirements.apply_to_publish_request(&mut request);
     let response = registry
         .send_raw("content", &request)
@@ -6530,6 +6546,8 @@ struct AvailabilityRequirements {
     repair_graph_kind: Option<String>,
     /// See `ContentPublishRequirements::placement_targets`.
     placement_targets: Vec<String>,
+    /// A scoped mint placement can only use this active transfer's signed grants.
+    mint_replica_scope: Option<String>,
 }
 
 impl AvailabilityRequirements {
@@ -6589,6 +6607,17 @@ impl AvailabilityRequirements {
             max_storage_bytes_per_principal,
             repair_graph_kind,
             placement_targets: placement_targets(requirements),
+            // Preserve a malformed marker as an unmatchable scope. Dropping it
+            // would turn a restricted request into an ordinary placement.
+            mint_replica_scope: requirements
+                .and_then(|req| req.get(MINT_REPLICA_SCOPE))
+                .map(|scope| {
+                    scope
+                        .as_str()
+                        .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .unwrap_or_default()
+                        .to_owned()
+                }),
         }
     }
 
@@ -6604,6 +6633,9 @@ impl AvailabilityRequirements {
         if !self.placement_targets.is_empty() {
             requirements[PLACEMENT_TARGETS] = json!(self.placement_targets);
         }
+        if let Some(scope) = &self.mint_replica_scope {
+            requirements[MINT_REPLICA_SCOPE] = json!(scope);
+        }
         requirements
     }
 }
@@ -6617,6 +6649,7 @@ impl Default for AvailabilityRequirements {
             max_storage_bytes_per_principal: None,
             repair_graph_kind: None,
             placement_targets: Vec::new(),
+            mint_replica_scope: None,
         }
     }
 }
@@ -6624,6 +6657,7 @@ impl Default for AvailabilityRequirements {
 /// MEMBER-COPIES: the availability requirement naming every Carrier DID the
 /// remote placement targets.
 pub(crate) const PLACEMENT_TARGETS: &str = "placement_targets";
+pub(crate) const MINT_REPLICA_SCOPE: &str = "mint_replica_scope";
 
 /// The placement targets `requirements` names: at most one candidate walk's
 /// worth of distinct `did:key` DIDs.
@@ -9823,6 +9857,38 @@ mod tests {
     use tokio::sync::Mutex;
 
     const TEST_CID: &str = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+
+    #[test]
+    fn mint_replica_scope_survives_content_ensure_and_repair_requirements() {
+        let nonce = "deed0000deed0000deed0000deed0000";
+        let mut request = json!({});
+        ContentPublishRequirements::new(3, true)
+            .unwrap()
+            .with_mint_replica_scope(nonce)
+            .apply_to_publish_request(&mut request);
+        let repair = AvailabilityRequirements::from_request(&request).to_json();
+        assert_eq!(repair[MINT_REPLICA_SCOPE], nonce);
+        let retry =
+            AvailabilityRequirements::from_request(&json!({"availability_requirements":repair}))
+                .to_json();
+        assert_eq!(retry[MINT_REPLICA_SCOPE], nonce);
+        for invalid in [
+            Value::Null,
+            json!(7),
+            json!("broken"),
+            json!("a".repeat(1024)),
+        ] {
+            request["availability_requirements"][MINT_REPLICA_SCOPE] = invalid;
+            assert_eq!(
+                AvailabilityRequirements::from_request(&request).to_json()[MINT_REPLICA_SCOPE],
+                ""
+            );
+        }
+        assert!(AvailabilityRequirements::from_request(&json!({}))
+            .to_json()
+            .get(MINT_REPLICA_SCOPE)
+            .is_none());
+    }
 
     fn signed_test_availability_receipt(cid: &str, legacy: bool) -> Value {
         let (signing_key, _) = elastos_runtime::signature::generate_keypair();

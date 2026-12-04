@@ -920,6 +920,17 @@ operation, Wallet subject, KID, full encrypted-content identity, action,
 custody epoch, policy, finalized rights evidence, recipient authorization, and
 time window.
 
+For a new pool mint, Creator first pins the encrypted video or document in
+its private store. It signs a transfer for each member of the mint's custody
+epoch. The transfer names the encrypted folder CID, the accepted mint share,
+the receiving Home and an expiry time. While the transfer is open, only that
+Home can read the pending folder with its transfer grant. The member checks
+the encrypted files against the signed mint, recomputes the folder CID, charges
+the bytes to its storage allowance and signs its copy receipt. Creator needs
+three verified copies before listing. A member starts serving the stored copy
+when it receives the verified listing. A buyer opens the item through the
+existing Wallet and custody release flow.
+
 Custody membership and content storage are separate roles. A pool member with
 an accepted copy obligation pulls the bound package after share acceptance,
 verifies it, and charges its bytes under host-wide ownership. Repair checks

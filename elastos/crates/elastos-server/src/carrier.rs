@@ -62,6 +62,8 @@ use crate::sources::{
 const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 #[path = "carrier_file.rs"]
 mod file_transfer;
+mod mint_replica;
+pub(crate) use mint_replica::MintReplicaScope;
 #[path = "carrier_relay.rs"]
 mod relay;
 pub(crate) use file_transfer::fetch_file_from_trusted_source_to_bound;
@@ -3009,6 +3011,27 @@ pub(crate) async fn admit_carrier_peer_content_fetch(
         .get("cid")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
+    if let Some(grant) = request.get("mint_replica") {
+        let peer =
+            public_key_to_did(source).map_err(|_| carrier_peer_refusal("invalid mint member"))?;
+        return if request
+            .get("path")
+            .and_then(|v| v.as_str())
+            .is_some_and(|path| !path.is_empty() && validate_carrier_content_path(path).is_ok())
+            && grant
+                .pointer("/payload/nonce")
+                .and_then(|v| v.as_str())
+                .and_then(|id| mint_replica::active_grant(data_dir, cid, &peer, id))
+                .as_ref()
+                == Some(grant)
+        {
+            Ok(())
+        } else {
+            Err(carrier_peer_refusal(
+                "this Home is not offering this mint copy",
+            ))
+        };
+    }
     let audience = validate_content_cid(cid)
         .ok()
         .and_then(|_| crate::library::published_cid_audience(data_dir, cid));
@@ -3166,6 +3189,7 @@ struct MemberCopyAsk {
     listing_pool: elastos_protected_content_contracts::CustodyPoolIdentityV1,
     /// The minting Home's verified share statement, for a pool-minted item.
     statement: Option<elastos_protected_content_contracts::SignedPoolMintShareAnyV1>,
+    mint_expires_at: Option<u64>,
 }
 
 impl MemberCopyAsk {
@@ -3173,6 +3197,17 @@ impl MemberCopyAsk {
     /// it (and holds its grant), or minted this item into it and this member
     /// accepted that share (MC-F6).
     fn pool(&self, data_dir: &Path) -> Option<String> {
+        if let Some(expires_at) = self.mint_expires_at {
+            if now_secs() >= expires_at {
+                return None;
+            }
+            return crate::custody_consent::minter_copy_pool(
+                data_dir,
+                &self.requester,
+                self.listing_pool,
+                self.statement.as_ref()?,
+            );
+        }
         crate::custody_consent::member_copy_pool(data_dir, &self.requester, Some(self.listing_pool))
             .or_else(|| {
                 self.statement.as_ref().and_then(|statement| {
@@ -3218,7 +3253,7 @@ pub(crate) async fn keep_member_copies(
             "the requester may not ask this Home for copies",
         ));
     }
-    let listing = match stage_member_copy(registry, data_dir, requester, cid, true).await? {
+    let listing = match stage_member_copy(registry, data_dir, requester, cid, true, None).await? {
         Some(listing) => listing,
         None => {
             return Ok(MemberCopyOutcome::NotKept(
@@ -3250,6 +3285,7 @@ pub(crate) async fn keep_member_copies(
         requester: requester.to_string(),
         listing_pool,
         statement,
+        mint_expires_at: None,
     };
     let Some(pool) = ask.pool(data_dir) else {
         return Ok(MemberCopyOutcome::NotKept(
@@ -3435,7 +3471,7 @@ async fn keep_member_copy(
         .map(|kept| kept.bytes);
     let mut staged = staged;
     if staged.is_none() && !(pinned && known.is_some()) {
-        staged = stage_member_copy(registry, data_dir, &ask.requester, cid, false).await?;
+        staged = stage_member_copy(registry, data_dir, &ask.requester, cid, false, None).await?;
         if staged.is_none() {
             return Ok(false);
         }
@@ -3450,7 +3486,7 @@ async fn keep_member_copy(
         if commit_member_copy(registry, data_dir, ask, pool, cid, bytes, staged.take()).await? {
             return Ok(true);
         }
-        staged = stage_member_copy(registry, data_dir, &ask.requester, cid, false).await?;
+        staged = stage_member_copy(registry, data_dir, &ask.requester, cid, false, None).await?;
         if staged.is_none() {
             return Ok(false);
         }
@@ -3487,11 +3523,14 @@ async fn stage_member_copy(
     owner: &str,
     cid: &str,
     listing: bool,
+    mint_grant: Option<&serde_json::Value>,
 ) -> std::result::Result<Option<StagedMemberCopy>, serde_json::Value> {
     let fetch = |path: String| async move {
-        fetch_content_via_carrier_provider_invocation(registry, owner, "", cid, &path, None)
-            .await
-            .map(|(bytes, _)| bytes)
+        fetch_content_via_carrier_provider_invocation(
+            registry, owner, "", cid, &path, None, mint_grant,
+        )
+        .await
+        .map(|(bytes, _)| bytes)
     };
     let manifest_bytes = match fetch(crate::content::CONTENT_OBJECT_MANIFEST_PATH.to_string()).await
     {
@@ -3518,7 +3557,8 @@ async fn stage_member_copy(
                         <= crate::protected_content_runtime::MAX_RUNTIME_REMOTE_PORTABLE_LISTING_BYTES
             )
     };
-    if (listing && !listing_shape(&manifest))
+    if (mint_grant.is_some() && manifest.kind != "protected-content")
+        || (listing && !listing_shape(&manifest))
         || manifest.files.is_empty()
         || manifest.files.iter().any(|file| {
             file.path.is_empty()
@@ -3622,6 +3662,7 @@ async fn commit_member_copy(
         pool_fingerprint: pool.to_string(),
         bytes,
         borrowed: false,
+        prelisting: ask.mint_expires_at.is_some(),
     };
     let record_dir = data_dir.to_path_buf();
     // Staged bytes are already charged, and stay so until the staged files
@@ -3644,6 +3685,16 @@ async fn commit_member_copy(
             };
             if !present && staged.is_none() {
                 return Ok(serde_json::json!({ "status": "error", "code": "needs_bytes" }));
+            }
+            // A borrowed pin must name the same folder that passed the mint checks.
+            if present && ask.mint_expires_at.is_some() {
+                let Some(staged) = staged.as_ref() else {
+                    return Ok(serde_json::json!({"status":"error","code":"needs_bytes"}));
+                };
+                let computed = crate::content::import_complete_local_object(&registry, staged.staging.path()).await?;
+                if computed.as_deref() != Some(cid.as_str()) {
+                    return Ok(serde_json::json!({"status":"error","code":"cid_mismatch"}));
+                }
             }
             record.borrowed = present;
             let reserved = crate::custody_consent::record_member_copy(&record_dir, record)
@@ -3927,6 +3978,23 @@ pub(crate) async fn carrier_provider_invoke_registry(
                 .get("cid")
                 .and_then(|value| value.as_str())
                 .unwrap_or_default();
+            if let Some(grant) = request.get("mint_replica") {
+                return Ok(
+                    match mint_replica::ensure(
+                        registry,
+                        data_dir,
+                        &source_endpoint_did,
+                        cid,
+                        grant,
+                        &request,
+                    )
+                    .await
+                    {
+                        Ok(result) => serde_json::json!({"ok":true,"result":result}),
+                        Err(refusal) => refusal,
+                    },
+                );
+            }
             match keep_member_copies(registry, data_dir, &source_endpoint_did, cid).await {
                 Ok(MemberCopyOutcome::Kept) => {}
                 Ok(MemberCopyOutcome::NotKept(reason)) => {
@@ -3975,10 +4043,7 @@ pub(crate) async fn carrier_provider_invoke_registry(
         }
     }
     match result {
-        Ok(result) => Ok(serde_json::json!({
-            "ok": true,
-            "result": result,
-        })),
+        Ok(result) => Ok(serde_json::json!({"ok":true,"result":result})),
         Err(err) => Ok(carrier_provider_failure_answer(target, &err)),
     }
 }
@@ -5503,7 +5568,11 @@ impl CarrierAvailabilityProvider {
                                 attempted_remote_invocations.saturating_add(1);
                             let candidate_started = std::time::Instant::now();
                             let invocation = ensure_content_via_carrier_provider_invocation(
-                                &registry, candidate, cid, request,
+                                &registry,
+                                candidate,
+                                cid,
+                                request,
+                                self.data_dir.as_deref(),
                             )
                             .await;
                             // The peer's identity is the point: "attempt 1 was
@@ -5807,6 +5876,7 @@ impl CarrierAvailabilityProvider {
                     cid,
                     path,
                     bound,
+                    None,
                 )
                 .await
                 {
@@ -5858,6 +5928,7 @@ impl CarrierAvailabilityProvider {
                                         cid,
                                         path,
                                         bound,
+                                        None,
                                     )
                                     .await
                                     {
@@ -6082,6 +6153,7 @@ async fn fetch_content_via_carrier_provider_invocation(
     cid: &str,
     path: &str,
     bound: Option<BoundedContentRead>,
+    mint_grant: Option<&serde_json::Value>,
 ) -> Result<(Vec<u8>, Option<serde_json::Value>)> {
     validate_content_cid(cid).map_err(anyhow::Error::msg)?;
     validate_carrier_content_path(path).map_err(anyhow::Error::msg)?;
@@ -6092,6 +6164,9 @@ async fn fetch_content_via_carrier_provider_invocation(
         "local_only": true,
         "transfer": "stream",
     });
+    if let Some(grant) = mint_grant {
+        request["mint_replica"] = grant.clone();
+    }
     if !path.is_empty() {
         request["path"] = serde_json::Value::String(path.to_string());
     }
@@ -6155,8 +6230,22 @@ async fn ensure_content_via_carrier_provider_invocation(
     replica: &CarrierAvailabilityReplica,
     cid: &str,
     source_request: &serde_json::Value,
+    data_dir: Option<&Path>,
 ) -> Result<CarrierReplicationProof> {
     validate_content_cid(cid).map_err(anyhow::Error::msg)?;
+    let scope = source_request
+        .get("requirements")
+        .or_else(|| source_request.get("availability_requirements"))
+        .and_then(|requirements| requirements.get(crate::content::MINT_REPLICA_SCOPE));
+    let mint_grant = match scope {
+        Some(scope) => Some(
+            scope
+                .as_str()
+                .and_then(|id| mint_replica::active_grant(data_dir?, cid, &replica.node_did, id))
+                .context("Creator must reopen the mint transfer before placing this copy")?,
+        ),
+        None => None,
+    };
     // A placement target with no ticket here is reached by its peer DID
     // through Carrier discovery, the route a known pool member's read takes.
     let route = if replica.connect_ticket.trim().is_empty() {
@@ -6185,6 +6274,9 @@ async fn ensure_content_via_carrier_provider_invocation(
             "require_live_multi_peer_proof": false,
         },
     });
+    if let Some(grant) = &mint_grant {
+        ensure_request["mint_replica"] = grant.clone();
+    }
     if let Some(object_did) = source_request
         .get("object_did")
         .and_then(|value| value.as_str())
@@ -6211,8 +6303,7 @@ async fn ensure_content_via_carrier_provider_invocation(
         })
         .await
         .map_err(|err| anyhow::anyhow!("remote content ensure failed: {err}"))?;
-    // 0.8.0 has no push replication (#498): the remote ensure only proves a
-    // copy the device already holds; anything else is refused at once.
+    // Only a successfully held local copy can contribute a replica receipt.
     let ensure_status = ensure_response
         .get("data")
         .and_then(|data| data.get("availability"))
@@ -6230,7 +6321,20 @@ async fn ensure_content_via_carrier_provider_invocation(
     {
         anyhow::bail!("Copies to your own devices come in a later update.");
     }
-    let remote_receipt = remote_content_receipt_summary(&ensure_response, cid)?;
+    let mut remote_receipt = remote_content_receipt_summary(&ensure_response, cid)?;
+    if let Some(grant) = mint_grant {
+        let receipt = remote_receipt
+            .as_mut()
+            .context("mint member returned no signed availability receipt")?;
+        anyhow::ensure!(
+            receipt["signer_did"].as_str() == Some(replica.node_did.as_str())
+                && receipt["status"].as_str() == Some(ensure_status)
+                && receipt["replicas"].as_u64().is_some_and(|n| n >= 1),
+            "mint member did not sign its copy"
+        );
+        receipt["mint_replica_ack"] =
+            mint_replica::verify_ack(&grant, &replica.node_did, &ensure_response)?;
+    }
 
     let status_response = registry
         .invoke_provider(ProviderInvocation {
@@ -10452,7 +10556,7 @@ pub(crate) mod tests {
         path: &str,
     ) -> Result<Vec<u8>> {
         super::fetch_content_via_carrier_provider_invocation(
-            registry, holder_did, ticket, cid, path, None,
+            registry, holder_did, ticket, cid, path, None, None,
         )
         .await
         .map(|(bytes, _)| bytes)
@@ -15934,6 +16038,7 @@ pub(crate) mod tests {
                 &replica,
                 cid,
                 &source_request,
+                None,
             )
             .await;
             let elapsed = started.elapsed();
@@ -17457,6 +17562,7 @@ pub(crate) mod tests {
             "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
             "docs/readme.md",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -17507,6 +17613,7 @@ pub(crate) mod tests {
             "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
             "docs/readme.md",
             None,
+            None,
         )
         .await
         .expect_err("failing carrier invocation must stay bounded");
@@ -17553,6 +17660,7 @@ pub(crate) mod tests {
                     "max_storage_bytes_per_principal": 1024
                 }
             }),
+            None,
         )
         .await
         .unwrap();
@@ -17653,6 +17761,7 @@ pub(crate) mod tests {
                 &replica,
                 "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
                 &serde_json::json!({"object_did": "did:key:zObject"}),
+                None,
             ),
         )
         .await
@@ -17706,6 +17815,7 @@ pub(crate) mod tests {
                     "max_storage_bytes_per_principal": 1
                 }
             }),
+            None,
         )
         .await
         .unwrap_err();
@@ -17766,6 +17876,7 @@ pub(crate) mod tests {
                     "max_storage_bytes_per_principal": 1024
                 }
             }),
+            None,
         )
         .await
         .unwrap_err();

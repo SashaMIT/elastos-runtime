@@ -525,6 +525,13 @@ impl Provider for ContentAvailabilityTestProvider {
                 }).collect());
                 self.publish(&request).await
             }
+            Some("ensure")
+                if request["availability_policy"]
+                    == super::super::PROTECTED_CONTENT_REPLICATION_POLICY
+                    && request.get("object_did").is_some() =>
+            {
+                self.status().await
+            }
             Some("ensure") => Ok(ok_provider_response(json!({
                 "availability": { "status": self.config.status.clone() },
             }))),

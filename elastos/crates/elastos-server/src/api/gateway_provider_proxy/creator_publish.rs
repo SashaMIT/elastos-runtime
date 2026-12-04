@@ -1850,6 +1850,7 @@ pub(crate) async fn place_runtime_custody_listing_copies(
         let response = crate::content::ensure_placement_via_provider(
             registry,
             cid,
+            None,
             runtime_custody_listing_requirements()?.with_placement_targets(targets.clone()),
         )
         .await?;

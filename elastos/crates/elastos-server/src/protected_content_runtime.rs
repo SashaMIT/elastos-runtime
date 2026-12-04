@@ -788,9 +788,9 @@ fn record_runtime_pool_mint(
     descriptor: &SignedPoolDescriptorAnyV1,
     rights_policy: &RightsPolicyBodyV1,
     device_key: &elastos_runtime::signature::SigningKey,
-) -> anyhow::Result<()> {
-    if runtime_pool_mint_record(data_dir, draft.mint_id())?.is_some() {
-        return Ok(());
+) -> anyhow::Result<RuntimePoolMintRecordV2> {
+    if let Some(record) = runtime_pool_mint_record(data_dir, draft.mint_id())? {
+        return Ok(record);
     }
     let issuer = RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes())
         .map_err(|_| anyhow::anyhow!("local Runtime device signing key is invalid"))?;
@@ -805,20 +805,21 @@ fn record_runtime_pool_mint(
         &move |bytes: &[u8]| sign_key.sign(bytes).to_bytes(),
     )
     .map_err(|_| anyhow::anyhow!("Runtime custody pool mint share is invalid"))?;
+    let record = RuntimePoolMintRecordV2 {
+        schema: RUNTIME_POOL_MINT_SHARE_SCHEMA_V1.to_string(),
+        mint_share_base64: base64::engine::general_purpose::STANDARD
+            .encode(mint_share.canonical_bytes()?),
+    };
     write_runtime_pool_mint_file(
         data_dir,
         &runtime_pool_mint_path(data_dir, draft.mint_id()),
-        &RuntimePoolMintRecordV2 {
-            schema: RUNTIME_POOL_MINT_SHARE_SCHEMA_V1.to_string(),
-            mint_share_base64: base64::engine::general_purpose::STANDARD
-                .encode(mint_share.canonical_bytes()?),
-        },
+        &record,
     )?;
     tracing::debug!(
         mint_id = %hex::encode(draft.mint_id().as_bytes()),
         "runtime custody publish: pool mint recorded"
     );
-    Ok(())
+    Ok(record)
 }
 
 pub fn log_unresolved_runtime_releases(data_dir: &Path) {
@@ -1040,6 +1041,10 @@ async fn fetch_content_availability_receipt(
         )
         .await
         .map_err(|error| anyhow::anyhow!("protected content status is unavailable: {error}"))?;
+    protected_content_availability_receipt(&response)
+}
+
+fn protected_content_availability_receipt(response: &Value) -> anyhow::Result<Vec<u8>> {
     if response.get("status").and_then(Value::as_str) != Some("ok") {
         anyhow::bail!("protected content status is invalid");
     }

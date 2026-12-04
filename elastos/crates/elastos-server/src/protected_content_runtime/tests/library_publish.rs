@@ -1389,6 +1389,7 @@ async fn dash_publish_twin_verifies_every_published_file_and_binds_the_head_root
         directory.path(),
         &components.head,
         &requirement_for(&provider),
+        None,
         || NOW,
     )
     .await
@@ -1423,6 +1424,7 @@ async fn dash_publish_twin_verifies_every_published_file_and_binds_the_head_root
             directory.path(),
             &components.head,
             &requirement_for(&tampered),
+            None,
             || NOW,
         )
         .await
@@ -1447,10 +1449,200 @@ async fn dash_publish_twin_verifies_every_published_file_and_binds_the_head_root
             extra.path(),
             &components.head,
             &requirement_for(&wrong),
+            None,
             || NOW,
         )
         .await
         .is_err()
     );
     assert!(wrong.requests().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_mint_replica_import_and_ensure_bind_both_formats_to_their_pool() {
+    use super::super::{MintReplicaSource, PROTECTED_CONTENT_REPLICATION_POLICY};
+    use elastos_protected_content_contracts::test_fixtures::{
+        key_envelope_for, pool_bundle, pool_descriptor_routed, POOL_AUTHORITY_SEED,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    crate::protected_content_config::ensure_owner_only_dir(
+        &protected_content_root(home.path()),
+        "protected content",
+    )
+    .unwrap();
+    let (device_key, _) = elastos_identity::load_or_create_did(home.path()).unwrap();
+    let now = crate::auth::now_ts();
+    let bundle = pool_bundle(xwing_public_key_bytes, now);
+    let member_did = |n: u8| elastos_identity::derive_did(&[n; 32]).1;
+    let descriptor =
+        pool_descriptor_routed(&bundle, 1, now, POOL_AUTHORITY_SEED, &member_did).into();
+    let nodes: Vec<_> = bundle
+        .signed_epoch()
+        .statement()
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            let seed = u8::try_from(index + 1).unwrap();
+            RuntimeMintNodeBinding::new(
+                node.node_public_key(),
+                CustodyPoolOperatorIdV1::new([seed; 32]),
+                CustodyPoolFailureDomainIdV1::new([seed; 32]),
+                digest(seed),
+            )
+            .unwrap()
+        })
+        .collect();
+
+    let dash = media_dash_components(&[DASH_VIDEO], &[2]);
+    let dash_dir = stage_dash_package(&dash, b"<MPD/>");
+    let framed = vec![0x5a; 4160];
+    let object = test_object_identity(&framed);
+    let object_dir = tempfile::tempdir().unwrap();
+    write_object_protected_content_directory(object_dir.path(), &object, &framed);
+    let kid = media_dash_mint_draft(&dash).content_access_id();
+    for (identity, directory, reported_replicas) in [
+        (
+            RuntimeContentIdentityV1::MediaDash(dash.head.clone()),
+            dash_dir.path(),
+            3,
+        ),
+        (
+            RuntimeContentIdentityV1::Object(object.clone()),
+            object_dir.path(),
+            3,
+        ),
+        (
+            RuntimeContentIdentityV1::Object(object),
+            object_dir.path(),
+            1,
+        ),
+    ] {
+        let envelope = key_envelope_for(&bundle, identity.encrypted_content());
+        let policy = policy_body_for(
+            identity.encrypted_content().clone(),
+            kid,
+            RightsActionV1::View,
+        );
+        let draft = RuntimeMintDraft::new_from_identity(
+            identity.clone(),
+            kid,
+            envelope.clone(),
+            policy.policy_identity().unwrap(),
+            digest(81),
+            envelope.threshold(),
+            nodes.clone(),
+        )
+        .unwrap();
+        let source =
+            MintReplicaSource::record(home.path(), &draft, Some(&descriptor), &policy, &device_key)
+                .unwrap()
+                .unwrap();
+        let other_key = elastos_identity::derive_did(&[99; 32]).0;
+        assert!(MintReplicaSource::record(
+            home.path(),
+            &draft,
+            Some(&descriptor),
+            &policy,
+            &other_key
+        )
+        .is_err());
+        let provider = ContentAvailabilityTestProvider::new(
+            0x61,
+            ContentAvailabilityTestConfig {
+                replicas: reported_replicas,
+                ..ContentAvailabilityTestConfig::accepted()
+            },
+        );
+        let registry = ProviderRegistry::new();
+        registry
+            .register_sub_provider("content", provider.clone())
+            .await
+            .unwrap();
+        let object_did = runtime_protected_content_id(identity.encrypted_content()).unwrap();
+        let publisher = availability_requirement(provider.signer_did())
+            .expected_publisher_did()
+            .to_owned();
+        let requirement = RuntimeContentAvailabilityRequirement::new(
+            provider.signer_did(),
+            &object_did,
+            &publisher,
+            PROTECTED_CONTENT_REPLICATION_POLICY,
+            3,
+            60,
+            5,
+        )
+        .unwrap();
+        let result = match &identity {
+            RuntimeContentIdentityV1::MediaDash(head) => {
+                super::super::publish_and_verify_protected_content_dash_availability(
+                    &registry,
+                    directory,
+                    head,
+                    &requirement,
+                    Some(&source),
+                    || NOW,
+                )
+                .await
+            }
+            RuntimeContentIdentityV1::Object(object) => {
+                super::super::publish_and_verify_mint_object_availability(
+                    &registry,
+                    directory,
+                    object,
+                    &requirement,
+                    Some(&source),
+                    || NOW,
+                )
+                .await
+            }
+            RuntimeContentIdentityV1::Media(_) => unreachable!(),
+        };
+        assert_eq!(result.is_ok(), reported_replicas == 3, "{result:?}");
+        let requests = provider.requests().await;
+        assert_eq!(requests[0]["availability_policy"], "local_pin");
+        assert_eq!(requests[0]["availability_requirements"]["min_replicas"], 1);
+        assert!(requests[0]["availability_requirements"]
+            .get("placement_targets")
+            .is_none());
+        let ensure = &requests[1];
+        assert!(requests[0]["availability_requirements"]
+            .get(crate::content::MINT_REPLICA_SCOPE)
+            .is_none());
+        let scope_id = ensure["availability_requirements"][crate::content::MINT_REPLICA_SCOPE]
+            .as_str()
+            .unwrap();
+        assert_eq!(scope_id.len(), 32);
+        assert!(scope_id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(ensure["op"], "ensure");
+        assert_eq!(ensure["cid"], ContentAvailabilityTestProvider::CID);
+        for request in [&requests[0], ensure] {
+            assert_eq!(request["object_did"], object_did);
+            assert_eq!(request["publisher_did"], publisher);
+        }
+        assert_eq!(
+            ensure["availability_policy"],
+            PROTECTED_CONTENT_REPLICATION_POLICY
+        );
+        assert_eq!(ensure["availability_requirements"]["min_replicas"], 3);
+        assert_eq!(
+            ensure["availability_requirements"]["require_live_multi_peer_proof"],
+            true
+        );
+        let mut targets: Vec<String> = serde_json::from_value(
+            ensure["availability_requirements"]["placement_targets"].clone(),
+        )
+        .unwrap();
+        targets.sort();
+        let mut members = [member_did(1), member_did(2), member_did(3)];
+        members.sort();
+        assert_eq!(targets, members);
+        assert!(
+            requests.iter().all(|request| request["op"] != "status"),
+            "the signed placement must use the receipt returned by its own ensure"
+        );
+    }
 }

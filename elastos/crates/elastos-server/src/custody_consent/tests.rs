@@ -5737,6 +5737,7 @@ async fn guard_a_copy_whose_record_cannot_be_written_pins_nothing() {
             pool_fingerprint: "sha256:filler".to_string(),
             bytes: 0,
             borrowed: false,
+            prelisting: false,
         }));
         Ok(())
     })
@@ -5773,6 +5774,7 @@ async fn a_copy_two_pools_keep_is_charged_once_and_unpinned_only_when_neither_ke
                 pool_fingerprint: pool.to_string(),
                 bytes: 100,
                 borrowed: false,
+                prelisting: false,
             },
         )
         .unwrap());
@@ -6744,6 +6746,7 @@ async fn a_shared_pin_withdrawn_before_a_commit_is_repinned_owned_and_charged() 
             pool_fingerprint: "sha256:pool-a".to_string(),
             bytes: item.content.bytes(),
             borrowed: false,
+            prelisting: false,
         },
     )
     .unwrap());
@@ -7239,3 +7242,30 @@ mod audit_j4_member_copies;
 
 // AUDIT-REPRO J1/J5 (red tests, no fix).
 mod audit_j1_j5_custody;
+
+#[tokio::test]
+async fn mint_replica_stays_private_until_the_verified_listing_arrives() {
+    let item = ListedItem::new("film");
+    let fixture = CopyFixture::new(0xda, &[&item], AMPLE).await;
+    let dir = &fixture.member.data_dir;
+    let cid = &item.content.cid;
+    fixture.ipfs.pinned.lock().unwrap().insert(cid.clone());
+    let reserved = MemberCopyV1 {
+        cid: cid.clone(),
+        owner_did: fixture.owner.did(),
+        pool_fingerprint: fixture.owner.pool_fingerprint(),
+        bytes: 42,
+        borrowed: false,
+        prelisting: true,
+    };
+    assert!(record_member_copy(dir, reserved.clone()).unwrap());
+    assert!(served_member_copy(dir, cid).is_none());
+    assert!(member_copy(dir, cid).unwrap().is_some());
+    assert_eq!(
+        fixture.keep(&item.listing.cid).await.unwrap(),
+        crate::carrier::MemberCopyOutcome::Kept
+    );
+    assert!(!served_member_copy(dir, cid).unwrap().prelisting);
+    assert!(!record_member_copy(dir, reserved).unwrap());
+    assert!(served_member_copy(dir, cid).is_some());
+}

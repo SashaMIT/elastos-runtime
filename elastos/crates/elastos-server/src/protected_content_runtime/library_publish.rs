@@ -164,6 +164,122 @@ pub(crate) fn runtime_custody_mint_pool_choices(data_dir: &Path) -> Vec<Value> {
     choices
 }
 
+/// The provisioned share that names this exact fresh mint and its receiving pool.
+pub(super) struct MintReplicaSource<'a> {
+    data_dir: &'a Path,
+    descriptor: &'a SignedPoolDescriptorAnyV1,
+    statement: elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
+}
+
+impl<'a> MintReplicaSource<'a> {
+    pub(super) fn record(
+        data_dir: &'a Path,
+        draft: &RuntimeMintDraft,
+        descriptor: Option<&'a SignedPoolDescriptorAnyV1>,
+        policy: &RightsPolicyBodyV1,
+        device_key: &elastos_runtime::signature::SigningKey,
+    ) -> anyhow::Result<Option<Self>> {
+        use elastos_protected_content_contracts::SignedPoolMintShareAnyV1;
+        let Some(descriptor) = descriptor else {
+            return Ok(None);
+        };
+        let record = record_runtime_pool_mint(data_dir, draft, descriptor, policy, device_key)?;
+        let statement: SignedPoolMintShareAnyV1 = decode_canonical_contract_base64(
+            &record.mint_share_base64,
+            MAX_RUNTIME_POOL_MINT_FILE_BYTES,
+            "mint replica share",
+        )?;
+        anyhow::ensure!(
+            matches!(statement, SignedPoolMintShareAnyV1::V2(_))
+                && statement.pool() == descriptor.pool()
+                && statement.minter_runtime_issuer().as_bytes()
+                    == &device_key.verifying_key().to_bytes(),
+            "recorded mint replica share does not match this Home and pool"
+        );
+        statement
+            .verify_for_item_on_origin(
+                draft.key_envelope(),
+                draft.content_access_id(),
+                policy.chain_id(),
+                *policy.contract_address().as_bytes(),
+            )
+            .map_err(|_| anyhow::anyhow!("recorded mint replica share does not match this mint"))?;
+        Ok(Some(Self {
+            data_dir,
+            descriptor,
+            statement,
+        }))
+    }
+}
+
+pub(super) async fn publish_protected_mint_directory(
+    registry: &ProviderRegistry,
+    directory: &Path,
+    requirement: &RuntimeContentAvailabilityRequirement,
+    replicas: Option<&MintReplicaSource<'_>>,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    use crate::content::{ContentPublishRequirements, LOCAL_PIN_AVAILABILITY_POLICY};
+    let requirements = ContentPublishRequirements::new(
+        requirement.minimum_replicas(),
+        protected_content_live_proof_required(requirement.minimum_replicas()),
+    )?
+    .with_availability_policy(requirement.policy())?;
+    let publish = |requirements| {
+        crate::content::publish_directory_via_provider_with_kind_and_requirements(
+            registry,
+            directory,
+            PROTECTED_CONTENT_OBJECT_KIND,
+            Some(requirement.expected_object_identity()),
+            Some(requirement.expected_publisher_did()),
+            requirements,
+        )
+    };
+    let phase = RuntimeCustodyPhase::begin("content_publish", directory.display().to_string());
+    let Some(source) = replicas else {
+        let cid = publish(requirements).await?;
+        phase.ok();
+        let phase = RuntimeCustodyPhase::begin("availability_receipt", &cid);
+        let receipt = fetch_content_availability_receipt(registry, &cid).await?;
+        phase.ok();
+        return Ok((cid, receipt));
+    };
+    anyhow::ensure!(
+        runtime_protected_content_id(source.statement.key_envelope().encrypted_content())?
+            == requirement.expected_object_identity(),
+        "mint replica share names another protected object"
+    );
+    // The folder CID comes from importing these exact bytes. Only the following
+    // scoped ensure can count toward this mint's replication requirement.
+    let cid = publish(
+        ContentPublishRequirements::new(1, false)?
+            .with_availability_policy(LOCAL_PIN_AVAILABILITY_POLICY)?,
+    )
+    .await?;
+    let scope = crate::carrier::MintReplicaScope::open(
+        source.data_dir,
+        &cid,
+        source.descriptor,
+        &source.statement,
+    )?;
+    let response = crate::content::ensure_placement_via_provider(
+        registry,
+        &cid,
+        Some((
+            requirement.expected_object_identity(),
+            requirement.expected_publisher_did(),
+        )),
+        requirements
+            .with_placement_targets(scope.placement_targets().to_vec())
+            .with_mint_replica_scope(scope.id()),
+    )
+    .await?;
+    phase.ok();
+    // A later ensure for the same CID may replace its latest status. Verify
+    // the receipt produced by this particular scoped placement.
+    let receipt = protected_content_availability_receipt(&response)?;
+    Ok((cid, receipt))
+}
+
 /// Publishes and verifies the one immutable CENC/DASH object Runtime may later
 /// record as availability evidence. The directory is provider input only: no
 /// file path, bytes, or receipt JSON crosses this boundary into Runtime state.
@@ -172,34 +288,19 @@ pub(crate) fn runtime_custody_mint_pool_choices(data_dir: &Path) -> Vec<Value> {
 /// directory, so this checks its path set and identity bytes again and then
 /// verifies what was published: the manifest against the head, and every
 /// published file against the manifest, one at a time.
-pub(crate) async fn publish_and_verify_protected_content_dash_availability(
+pub(super) async fn publish_and_verify_protected_content_dash_availability(
     registry: &ProviderRegistry,
     protected_content_dir: &Path,
     head: &CencDashMediaIdentityV2,
     requirement: &RuntimeContentAvailabilityRequirement,
+    replicas: Option<&MintReplicaSource<'_>>,
     now_unix_seconds: impl Fn() -> u64,
 ) -> anyhow::Result<RuntimeVerifiedContentAvailability> {
     validate_protected_content_availability_requirement(requirement)?;
     verify_protected_content_dash_directory_shape(protected_content_dir, head)?;
-    // The receipt is verified against `requirement.policy()` below, and the
-    // content plane records whatever `availability_policy` the publish
-    // request names (its own `network_default` otherwise), so the policy has
-    // to travel with the publish request.
-    let publish_requirements = crate::content::ContentPublishRequirements::new(
-        requirement.minimum_replicas(),
-        protected_content_live_proof_required(requirement.minimum_replicas()),
-    )?
-    .with_availability_policy(requirement.policy())?;
-    let content_cid = crate::content::publish_directory_via_provider_with_kind_and_requirements(
-        registry,
-        protected_content_dir,
-        PROTECTED_CONTENT_OBJECT_KIND,
-        Some(requirement.expected_object_identity()),
-        Some(requirement.expected_publisher_did()),
-        publish_requirements,
-    )
-    .await?;
-    let receipt = fetch_content_availability_receipt(registry, &content_cid).await?;
+    let (content_cid, receipt) =
+        publish_protected_mint_directory(registry, protected_content_dir, requirement, replicas)
+            .await?;
     let manifest = crate::content::fetch_content_object_manifest(registry, &content_cid).await?;
     verify_protected_content_dash_manifest(&manifest, head)?;
     for file in &manifest.files {
@@ -1129,15 +1230,13 @@ pub(crate) async fn publish_runtime_custody_library_object(
         nodes = mint_draft.nodes().len(),
         "runtime custody publish: custody provisioned"
     );
-    if let Some(descriptor) = &used_pool {
-        record_runtime_pool_mint(
-            data_dir,
-            &mint_draft,
-            descriptor,
-            policy.body(),
-            &device_key,
-        )?;
-    }
+    let replicas = MintReplicaSource::record(
+        data_dir,
+        &mint_draft,
+        used_pool.as_ref(),
+        policy.body(),
+        &device_key,
+    )?;
     let content_id = runtime_protected_content_id(mint_draft.encrypted_content())?;
     let publisher_profile_did = load_runtime_custody_profile_did(data_dir, &input.principal_id)?;
     let requirement = RuntimeContentAvailabilityRequirement::new(
@@ -1158,6 +1257,7 @@ pub(crate) async fn publish_runtime_custody_library_object(
         protected.staging.path(),
         mint_draft_media_identity,
         &requirement,
+        replicas.as_ref(),
         crate::auth::now_ts,
     )
     .await

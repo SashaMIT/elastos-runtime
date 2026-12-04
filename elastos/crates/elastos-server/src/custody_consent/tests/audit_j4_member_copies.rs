@@ -104,6 +104,7 @@ async fn stab_r1_f5_both_pools_servers_can_read_a_shared_copy_without_a_limit() 
             pool_fingerprint: second.pool_fingerprint(),
             bytes: 100,
             borrowed: true,
+            prelisting: false,
         },
     )
     .unwrap();
@@ -311,6 +312,7 @@ async fn guard_the_owners_own_kept_copies_count_against_its_host_storage_maximum
             pool_fingerprint: "sha256:own-pool".to_string(),
             bytes: 1_000,
             borrowed: false,
+            prelisting: false,
         },
     )
     .unwrap();
