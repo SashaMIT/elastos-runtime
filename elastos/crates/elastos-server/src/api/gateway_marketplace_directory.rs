@@ -890,8 +890,8 @@ pub(in crate::api::gateway) struct MarketCatalogItem {
     /// copy is on no shelf, so this row is the page's only record of it.
     #[serde(rename = "contentKind", skip_serializing_if = "String::is_empty")]
     pub content_kind: String,
-    /// What this person may do with it: `creator`, `purchased`, or
-    /// `available` when this Home holds no listing for it at all.
+    /// `creator` and `purchased` identify this person's holdings. Other items
+    /// are `available` with a known price or `price_unavailable` without one.
     #[serde(rename = "accessState")]
     pub access_state: String,
 }
