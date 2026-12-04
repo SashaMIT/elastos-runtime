@@ -202,7 +202,7 @@ code { font-family: var(--el-font-mono); }
 /* ---------- Share slots: as many as the threshold's total ---------- */
 .cp-quorum-slots { display: grid; grid-template-columns: repeat(var(--cp-slots, 1), minmax(0, 1fr)); gap: 10px; }
 .cp-slot {
-  position: relative; display: grid; gap: 6px; align-content: start; min-width: 0; min-height: 104px; padding: 12px;
+  position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; align-content: start; min-width: 0; min-height: 104px; padding: 12px;
   border: 1px dashed var(--el-hairline-strong); border-radius: var(--cp-radius-card); background: var(--el-inset);
 }
 .cp-slot-coord {
@@ -210,7 +210,8 @@ code { font-family: var(--el-font-mono); }
   background: var(--el-inset); color: var(--el-muted); font-size: 11px; font-weight: 700; letter-spacing: 0.02em;
   text-transform: uppercase; white-space: nowrap;
 }
-.cp-slot-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cp-slot-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.cp-slot-top .cp-chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .cp-slot-name { margin: 0; color: var(--el-text); font-size: 14px; font-weight: 700; overflow-wrap: anywhere; }
 .cp-slot-where { margin: 0; color: var(--el-muted); font-size: 12px; overflow-wrap: anywhere; }
 .cp-slot-line { margin: 0; color: var(--el-muted); font-size: 12px; line-height: 1.4; }
