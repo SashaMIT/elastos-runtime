@@ -120,7 +120,7 @@ Canonical workflow: [.claude/skills/branching-strategy/SKILL.md](.claude/skills/
 
 ## Releases
 
-- The next release is `2.0.2`.
+- The next release is `2.1.0`.
 - The first test release for `2.0.1` is `2.0.1-rc.1`.
 - Test releases (`X.Y.Z-alpha.N`, or `X.Y.Z-rc.N` for a candidate; canary channel) are built from a
   `develop` merge commit through `.github/workflows/release-package.yml`
