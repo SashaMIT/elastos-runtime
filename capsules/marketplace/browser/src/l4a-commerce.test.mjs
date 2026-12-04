@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { catalogCardControl } from "./market-card.js";
+import { ACCESS_STATES, uint256Decimal } from "./listing.js";
 
 const page = readFileSync(new URL("../marketplace.js", import.meta.url), "utf8");
 
@@ -35,6 +36,51 @@ test("unknown market prices render as unavailable and cannot be bought", () => {
   assert.match(control, /disabled/);
   assert.match(control, /Price unavailable/);
   assert.doesNotMatch(control, /data-action="buy-/);
+});
+
+test("Explore searches and sorts known prices without pricing an unavailable item at zero", () => {
+  const state = { catalog: [], mediaListings: [], mediaTab: "explore" };
+  const functions = [
+    "catalogItemFromAnswer", "catalogMimeType", "cidOrEmpty", "exploreSourceItems",
+    "filteredMediaListings", "sortExploreListings", "formatMoney", "compactUnits",
+    "cardStateName", "isSoldOut", "priceBlock", "ownedLabel", "ownedHolding",
+  ].map(pageFunction).join("\n");
+  const api = new Function("state", "ACCESS_STATES", "uint256Decimal", "escapeHtml", "escapeAttr", `
+    const payTokens = new Map();
+    const NATIVE_PAY_TOKEN = "0x0000000000000000000000000000000000000000";
+    ${functions}
+    return { catalogItemFromAnswer, filteredMediaListings, sortExploreListings, cardStateName, priceBlock };
+  `)(state, ACCESS_STATES, uint256Decimal, String, String);
+  const wire = (displayName, tokenId, price, accessState, mintId = "") =>
+    api.catalogItemFromAnswer({ displayName, tokenId, price, accessState, mintId,
+      ledger: "0x" + "ab".repeat(20), quantity: 1 });
+  const missing = wire("Unknown", "0x1", "", "price_unavailable");
+  const free = wire("Free", "0x2", "0", "available");
+  const paid = wire("Paid", "0x3", "72", "available");
+  const owned = wire("Held", "0x4", "", "purchased", "a".repeat(64));
+  state.catalog = [missing, paid, owned, free];
+  const search = (text) => {
+    state.search = text;
+    return api.filteredMediaListings().map(item => item.displayName);
+  };
+  assert.deepEqual(search("price unavailable"), ["Unknown"]);
+  assert.deepEqual(search("in your library"), ["Held"]);
+  assert.deepEqual(search("price 0"), ["Free"]);
+  assert.deepEqual(search("72 base units"), ["Paid"]);
+  assert.deepEqual(search("held"), ["Held"]);
+  assert.deepEqual(search("absent"), []);
+  for (const invalid of [undefined, "broken", "-1", (1n << 256n).toString()]) {
+    assert.equal(wire("Unknown", "0x1", invalid, "available").price, "");
+  }
+  assert.equal(wire("Largest", "0x1", ((1n << 256n) - 1n).toString(), "available").price,
+    "0x" + "f".repeat(64));
+  assert.equal(owned.price, "");
+  assert.equal(api.cardStateName(owned), "owned");
+  assert.match(api.priceBlock(owned, "owned"), /In your library/);
+  for (const [order, known] of [["price-asc", [free, paid]], ["price-desc", [paid, free]]]) {
+    state.exploreSort = order;
+    assert.deepEqual(api.sortExploreListings(state.catalog), [...known, missing, owned]);
+  }
 });
 
 test("Wallet opens with Base account context", () => {
