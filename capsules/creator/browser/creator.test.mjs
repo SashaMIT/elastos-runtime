@@ -1621,11 +1621,28 @@ test("mergeUnfinishedProtectionAnswers deduplicates by object URI", () => {
   assert.equal(merged.unfinished.length, 2);
 });
 
-test("creatorPublicErrorMessage hides chain namespace jargon", () => {
-  assert.match(
-    creatorPublicErrorMessage("Runtime custody failed for eip155:8453"),
-    /wallet step/i,
-  );
+test("Creator names the wallet step only when the server reports an account problem", () => {
+  const ambiguous = "Runtime custody failed for eip155:8453";
+  assert.equal(creatorPublicErrorMessage(ambiguous), "This Home could not protect the file.");
+  assert.equal(creatorPublicErrorMessage("Runtime custody mint failed"), "This Home could not protect the file.");
+  assert.match(creatorPublicErrorMessage(ambiguous, { walletDefault: {} }), /Open Wallet.*default account/);
+  assert.match(creatorPublicErrorMessage(ambiguous, { walletDrift: {} }), /original account as the default/);
+  assert.equal(creatorPublicErrorMessage("Choose a file."), "Choose a file.");
+});
+
+test("a pool share refusal gives Creator the cause without a wallet, storage or retry action", () => {
+  const response = {
+    status: "error",
+    code: "library_error",
+    message: "A hosting pool node declined the key share for this file.",
+    pool_node_refused: { code: "provisioning_refused" },
+  };
+  const error = { message: response.message, poolNodeRefused: creator.poolNodeRefusedFrom(response) };
+  assert.deepEqual(error.poolNodeRefused, { code: "provisioning_refused" });
+  assert.equal(creatorPublicErrorMessage("Runtime custody mint failed", error), response.message);
+  assert.deepEqual(failureDetailRows(error), [{ label: "Reported", value: response.message }]);
+  assert.deepEqual(recoveryActionsFor(error), []);
+  assert.equal(creator.poolNodeRefusedFrom({ pool_node_refused: { code: "other" } }), null);
 });
 
 test("protectSubmitDisabled clears when finality is no longer pending", () => {
@@ -1846,6 +1863,7 @@ test("STAB-33: a pool node's storage refusal names the pool and the host action,
     });
     assert.deepEqual(refused, { code, poolDid: "did:key:zpool", action: "host_storage" });
     assert.deepEqual(recoveryActionsFor({ poolNodeRefused: refused }), ["retry"], code);
+    assert.match(creatorPublicErrorMessage("Runtime custody mint failed", { poolNodeRefused: refused }), /storage/);
     const rows = failureDetailRows({ message: "Runtime custody mint failed", poolNodeRefused: refused });
     assert.ok(
       rows.some((row) => row.label === "Pool" && row.value === "did:key:zpool"),
