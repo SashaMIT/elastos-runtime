@@ -4741,7 +4741,7 @@ where
                         .and_then(|()| {
                             let exact = load_auth_state_unverified(data_dir)?
                                 .as_ref()
-                                .is_some_and(|published| probe(published));
+                                .is_some_and(probe);
                             anyhow::ensure!(exact, "repaired auth state changed unexpectedly");
                             Ok(())
                         });
