@@ -17,7 +17,8 @@ const VIEWER_CONTENT_KIND_OBJECT = "object";
 
 /** Plaintext bytes every part but the last one carries. */
 export const OBJECT_CHUNK_BYTES = 1024 * 1024;
-export const MAX_PLAINTEXT_BYTES = 64 * 1024 * 1024;
+// Creator and Library accept protected object uploads through 100 MiB.
+export const MAX_PLAINTEXT_BYTES = 100 * 1024 * 1024;
 const MAX_CHUNK_BASE64_BYTES = Math.ceil(OBJECT_CHUNK_BYTES / 3) * 4;
 
 /** Longest a declared content type may be before it is refused. */

@@ -144,17 +144,19 @@ test("a geometry that does not add up is refused rather than read around", () =>
   );
 });
 
-test("a file above 64 MiB is refused before any file bytes are allocated", () => {
-  const parsed = parseViewerOpenData(
-    openData({ plaintext_bytes: 64 * OBJECT_CHUNK_BYTES, chunk_count: 64 }),
-    MINT,
-  );
-  assert.equal(parsed.plaintextBytes, 64 * OBJECT_CHUNK_BYTES);
-  assert.equal(parsed.chunkCount, 64);
+test("Reader accepts the Creator upload range through 100 MiB before allocating file bytes", () => {
+  for (const count of [65, 80, 100]) {
+    const parsed = parseViewerOpenData(
+      openData({ plaintext_bytes: count * OBJECT_CHUNK_BYTES, chunk_count: count }),
+      MINT,
+    );
+    assert.equal(parsed.plaintextBytes, count * OBJECT_CHUNK_BYTES);
+    assert.equal(parsed.chunkCount, count);
+  }
   refuses(
     () =>
       parseViewerOpenData(
-        openData({ plaintext_bytes: 64 * OBJECT_CHUNK_BYTES + 1, chunk_count: 65 }),
+        openData({ plaintext_bytes: 100 * OBJECT_CHUNK_BYTES + 1, chunk_count: 101 }),
         MINT,
       ),
     /too large/i,

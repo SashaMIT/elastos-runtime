@@ -41,7 +41,14 @@ export const MAX_VIEWER_SEGMENT_COUNT_V2 = 1 << 20;
 export const LOOKAHEAD_SECONDS = 30;
 const MEDIA_UNAVAILABLE = "Protected media is unavailable.";
 const NOTHING_CHOSEN = "Open something from your Library to play it here.";
-const PROVIDER_REQUEST_TIMEOUT_MS = 30_000;
+// Runtime can try up to four servers for a read (35 s each), and walks up to
+// sixteen members to prepare an open before release and cleanup (65 s per
+// control call). An expired read closes up to four sessions before replying.
+const PROVIDER_REQUEST_TIMEOUT_MS = {
+  open_viewer: 40 * 60_000,
+  read_viewer: 5 * 60_000,
+  close_viewer: 5 * 60_000,
+};
 const RETRY_LABEL = "Try again";
 // C3: once the local clock says the rights expired, a stalled read is woken
 // at most this many times on its own; then only Retry asks again.
@@ -589,7 +596,7 @@ export function createPlayerController({
   clearTimeoutImpl = (handle) => clearTimeout(handle),
   setRequestTimeoutImpl = (handler, delay) => setTimeout(handler, delay),
   clearRequestTimeoutImpl = (handle) => clearTimeout(handle),
-  requestTimeoutMs = PROVIDER_REQUEST_TIMEOUT_MS,
+  requestTimeoutMs,
 } = {}) {
   const video = documentObject.getElementById("player-video");
   const status = documentObject.getElementById("player-status");
@@ -603,6 +610,7 @@ export function createPlayerController({
   let objectUrl = "";
   let closed = false;
   let closePromise = null;
+  const pendingReads = new Set();
   let failed = false;
   // The ceremony's own state. `attempts` counts asks of one waiting stage, so
   // moving from one stage to another starts its bound afresh.
@@ -710,15 +718,16 @@ export function createPlayerController({
       throw new Error(MEDIA_UNAVAILABLE);
     }
     const controller = new AbortController();
+    if (op === "read_viewer") pendingReads.add(controller);
     let timeoutHandle = null;
     const timeout = new Promise((_, reject) => {
       timeoutHandle = setRequestTimeoutImpl(() => {
         controller.abort();
         reject(new Error(responseFallback(op)));
-      }, requestTimeoutMs);
+      }, requestTimeoutMs ?? PROVIDER_REQUEST_TIMEOUT_MS[op]);
     });
     try {
-      const response = await Promise.race([
+      return await Promise.race([
         fetchImpl(`/api/provider/object/${op}`, {
           method: "POST",
           headers: {
@@ -728,11 +737,11 @@ export function createPlayerController({
           body: JSON.stringify(body),
           signal: controller.signal,
           ...(options.keepalive ? { keepalive: true } : {}),
-        }),
+        }).then((response) => readProviderEnvelope(response, responseFallback(op))),
         timeout,
       ]);
-      return readProviderEnvelope(response, responseFallback(op));
     } finally {
+      pendingReads.delete(controller);
       if (timeoutHandle !== null) clearRequestTimeoutImpl(timeoutHandle);
     }
   }
@@ -749,6 +758,7 @@ export function createPlayerController({
   async function closeViewer(options = {}) {
     // A reopen waiting on the Wallet stops with the session (Plan B T4.5).
     wakeReopen();
+    for (const read of pendingReads) read.abort();
     if (closePromise || closed || !session) {
       return closePromise || Promise.resolve();
     }

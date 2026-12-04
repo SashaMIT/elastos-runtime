@@ -491,26 +491,42 @@ function sizedPartReply(index, bytes) {
   return reply;
 }
 
-test("a file of more than sixty-four parts is refused before any part is read", async () => {
-  const chunkCount = 70;
-  const replies = [sizedOpenReply(chunkCount, 5)];
-  for (let index = 0; index < chunkCount; index += 1) {
-    replies.push(sizedPartReply(index, index === chunkCount - 1 ? 5 : OBJECT_CHUNK_BYTES));
+test("a 100 MiB protected file reaches the renderer in chunk order", async () => {
+  const chunkCount = 100;
+  const replies = [sizedOpenReply(chunkCount, OBJECT_CHUNK_BYTES)];
+  const fullPart = sizedPartReply(0, OBJECT_CHUNK_BYTES).payload.data.data;
+  for (let index = 0; index < chunkCount - 1; index += 1) {
+    const reply = partReply();
+    reply.payload.data.chunk_index = index;
+    reply.payload.data.data = fullPart;
+    replies.push(reply);
   }
-  let seen = null;
+  replies.push(sizedPartReply(chunkCount - 1, OBJECT_CHUNK_BYTES));
+  let seenSize = 0;
   const world = harness({
     replies,
     render: () => async ({ bytes }) => {
-      seen = bytes;
+      seenSize = bytes.byteLength;
+      assert.equal(bytes[0], 1);
+      assert.equal(bytes.at(-1), chunkCount);
       return { release() {} };
     },
   });
-
   await world.controller.open();
+  assert.equal(world.controller.getState().failed, false);
+  assert.equal(seenSize, 100 * OBJECT_CHUNK_BYTES);
+  const reads = world.requests.filter((request) => request.url.endsWith("read_viewer"));
+  assert.deepEqual(reads.map((request) => request.body.chunk_index),
+    Array.from({ length: chunkCount }, (_, index) => index));
+});
 
+test("a file above 100 MiB is refused before any part is read", async () => {
+  const world = harness({
+    replies: [sizedOpenReply(101, 1), { payload: { status: "ok", data: {} } }],
+  });
+  await world.controller.open();
   assert.equal(world.controller.getState().failed, true);
-  assert.equal(seen, null);
-  assert.equal(world.requests.length, 2, "only open and close are requested");
+  assert.deepEqual(world.requests.map((request) => request.url.split("/").pop()), ["open_viewer", "close_viewer"]);
   assert.match(world.statusText(), /too large/i);
 });
 
