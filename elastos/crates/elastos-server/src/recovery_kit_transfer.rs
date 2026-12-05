@@ -146,37 +146,6 @@ fn observed_memory(_dir: &Path) -> io::Result<HostMemory> {
     observe_host_memory(std::env::consts::OS)
 }
 
-#[cfg(test)]
-pub(crate) mod test_memory {
-    use super::*;
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
-    static OBSERVED: LazyLock<Mutex<HashMap<PathBuf, Option<HostMemory>>>> =
-        LazyLock::new(Default::default);
-
-    pub(crate) struct Guard(PathBuf);
-
-    pub(crate) fn set(data_dir: &Path, observed: Option<HostMemory>) -> Guard {
-        let dir = data_dir.join(DIRECTORY);
-        assert!(OBSERVED
-            .lock()
-            .unwrap()
-            .insert(dir.clone(), observed)
-            .is_none());
-        Guard(dir)
-    }
-
-    pub(super) fn get(dir: &Path) -> Option<Option<HostMemory>> {
-        OBSERVED.lock().unwrap().get(dir).copied()
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            OBSERVED.lock().unwrap().remove(&self.0);
-        }
-    }
-}
-
 fn admit(dir: &Path) -> anyhow::Result<TransferPermit> {
     let home_lock = OpenOptions::new()
         .read(true)
@@ -514,4 +483,35 @@ pub(crate) fn save_export(
         writer.flush()?;
     }
     finish_staging(&dir, staged, header)
+}
+
+#[cfg(test)]
+pub(crate) mod test_memory {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    static OBSERVED: LazyLock<Mutex<HashMap<PathBuf, Option<HostMemory>>>> =
+        LazyLock::new(Default::default);
+
+    pub(crate) struct Guard(PathBuf);
+
+    pub(crate) fn set(data_dir: &Path, observed: Option<HostMemory>) -> Guard {
+        let dir = data_dir.join(DIRECTORY);
+        assert!(OBSERVED
+            .lock()
+            .unwrap()
+            .insert(dir.clone(), observed)
+            .is_none());
+        Guard(dir)
+    }
+
+    pub(super) fn get(dir: &Path) -> Option<Option<HostMemory>> {
+        OBSERVED.lock().unwrap().get(dir).copied()
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OBSERVED.lock().unwrap().remove(&self.0);
+        }
+    }
 }
