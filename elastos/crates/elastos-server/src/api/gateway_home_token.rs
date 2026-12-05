@@ -1460,14 +1460,15 @@ mod tests {
             &context,
         )
         .unwrap();
-        let second = issue_home_projection_launch_token_with_context(
+        let first_envelope = decode_launch_token(&first);
+        let second = issue_home_launch_token_at(
             data_dir.path(),
-            "gba-ucity",
-            "gba-emulator",
+            &HomeLaunchContext::projection("gba-ucity", "gba-emulator"),
             &context,
+            first_envelope.payload.iat,
+            None,
         )
         .unwrap();
-        let first_envelope = decode_launch_token(&first);
         let second_envelope = decode_launch_token(&second);
         assert_eq!(
             first_envelope.payload.launch_context.authority_actor,
