@@ -93,6 +93,7 @@ body {
 
 /* The one control the overlay ever offers: ask again. */
 .player-action {
+  min-height: 44px;
   padding: 8px 18px;
   border: 1px solid rgba(214, 222, 240, 0.28);
   border-radius: 999px;
