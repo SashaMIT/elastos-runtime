@@ -698,15 +698,7 @@ pub(crate) fn restore_profile_authority_bundle_for_recovery(
     localhost_root: &str,
     bundle_value: &serde_json::Value,
 ) -> anyhow::Result<VerifiedCollaborationProfileDocument> {
-    let bytes = serde_json::to_vec_pretty(bundle_value)?;
-    let bundle = decode_profile_authority_bundle(&bytes)?;
-    let verified = verify_signed_profile_document(&bundle.signed_profile)?;
-    let seed_key = SigningKey::from_bytes(&decode_profile_signing_seed(
-        &bundle.profile_signing_seed_hex,
-    )?);
-    if crate::crypto::encode_signing_key_did(&seed_key) != verified.document().profile_did {
-        anyhow::bail!("recovered profile signing seed does not control the recovered Profile DID");
-    }
+    let (bytes, verified) = validated_profile_authority_for_recovery(bundle_value)?;
     let path = profile_authority_path(data_dir, localhost_root)?;
     if crate::auth::load_principal_root_protection(data_dir, principal_id, localhost_root)?
         .is_none()
@@ -723,6 +715,21 @@ pub(crate) fn restore_profile_authority_bundle_for_recovery(
         &bytes,
     )?;
     Ok(verified)
+}
+
+pub(crate) fn validated_profile_authority_for_recovery(
+    bundle_value: &serde_json::Value,
+) -> anyhow::Result<(Vec<u8>, VerifiedCollaborationProfileDocument)> {
+    let bytes = serde_json::to_vec_pretty(bundle_value)?;
+    let bundle = decode_profile_authority_bundle(&bytes)?;
+    let verified = verify_signed_profile_document(&bundle.signed_profile)?;
+    let seed_key = SigningKey::from_bytes(&decode_profile_signing_seed(
+        &bundle.profile_signing_seed_hex,
+    )?);
+    if crate::crypto::encode_signing_key_did(&seed_key) != verified.document().profile_did {
+        anyhow::bail!("recovered profile signing seed does not control the recovered Profile DID");
+    }
+    Ok((bytes, verified))
 }
 
 fn prepare_profile_authority_parent_for_write(data_dir: &Path, path: &Path) -> anyhow::Result<()> {

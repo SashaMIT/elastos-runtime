@@ -45,6 +45,18 @@ tests, and the separate Browser local-exit checks. `just verify-release` adds
 browser-based UI source checks, local Carrier setup and Home front-door proofs.
 Publishing trust and signer verification are separate release gates.
 
+## Recovery Kit compatibility qualification
+
+When changing Full Recovery Kit export, import, or local archive staging, run
+the compatibility journeys once from the Runtime workspace. The suite includes
+large plain and password-protected archives, fresh-Home restores, and the
+ordinary and over-limit cases.
+
+```sh
+cd elastos
+cargo test --locked -p elastos-server --lib recovery_kit_roundtrip -- --include-ignored --test-threads=1
+```
+
 ## Local pre-push gate
 
 Commit the candidate, then run `just ci-local-prepush`. Resolve the source and

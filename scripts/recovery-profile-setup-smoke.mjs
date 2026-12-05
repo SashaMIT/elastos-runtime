@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, recoveryKitKind } from "../capsules/home/browser/recovery-kit-file.js";
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const system = read("capsules/system/browser/system.js");
@@ -15,6 +16,7 @@ const input = { value: "", focus() { this.focused = true; } };
 const panel = { hidden: true };
 const calls = [];
 const context = vm.createContext({
+  LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, recoveryKitKind, recoverySaveLocalButton: {},
   recoveryProfileName: input, recoveryProfileSetup: panel,
   recoveryProfileRequired: false, recoveryProfileDraftInitialized: false,
   recoveryProfileStatus: "unavailable",
@@ -160,6 +162,59 @@ assert(read("capsules/people/browser/people.js").includes('window.top.postMessag
 assert(system.includes("renderRecoveryProfileSetup(identity);"));
 assert(system.includes("notifyHomeSummaryChanged();"));
 
+// The operator capability and the user's explicit choice are both needed.
+context.renderRecoveryProfileSetup({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } });
+vm.runInContext(functionSource(system, "exportFullRecoveryBundle"), context);
+const local = { ...status, local_archive_export_available: true };
+const ref = { schema: LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, has_profile: false, kind: "bundle", ...status,
+  bytes: 90_000_000, sha256: "a".repeat(64), capability: "c".repeat(64), filename: "a".repeat(64) + ".json" };
+let approved;
+let posted;
+context.requestPasskeyStepUp = async (operation, intent) => {
+  assert.equal(operation, "auth.full-recovery-bundle.export");
+  approved = intent;
+  return "proof";
+};
+context.fetchJson = async (url, options) => {
+  if (url === "/api/auth/recovery/status?include_local_archive=true") return local;
+  assert.equal(url, "/api/auth/recovery/full-export");
+  posted = JSON.parse(options.body);
+  return ref;
+};
+await assert.rejects(context.exportFullRecoveryBundle(status, () => true, true), /unavailable/);
+assert.equal(approved, undefined);
+await context.exportFullRecoveryBundle(local);
+assert(!Object.hasOwn(approved, "save_to_home"));
+assert(!Object.hasOwn(posted, "save_to_home"));
+context.refreshSystemSummary = async () => {};
+outcomes.length = 0;
+assert.equal(await context.onRecoveryDownload({ saveToHome: true }), true);
+assert.equal(approved.save_to_home, true);
+assert.equal(posted.save_to_home, true);
+assert.equal(posted.step_up_token, "proof");
+assert(!outcomes.includes("download"));
+const receipt = outcomes.find(outcome => outcome.kind === "success" && outcome.text)?.text;
+assert(receipt.includes("recovery-kit-transfer/" + ref.filename));
+assert(receipt.includes("stage --file"));
+assert(!receipt.includes(ref.capability));
+outcomes.length = 0;
+assert.equal(await context.onRecoveryDownload(), false, "a local reference is never downloaded as a kit");
+assert(!outcomes.includes("download"));
+
+context.exportFullRecoveryBundle = async () => {
+  const error = new Error("request failed");
+  error.detail = "Recovery Kit exceeds the available file size limit.";
+  throw error;
+};
+for (const [saveToHome, hidden, expected] of [
+  [true, false, "Free memory"], [false, false, "Choose Save kit on Home computer"], [false, true, "enable-export"],
+]) {
+  context.recoverySaveLocalButton.hidden = hidden;
+  outcomes.length = 0;
+  assert.equal(await context.onRecoveryDownload({ saveToHome }), false);
+  assert(outcomes.some(outcome => outcome.kind === "error" && outcome.text?.includes(expected)));
+}
+
 // Independent Save acknowledgement/cancellation cases adapted from
 // 6972e165:scripts/recovery-profile-setup-smoke.mjs; keep Profile creation above.
 context.renderRecoveryProfileSetup({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } });
@@ -171,7 +226,7 @@ context.requestPasskeyStepUp = async () => {
   return "step-up";
 };
 context.fetchJson = async (url) => {
-  if (url === "/api/auth/recovery/status") return status;
+  if (url === "/api/auth/recovery/status?include_local_archive=true") return status;
   assert.equal(url, "/api/auth/recovery/full-export");
   dispatchedExports += 1;
   return { included: { people_identity: true } };

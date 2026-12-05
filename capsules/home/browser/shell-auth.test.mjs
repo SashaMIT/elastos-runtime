@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { MAX_RECOVERY_KIT_FILE_BYTES, RECOVERY_KIT_SIZE_MESSAGE } from "./recovery-kit-file.js";
 
 // The real shell-auth module on a minimal page: lock face, card and buttons.
 class FakeElement {
@@ -468,6 +469,33 @@ test("a damaged saved setup offers Dismiss as its only action", async () => {
   assert.equal(requests.some(({ url }) => url.includes("/register/")), false);
 });
 
+test("Recover account explains an oversized kit and accepts a password kit on the next selection", async () => {
+  routes["/api/auth/passkey/status"] = () => ({ body: { registered: true } });
+  window.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  await showHomeUnlock(() => {});
+  element("#home-recover-owner").click();
+  const picker = element("#home-recovery-file");
+  const password = element("#home-recovery-password");
+  const status = element("#home-unlock-status");
+  requests.length = 0;
+  const block = new Blob(["a".repeat(1024 * 1024)]);
+  const content = Array(MAX_RECOVERY_KIT_FILE_BYTES / block.size).fill(block);
+  picker.files = [new Blob(['{"value":"', ...content, '"}'])];
+  await picker.listeners.get("change")();
+  assert.equal(status.textContent, RECOVERY_KIT_SIZE_MESSAGE);
+  assert.equal(status.dataset.tone, "error");
+  assert.equal(password.hidden, true);
+
+  const kit = { schema: "elastos.full-recovery-bundle.package/v1" };
+  picker.files = [{ name: "fixture.json", size: MAX_RECOVERY_KIT_FILE_BYTES, text: async () => JSON.stringify(kit) }];
+  await picker.listeners.get("change")();
+  assert.match(status.textContent, /Kit selected: fixture.json.*Enter its password/);
+  assert.equal(password.hidden, false);
+  assert.equal(requests.length, 0);
+  picker.files = [];
+  await picker.listeners.get("change")();
+});
+
 test("owner recovery preserves Runtime's passkey label and user id", async () => {
   routes["/api/auth/passkey/status"] = () => ({ body: { registered: true, guest_registration_enabled: false } });
   window.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
@@ -498,8 +526,8 @@ test("recovery import binds a fresh passkey approval to the exact request", asyn
   element("#home-recover-owner").click();
   element("#home-owner-recovery-code").value = "fixture-code";
   const kit = { schema: "elastos.full-recovery-bundle/v1", people_identity: { profile_authority_bundle: {} } };
-  const serializedKit = JSON.stringify(kit);
-  element("#home-recovery-file").files = [{ size: serializedKit.length, text: async () => serializedKit }];
+  // Formatting beyond the old picker limit must leave the approved import bytes unchanged.
+  element("#home-recovery-file").files = [new Blob([" ".repeat(1024 * 1024), JSON.stringify(kit, null, 2)])];
   await element("#home-recovery-file").listeners.get("change")();
 
   routes["/api/auth/owner-recovery/begin"] = () => ({ body: {
@@ -544,7 +572,7 @@ test("recovery import binds a fresh passkey approval to the exact request", asyn
     operation: "auth.full-recovery-bundle.import",
     request: {
       schema: "elastos.full-recovery-bundle.import.step-up-intent/v1",
-      request_sha256: "sha256:848d4238d04dfcd201a3241705ea12b600704799b376370d69a285297572bf7d",
+      request_sha256: "sha256:b19071e55abd4ddabf052c4f525b197513d8de42c370d143cadf5e4d3fca4c29",
     },
   });
   const imported = requests.find(({ url }) => url === "/api/auth/recovery/full-import")?.body;
@@ -560,6 +588,7 @@ test("recovery import binds a fresh passkey approval to the exact request", asyn
     password: null,
     reassign_to_current_principal: true,
     did_recovery_proof: null,
+    require_profile: true,
   });
 });
 test("wallet sign-in opens the account when the contract result has no enrollment metadata", () => {

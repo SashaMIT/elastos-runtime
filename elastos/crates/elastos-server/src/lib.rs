@@ -88,6 +88,7 @@ pub(crate) mod public_ipfs_store;
 pub(crate) mod public_metadata_car;
 pub(crate) mod public_metadata_consent;
 pub(crate) mod public_metadata_publisher;
+pub mod recovery_kit_transfer;
 pub mod release_publication;
 pub mod resource_bridge;
 pub mod room_service;

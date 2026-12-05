@@ -621,6 +621,35 @@ accounts are off:
    an expired code or a used code changes nothing. After five wrong codes the
    code stops working; run the command again for a new one.
 
+### Restore or save a large Recovery Kit
+
+Home and System normally open the Recovery Kit in the browser. If its contents
+exceed 32 MiB, run this command on the destination Home as its operator. Use the
+original plain or password-protected archive.
+
+```sh
+elastos recovery-kit stage --file "/path/to/recovery-kit.json"
+```
+
+The command preserves the input file and prints the path to a small private
+reference. Select that reference in the usual Home or System recovery screen.
+Use the original kit password when prompted and approve recovery with your
+passkey. A reference works on the Home that prepared it. To restore on another
+Home, take the original archive there and stage it again.
+
+For a large export, run `elastos recovery-kit enable-export` on the Home. In
+System, choose the option to save the Recovery Kit on this Home and approve the
+export. System shows the archive filename inside `recovery-kit-transfer` in the
+Home data directory. Copy the archive to private offline storage and keep its
+password. After you verify your offline copy, you can remove the local
+`.json` archive and its `.reference.json` file. Protect the reference like the
+kit itself. Operators who use a custom Home data directory can add
+`--data-dir <directory>` to either command.
+
+Runtime admits one large archive operation per Home at a time and checks available
+memory and disk space. If the Home has insufficient resources, free space or
+memory and retry with the original archive on a Home with sufficient capacity.
+
 ## Capability policy
 
 Runtime validates and enforces capability tokens. The built-in shell evaluates

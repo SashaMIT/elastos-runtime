@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[cfg(test)]
+use crate::api::auth_gateway::MAX_RECOVERY_KIT_FILE_BYTES;
+use crate::api::auth_gateway::RECOVERY_KIT_FILE_LIMIT_NOTICE;
 use base64::Engine as _;
 use elastos_protected_content_contracts::{CreatorRecoveryWrapV1, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES};
 use elastos_runtime::auth::{PrincipalRootProtectorKind, RecoveryKitV1};
@@ -17,7 +20,6 @@ const CREATOR_RECOVERY_WRAP_BINDING_SUFFIX: &str = ".binding";
 const CREATOR_RECOVERY_WRAP_BINDING_DOMAIN: &[u8] =
     b"elastos:creator-recovery-wrap-mint-binding:v1";
 const MAX_CREATOR_RECOVERY_WRAP_BYTES: usize = 16 * 1024;
-const MAX_CREATOR_RECOVERY_WRAP_COUNT: usize = 4_096;
 
 struct PreparedCreatorRecoveryWrap {
     canonical_wrap: Vec<u8>,
@@ -380,10 +382,17 @@ fn mint_id_from_sidecar_name(name: &std::ffi::OsStr) -> anyhow::Result<Option<Di
     Ok(Some(Digest32::new(bytes)))
 }
 
-fn check_creator_recovery_wrap_count(count: usize) -> anyhow::Result<()> {
-    if count > MAX_CREATOR_RECOVERY_WRAP_COUNT {
-        anyhow::bail!("full recovery bundle has too many creator recovery wraps");
-    }
+// Reserve the opening bracket once. Each compact entry accounts for its comma
+// or the closing bracket. The fixed entry schema and per-wrap size check bound
+// this temporary serialization to one record on both import and export.
+fn charge_creator_recovery_entry(
+    remaining: &mut usize,
+    entry: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec(entry)?.len() + 1;
+    *remaining = remaining
+        .checked_sub(bytes)
+        .ok_or_else(|| anyhow::anyhow!(RECOVERY_KIT_FILE_LIMIT_NOTICE))?;
     Ok(())
 }
 
@@ -395,9 +404,18 @@ fn creator_recovery_bundle_entry(mint_id: Digest32, canonical_wrap: &[u8]) -> se
     })
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_creator_recovery_wraps_from_bundle(
     bundle: &serde_json::Value,
     kit: &RecoveryKitV1,
+) -> anyhow::Result<PreparedCreatorRecoveryWraps> {
+    prepare_creator_recovery_wraps_with_budget(bundle, kit, MAX_RECOVERY_KIT_FILE_BYTES)
+}
+
+pub(crate) fn prepare_creator_recovery_wraps_with_budget(
+    bundle: &serde_json::Value,
+    kit: &RecoveryKitV1,
+    file_budget: usize,
 ) -> anyhow::Result<PreparedCreatorRecoveryWraps> {
     let Some(value) = bundle.get("creator_recovery_wraps") else {
         return Ok(PreparedCreatorRecoveryWraps {
@@ -407,7 +425,6 @@ pub(crate) fn prepare_creator_recovery_wraps_from_bundle(
     let entries = value.as_array().ok_or_else(|| {
         anyhow::anyhow!("full recovery bundle creator_recovery_wraps must be an array")
     })?;
-    check_creator_recovery_wrap_count(entries.len())?;
 
     crate::auth::verify_recovery_kit_material(kit)?;
     let data_key = zeroize::Zeroizing::new(crate::auth::recovery_kit_data_key(kit)?);
@@ -419,6 +436,7 @@ pub(crate) fn prepare_creator_recovery_wraps_from_bundle(
         )
         .map_err(|_| anyhow::anyhow!("full recovery bundle creator recovery key is invalid"))?;
     let mut prepared = BTreeMap::new();
+    let mut remaining = file_budget.saturating_sub(1);
     for entry in entries {
         let object = entry.as_object().ok_or_else(|| {
             anyhow::anyhow!("full recovery bundle creator recovery wrap entry is invalid")
@@ -454,6 +472,7 @@ pub(crate) fn prepare_creator_recovery_wraps_from_bundle(
         if encoded.len() > MAX_CREATOR_RECOVERY_WRAP_BYTES.div_ceil(3) * 4 {
             anyhow::bail!("full recovery bundle creator recovery wrap is too large");
         }
+        charge_creator_recovery_entry(&mut remaining, entry)?;
         let canonical = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(encoded)
             .map_err(|_| {
@@ -508,23 +527,71 @@ pub(crate) fn restore_prepared_creator_recovery_wraps(
     Ok(())
 }
 
-pub(crate) fn reserve_prepared_creator_recovery_wraps(
+#[cfg(test)]
+static CREATOR_SPACE_FOR_TEST: StdMutex<BTreeMap<PathBuf, u128>> = StdMutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn creator_recovery_space_for_test(data_dir: &Path, available: u128) -> impl Drop {
+    struct Reset(PathBuf);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CREATOR_SPACE_FOR_TEST.lock().unwrap().remove(&self.0);
+        }
+    }
+    let path = data_dir.to_owned();
+    assert!(CREATOR_SPACE_FOR_TEST
+        .lock()
+        .unwrap()
+        .insert(path.clone(), available)
+        .is_none());
+    Reset(path)
+}
+
+/// Check the inventory against current storage without installing any member.
+pub(crate) fn preflight_creator_recovery_wraps(
     data_dir: &Path,
-    prepared: PreparedCreatorRecoveryWraps,
-) -> anyhow::Result<CreatorRecoveryWrapReservation> {
+    prepared: &PreparedCreatorRecoveryWraps,
+) -> anyhow::Result<()> {
     if prepared.entries.is_empty() {
-        return Ok(CreatorRecoveryWrapReservation {
-            root: None,
-            installed: Vec::new(),
-            _lock: None,
-        });
+        return Ok(());
     }
     let root = creator_recovery_wrap_root(data_dir);
-    #[cfg(unix)]
-    ensure_owner_only_runtime_storage_parent(&root)?;
-    #[cfg(not(unix))]
-    fs::create_dir_all(&root)?;
-    let lock = ExclusiveFileLock::acquire(&root.join(CREATOR_RECOVERY_WRAP_LOCK_FILE))?;
+    let _lock = match fs::symlink_metadata(&root) {
+        Ok(_) => {
+            validate_owner_only_directory(&root, "creator recovery sidecar directory")?;
+            Some(ExclusiveFileLock::acquire(
+                &root.join(CREATOR_RECOVERY_WRAP_LOCK_FILE),
+            )?)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    check_creator_recovery_destination(data_dir, prepared)
+}
+
+fn check_creator_recovery_destination(
+    data_dir: &Path,
+    prepared: &PreparedCreatorRecoveryWraps,
+) -> anyhow::Result<()> {
+    let root = creator_recovery_wrap_root(data_dir);
+    // The sidecar directory may not yet exist on a fresh Home. Its nearest
+    // existing parent is the volume where the restore will create it.
+    let volume = root
+        .ancestors()
+        .find(|path| path.is_dir())
+        .ok_or_else(|| anyhow::anyhow!("creator recovery storage is unavailable"))?;
+    let (_, available, unit) = crate::install_transaction::disk_space_with_unit(volume)?;
+    #[cfg(test)]
+    let available = CREATOR_SPACE_FOR_TEST
+        .lock()
+        .unwrap()
+        .get(data_dir)
+        .copied()
+        .unwrap_or(available);
+    let mut required = 0u128;
+    // Round each new file up separately, plus a block for its directory
+    // entry/inode. Already verified files do not consume another allocation.
+    let file_allocation = |len: usize| ((len as u128).div_ceil(unit) + 1) * unit;
     let journal = runtime_mint_journal(data_dir);
 
     for (mint_id, prepared) in &prepared.entries {
@@ -548,6 +615,8 @@ pub(crate) fn reserve_prepared_creator_recovery_wraps(
             if existing != prepared.canonical_wrap {
                 anyhow::bail!("creator recovery wrap conflicts with an existing mint");
             }
+        } else {
+            required += file_allocation(prepared.canonical_wrap.len());
         }
         if let Some(existing) = read_creator_recovery_wrap_bytes(
             &creator_recovery_wrap_binding_path(data_dir, *mint_id),
@@ -555,8 +624,35 @@ pub(crate) fn reserve_prepared_creator_recovery_wraps(
             if existing.as_slice() != prepared.mint_binding.as_slice() {
                 anyhow::bail!("creator recovery mint binding conflicts with an existing mint");
             }
+        } else {
+            required += file_allocation(prepared.mint_binding.len());
         }
     }
+    if required > 0 {
+        // Directory creation, lock and the temporary name used for atomic writes.
+        elastos_common::require_free_space(available, required + 3 * unit)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn reserve_prepared_creator_recovery_wraps(
+    data_dir: &Path,
+    prepared: PreparedCreatorRecoveryWraps,
+) -> anyhow::Result<CreatorRecoveryWrapReservation> {
+    if prepared.entries.is_empty() {
+        return Ok(CreatorRecoveryWrapReservation {
+            root: None,
+            installed: Vec::new(),
+            _lock: None,
+        });
+    }
+    let root = creator_recovery_wrap_root(data_dir);
+    #[cfg(unix)]
+    ensure_owner_only_runtime_storage_parent(&root)?;
+    #[cfg(not(unix))]
+    fs::create_dir_all(&root)?;
+    let lock = ExclusiveFileLock::acquire(&root.join(CREATOR_RECOVERY_WRAP_LOCK_FILE))?;
+    check_creator_recovery_destination(data_dir, &prepared)?;
     let mut reservation = CreatorRecoveryWrapReservation {
         root: Some(root),
         installed: Vec::new(),
@@ -602,14 +698,23 @@ pub(crate) fn reserve_prepared_creator_recovery_wraps(
     Ok(reservation)
 }
 
+#[cfg(test)]
+fn export_creator_recovery_wraps_for_principal(
+    data_dir: &Path,
+    principal_id: &str,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    export_creator_recovery_wraps_with_budget(data_dir, principal_id, MAX_RECOVERY_KIT_FILE_BYTES)
+}
+
 /// Returns the encrypted creator sidecars owned by `principal_id` for the
 /// existing Full Recovery Bundle. The canonical wrap's recovery public key is
 /// the principal index. An original mint journal remains authoritative; an
 /// imported wrap uses the exact mint/wrap association pinned by its accepted
 /// import.
-pub(crate) fn export_creator_recovery_wraps_for_principal(
+pub(crate) fn export_creator_recovery_wraps_with_budget(
     data_dir: &Path,
     principal_id: &str,
+    file_budget: usize,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
     let Some(authority) = creator_recovery_authority(data_dir, principal_id)? else {
         return Ok(Vec::new());
@@ -625,6 +730,7 @@ pub(crate) fn export_creator_recovery_wraps_for_principal(
     let entries = fs::read_dir(&root)?;
     let journal = runtime_mint_journal(data_dir);
     let mut exported = Vec::new();
+    let mut remaining = file_budget.saturating_sub(1);
     for entry in entries {
         let entry = entry?;
         let Some(mint_id) = mint_id_from_sidecar_name(&entry.file_name())? else {
@@ -683,8 +789,9 @@ pub(crate) fn export_creator_recovery_wraps_for_principal(
         .map_err(|_| {
             anyhow::anyhow!("Runtime custody creator recovery sidecar is not recoverable")
         })?;
-        check_creator_recovery_wrap_count(exported.len() + 1)?;
-        exported.push(creator_recovery_bundle_entry(mint_id, &bytes));
+        let entry = creator_recovery_bundle_entry(mint_id, &bytes);
+        charge_creator_recovery_entry(&mut remaining, &entry)?;
+        exported.push(entry);
     }
     exported.sort_by(|left, right| left["mint_id"].as_str().cmp(&right["mint_id"].as_str()));
     Ok(exported)
@@ -734,9 +841,19 @@ mod tests {
     }
 
     #[test]
-    fn creator_recovery_wrap_count_accepts_the_last_entry_and_rejects_the_next() {
-        assert!(check_creator_recovery_wrap_count(4_096).is_ok());
-        assert!(check_creator_recovery_wrap_count(4_097).is_err());
+    fn creator_recovery_entries_charge_the_exact_compact_array_bytes() {
+        let entry = creator_recovery_bundle_entry(Digest32::new([1; 32]), b"encrypted wrap");
+        let array_bytes = serde_json::to_vec(&[&entry, &entry]).unwrap().len();
+        let mut exact = array_bytes - 1;
+        charge_creator_recovery_entry(&mut exact, &entry).unwrap();
+        charge_creator_recovery_entry(&mut exact, &entry).unwrap();
+        assert_eq!(exact, 0);
+
+        let mut short = array_bytes - 2;
+        charge_creator_recovery_entry(&mut short, &entry).unwrap();
+        let before = short;
+        assert!(charge_creator_recovery_entry(&mut short, &entry).is_err());
+        assert_eq!(short, before);
     }
 
     #[test]

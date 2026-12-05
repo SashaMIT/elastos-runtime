@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import vm from "node:vm";
+import { LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, MAX_RECOVERY_KIT_FILE_BYTES, readRecoveryKitFile, recoveryKitKind, RECOVERY_KIT_SIZE_MESSAGE } from "../capsules/home/browser/recovery-kit-file.js";
 
 const source = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
 const controller = source.slice(
@@ -16,6 +18,7 @@ const recoveryImport = source.slice(
 function render(status) {
   const shown = {};
   const context = vm.createContext({
+    recoverySaveLocalButton: {},
     recoveryProfileStatus: "ready",
     recoveryProfileRequired: false,
     readText: value => typeof value === "string" ? value.trim() : "",
@@ -24,11 +27,17 @@ function render(status) {
     setRecoveryButton: (label, disabled) => { shown.button = label; shown.disabled = disabled; },
   });
   vm.runInContext(`${controller}\nsetRecoveryStatus(${JSON.stringify(status)});`, context);
+  shown.localExportVisible = context.recoverySaveLocalButton.hidden === false;
   return shown;
 }
 
 const ready = { recovery_configured: true, recovery_download_available: true, protection_configured: true, required_actions: [] };
 const checked = "No unencrypted file was found in your protected Home folders, and each file there is labelled for this Home's current key. Each file's contents are checked when you open it.";
+
+test("System offers a local archive save only when Runtime enables it", () => {
+  assert.equal(render(ready).localExportVisible, false);
+  assert.equal(render({ ...ready, local_archive_export_available: true }).localExportVisible, true);
+});
 
 test("an encrypted root states what start checked, and nothing more", () => {
   const shown = render({ ...ready, root_encrypted: true });
@@ -87,6 +96,69 @@ test("a Home whose Profile needs backup still sees files needing attention", () 
   assert.equal(shown.note, `Save a new kit that includes your Profile. 1 file(s) in your protected Home folders need attention: ${action}`);
   assert.equal(shown.button, "Save complete Recovery Kit");
   assert.equal(render({ ...ready, required_actions: ["download_recovery_kit_with_profile"] }).note, "Save a new kit that includes your Profile.");
+});
+
+test("System Security reads both kit formats and keeps the password on the package request", async () => {
+  const status = { principal_id: "person:owner", localhost_root: "localhost://owner" };
+  const password = "fixture pass ".repeat(100).trim();
+  const requests = [];
+  const notes = [];
+  let statusReads = 0;
+  const picker = { files: [], value: "" };
+  const context = vm.createContext({
+    hasShellAccess: () => true,
+    clearRecoveryPending() {},
+    showRecoveryStatus() {},
+    showRecoveryNote: message => notes.push(message),
+    shellHeaders: () => ({}),
+    fetchJson: async () => { statusReads++; return status; },
+    LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, readRecoveryKitFile, recoveryKitKind,
+    readText: value => typeof value === "string" ? value.trim() : "",
+    recoveryDownloadPassword: () => password,
+    pendingRecoveryImport: null,
+    recoveryImportInput: picker,
+    submitRecoveryImport: async body => { requests.push(structuredClone(body)); },
+    recoveryImportIsComplete: () => true,
+  });
+  const handler = source.slice(source.indexOf("async function onRecoveryImport("), source.indexOf("async function onRecoveryAttach("));
+  const plan = source.slice(source.indexOf("function recoveryImportPlan("), source.indexOf("async function exportFullRecoveryBundle("));
+  const request = source.slice(source.indexOf("function fullRecoveryImportRequest("), source.indexOf("function recoveryImportSuccessMessage("));
+  vm.runInContext(handler + plan + request, context);
+  picker.files = [new Blob(["{"])];
+  await context.onRecoveryImport({ target: picker });
+  assert.equal(notes.at(-1), "Choose a valid full Recovery Kit JSON file.");
+  const block = new Blob([" ".repeat(1024 * 1024)]);
+  picker.files = [new Blob(['{"value":"', ...Array(MAX_RECOVERY_KIT_FILE_BYTES / block.size).fill(block), '"}'])];
+  await context.onRecoveryImport({ target: picker });
+  assert.equal(notes.at(-1), RECOVERY_KIT_SIZE_MESSAGE);
+  assert.equal(statusReads, 0);
+  assert.equal(requests.length, 0);
+  for (const [field, schema] of [
+    ["bundle", "elastos.full-recovery-bundle/v1"],
+    ["package", "elastos.full-recovery-bundle.package/v1"],
+  ]) {
+    const kit = { schema, ...status, bundle_id: "fixture" };
+    picker.files = [new Blob([" ".repeat(1024 * 1024), JSON.stringify(kit, null, 2)])];
+    await context.onRecoveryImport({ target: picker });
+    assert.deepEqual(requests.at(-1)[field], kit);
+    assert.equal(requests.at(-1).password, field === "package" ? password : undefined);
+  }
+  assert.equal(requests.length, 2);
+  for (const kind of ["bundle", "package"]) {
+    const ref = { schema: LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, has_profile: false, kind, ...status, bytes: 64_000_000,
+      sha256: "a".repeat(64), capability: "c".repeat(64), filename: "a".repeat(64) + ".json" };
+    picker.files = [new Blob([JSON.stringify(ref)])];
+    await context.onRecoveryImport({ target: picker });
+    assert.deepEqual(requests.at(-1)[kind], ref);
+    assert.equal(Object.hasOwn(requests.at(-1), "require_profile"), false);
+    assert.equal(requests.at(-1).password, kind === "package" ? password : undefined);
+  }
+  assert.equal(requests.length, 4);
+  context.recoveryDownloadPassword = () => "";
+  context.recoveryPasswordInput = { focus() {} };
+  await context.onRecoveryImport({ target: picker });
+  assert.match(notes.at(-1), /Enter the Recovery Kit password/);
+  assert.equal(requests.length, 4);
 });
 
 test("full Recovery Kit import sends a fresh passkey approval bound to the exact request", async () => {
@@ -170,6 +242,14 @@ test("full Recovery Kit import sends a fresh passkey approval bound to the exact
   assert.match(approvals[0].request.request_sha256, /^sha256:[0-9a-f]{64}$/);
   assert(JSON.stringify(approvals[0]).length < 1024, "large encrypted kits use a compact approval intent");
   assert.equal(JSON.parse(posts[0].body).package.ciphertext.length, 128 * 1024);
+
+  const ref = { schema: LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, has_profile: false, kind: "bundle", bytes: 50_000_000,
+    principal_id: request.principal_id, localhost_root: request.localhost_root, sha256: "a".repeat(64), capability: "c".repeat(64), filename: "a".repeat(64) + ".json" };
+  await context.submitRecoveryImport({ ...request, bundle: ref });
+  const body = posts.at(-1).body;
+  assert.deepEqual(JSON.parse(body).bundle, ref);
+  assert.equal(approvals.at(-1).request.request_sha256, "sha256:" + createHash("sha256").update(body).digest("hex"));
+  assert(!JSON.stringify(approvals.at(-1)).includes(ref.capability));
 });
 
 test("recovery download restores status after a non-cancel failure", () => {

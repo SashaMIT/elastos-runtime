@@ -369,6 +369,10 @@ enum Commands {
     #[command(subcommand)]
     Custody(elastos_server::custody_cmd::CustodyCommand),
 
+    /// Stage a large Recovery Kit for Home or System, or enable local archive export.
+    #[command(subcommand)]
+    RecoveryKit(elastos_server::recovery_kit_transfer::Command),
+
     /// Show and manage the local DID-backed profile
     #[command(subcommand)]
     Identity(IdentityCommand),
@@ -1510,6 +1514,10 @@ async fn run() -> anyhow::Result<()> {
 
         Commands::Config(cmd) => {
             config_cmd::run_config(cmd)?;
+        }
+
+        Commands::RecoveryKit(cmd) => {
+            elastos_server::recovery_kit_transfer::run(cmd, &data_dir)?;
         }
 
         Commands::CollaborationConfig(cmd) => {

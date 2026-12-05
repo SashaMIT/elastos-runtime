@@ -874,9 +874,20 @@ fn gateway_router_with_public_viewer(
             "/api/auth/recovery/full-export",
             post(super::auth_gateway::full_recovery_bundle_export),
         )
-        .route(
-            "/api/auth/recovery/full-import",
-            post(super::auth_gateway::full_recovery_bundle_import),
+        .merge(
+            Router::new()
+                .route(
+                    "/api/auth/recovery/full-import",
+                    post(super::auth_gateway::full_recovery_bundle_import_upload),
+                )
+                .route(
+                    "/api/auth/owner-recovery/complete",
+                    post(super::auth_gateway::owner_recovery_complete_upload),
+                )
+                .layer(DefaultBodyLimit::max(
+                    super::auth_gateway::MAX_RECOVERY_KIT_REQUEST_BYTES,
+                ))
+                .layer(Extension(Arc::new(tokio::sync::Semaphore::new(2)))),
         )
         .route(
             "/api/auth/passkeys/:proof_binding_id/revoke",
@@ -911,10 +922,6 @@ fn gateway_router_with_public_viewer(
         .route(
             "/api/auth/owner-recovery/begin",
             post(super::auth_gateway::owner_recovery_begin),
-        )
-        .route(
-            "/api/auth/owner-recovery/complete",
-            post(super::auth_gateway::owner_recovery_complete),
         )
         .route(
             "/api/auth/passkey/authenticate/begin",
