@@ -17,11 +17,21 @@ pub(crate) mod tests;
 mod unfinished_mint;
 
 pub(crate) use creator_finality_watcher::*;
+#[cfg(test)]
+pub(crate) use creator_recovery_escrow::{
+    creator_recovery_space_for_test, prepare_creator_recovery_wraps_from_bundle,
+    restore_prepared_creator_recovery_wraps,
+};
 #[allow(
     unused_imports,
     reason = "the Full Recovery Bundle owner consumes this export when its owned file is in scope"
 )]
-pub(crate) use creator_recovery_escrow::export_creator_recovery_wraps_for_principal;
+pub(crate) use creator_recovery_escrow::{
+    export_creator_recovery_wraps_with_budget, load_creator_recovery_wrap,
+    preflight_creator_recovery_wraps, prepare_creator_recovery_wraps_with_budget,
+    reserve_prepared_creator_recovery_wraps, CreatorRecoveryWrapReservation,
+    PreparedCreatorRecoveryWraps,
+};
 pub(crate) use unfinished_mint::*;
 
 use std::collections::{BTreeMap, HashMap};
@@ -695,7 +705,7 @@ pub(crate) fn load_runtime_custody_mint_pool(
         };
     if let Some((request_id, Some(intent))) = &attempt {
         return match recorded_runtime_mint_pool(data_dir, *request_id)? {
-            Some(descriptor) => used_pool(descriptor, Some(intent.custody_epoch())),
+            Some((descriptor, _)) => used_pool(descriptor, Some(intent.custody_epoch())),
             None => Ok(RuntimeCustodyMintPool {
                 composition: load_mint_composition_for_intent(
                     data_dir,
@@ -780,36 +790,118 @@ fn record_runtime_pool_mint(
     data_dir: &Path,
     draft: &RuntimeMintDraft,
     descriptor: &SignedPoolDescriptorAnyV1,
+    rights_policy: &RightsPolicyBodyV1,
     device_key: &elastos_runtime::signature::SigningKey,
-) -> anyhow::Result<()> {
-    if runtime_pool_mint_record(data_dir, draft.mint_id())?.is_some() {
-        return Ok(());
-    }
-    let issuer = RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes())
-        .map_err(|_| anyhow::anyhow!("local Runtime device signing key is invalid"))?;
-    let sign_key = device_key.clone();
-    let mint_share = elastos_protected_content_runtime::sign_pool_mint_share(
-        descriptor,
+    local_request_id: Option<Digest32>,
+) -> anyhow::Result<elastos_protected_content_contracts::SignedPoolMintShareAnyV1> {
+    use elastos_protected_content_contracts::{
+        PoolMintShareStatementV1, SignedPoolMintShareAnyV1, SignedPoolMintShareV1,
+    };
+    let issuer = RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes())?;
+    anyhow::ensure!(
+        rights_policy.policy_identity()? == *draft.policy(),
+        "pool mint rights policy changed"
+    );
+    let root = runtime_pool_mints_dir(data_dir);
+    crate::protected_content_config::ensure_owner_only_dir(&root, "runtime pool mints")?;
+    let _lock = ExclusiveFileLock::acquire(&root.join("share.lock"))?;
+    let attempt = local_request_id
+        .map(|id| {
+            let (recorded, schema) = recorded_runtime_mint_pool(data_dir, id)?
+                .ok_or_else(|| anyhow::anyhow!("missing recorded pool for custody provisioning"))?;
+            anyhow::ensure!(&recorded == descriptor, "mint pool descriptor changed");
+            Ok::<_, anyhow::Error>(schema)
+        })
+        .transpose()?;
+    let existing = runtime_pool_mint_record(data_dir, draft.mint_id())?;
+    let share: SignedPoolMintShareAnyV1 = if let Some(record) = &existing {
+        decode_canonical_contract_base64(
+            &record.mint_share_base64,
+            MAX_RUNTIME_POOL_MINT_FILE_BYTES,
+            "pool mint share",
+        )?
+    } else {
+        let legacy = attempt.as_deref() == Some(RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V1);
+        if local_request_id.is_some() {
+            match runtime_mint_journal(data_dir).load(draft.mint_id()) {
+                Ok(bound) => {
+                    anyhow::ensure!(bound.draft() == draft, "recorded custody mint differs");
+                    anyhow::ensure!(legacy, "custody mint lost its recorded signed share");
+                }
+                Err(elastos_protected_content_runtime::RuntimeMintJournalError::NotFound) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if legacy {
+            let (stored_key, _) =
+                crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing Home signer for legacy custody mint")
+                    })?;
+            anyhow::ensure!(
+                stored_key.verifying_key() == device_key.verifying_key(),
+                "legacy custody mint signer differs"
+            );
+            anyhow::ensure!(
+                descriptor
+                    .verify_for_release_continuity(crate::auth::now_ts())?
+                    .epoch_for(draft.key_envelope())
+                    .is_some(),
+                "legacy custody mint envelope does not match recorded pool"
+            );
+            // The released V1 writer signed these exact fields for each member before
+            // writing any local share file. Ed25519 reproduces those same bytes.
+            let statement = PoolMintShareStatementV1::new(
+                *descriptor.pool(),
+                issuer,
+                draft.key_envelope().clone(),
+                draft.content_access_id(),
+            )?;
+            let signature = device_key.sign(&statement.canonical_bytes()?);
+            SignedPoolMintShareV1::new(statement, signature.to_bytes().to_vec())?.into()
+        } else {
+            let key = device_key.clone();
+            elastos_protected_content_runtime::sign_pool_mint_share(
+                descriptor,
+                draft.key_envelope(),
+                draft.content_access_id(),
+                rights_policy.chain_id(),
+                *rights_policy.contract_address().as_bytes(),
+                issuer,
+                &move |bytes| key.sign(bytes).to_bytes(),
+            )?
+        }
+    };
+    anyhow::ensure!(
+        share.pool() == descriptor.pool() && share.minter_runtime_issuer() == issuer,
+        "recorded pool mint share does not match this Home and pool"
+    );
+    anyhow::ensure!(
+        attempt.as_deref() != Some(RUNTIME_POOL_MINT_ATTEMPT_SCHEMA_V2) || share.origin().is_some(),
+        "current pool mint attempt has a legacy share"
+    );
+    share.verify_for_item_on_origin(
         draft.key_envelope(),
         draft.content_access_id(),
-        issuer,
-        &move |bytes: &[u8]| sign_key.sign(bytes).to_bytes(),
-    )
-    .map_err(|_| anyhow::anyhow!("Runtime custody pool mint share is invalid"))?;
-    write_runtime_pool_mint_file(
-        data_dir,
-        &runtime_pool_mint_path(data_dir, draft.mint_id()),
-        &RuntimePoolMintRecordV2 {
-            schema: RUNTIME_POOL_MINT_SHARE_SCHEMA_V1.to_string(),
-            mint_share_base64: base64::engine::general_purpose::STANDARD
-                .encode(mint_share.canonical_bytes()?),
-        },
+        rights_policy.chain_id(),
+        *rights_policy.contract_address().as_bytes(),
     )?;
-    tracing::debug!(
-        mint_id = %hex::encode(draft.mint_id().as_bytes()),
-        "runtime custody publish: pool mint recorded"
-    );
-    Ok(())
+    if existing.is_none() {
+        write_runtime_pool_mint_file(
+            data_dir,
+            &runtime_pool_mint_path(data_dir, draft.mint_id()),
+            &RuntimePoolMintRecordV2 {
+                schema: RUNTIME_POOL_MINT_SHARE_SCHEMA_V1.to_string(),
+                mint_share_base64: base64::engine::general_purpose::STANDARD
+                    .encode(share.canonical_bytes()?),
+            },
+        )?;
+    }
+    // A previous rename may have succeeded before the directory sync reported
+    // an error. A retry also completes that durability step before dispatch.
+    #[cfg(unix)]
+    sync_runtime_storage_parent(&root)?;
+    Ok(share)
 }
 
 pub fn log_unresolved_runtime_releases(data_dir: &Path) {
@@ -1031,6 +1123,10 @@ async fn fetch_content_availability_receipt(
         )
         .await
         .map_err(|error| anyhow::anyhow!("protected content status is unavailable: {error}"))?;
+    protected_content_availability_receipt(&response)
+}
+
+fn protected_content_availability_receipt(response: &Value) -> anyhow::Result<Vec<u8>> {
     if response.get("status").and_then(Value::as_str) != Some("ok") {
         anyhow::bail!("protected content status is invalid");
     }
@@ -1517,10 +1613,8 @@ pub(crate) struct RuntimeCustodyLibraryPublishFacts {
     pub capsule_uri: Option<String>,
 }
 
-/// STAB-33: a pool node refused this mint's key share because its host is out
-/// of storage, or has no storage maximum set. Creator names the pool and the
-/// host-storage action instead of only "Runtime custody mint failed", and
-/// offers the same publish again once that host has room.
+/// A pool node declined the mint's key share. Only a storage refusal carries
+/// the pool identity and a host action.
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeCustodyMintPoolNodeRefused {
     code: &'static str,
@@ -1528,26 +1622,10 @@ pub(crate) struct RuntimeCustodyMintPoolNodeRefused {
 }
 
 impl RuntimeCustodyMintPoolNodeRefused {
-    /// The host-storage refusal the pool's nodes reported, if any.
-    fn reported(
-        diagnostics: &RuntimeCustodyCallDiagnostics,
-        pool_did: Option<String>,
-    ) -> Option<Self> {
-        let recorded = diagnostics.recorded();
-        [
-            crate::host_trust::HOST_STORAGE_FULL,
-            crate::host_trust::HOST_STORAGE_MAX_UNSET,
-        ]
-        .into_iter()
-        .find(|code| {
-            recorded
-                .iter()
-                .any(|line| line.split(": ").any(|part| part.trim() == *code))
-        })
-        .map(|code| Self { code, pool_did })
-    }
-
     pub(crate) fn as_json(&self) -> Value {
+        if self.code == "provisioning_refused" {
+            return json!({ "code": self.code });
+        }
         json!({
             "code": self.code,
             "pool_did": self.pool_did,
@@ -1558,6 +1636,10 @@ impl RuntimeCustodyMintPoolNodeRefused {
 
 impl std::fmt::Display for RuntimeCustodyMintPoolNodeRefused {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.code == "provisioning_refused" {
+            return formatter
+                .write_str("A hosting pool node declined the key share for this file.");
+        }
         let why = if self.code == crate::host_trust::HOST_STORAGE_FULL {
             "its host storage is full"
         } else {
@@ -1572,14 +1654,13 @@ impl std::fmt::Display for RuntimeCustodyMintPoolNodeRefused {
 
 impl std::error::Error for RuntimeCustodyMintPoolNodeRefused {}
 
-/// The error an aborted custody fan-out answers with: typed when a pool node
-/// refused for its host storage (STAB-33), else the plain failure.
+/// Project a known share refusal into the public mint error.
 pub(crate) fn runtime_custody_mint_failed(
     diagnostics: &RuntimeCustodyCallDiagnostics,
     pool_did: Option<String>,
 ) -> anyhow::Error {
-    match RuntimeCustodyMintPoolNodeRefused::reported(diagnostics, pool_did) {
-        Some(refused) => anyhow::Error::new(refused),
+    match diagnostics.mint_share_refusal() {
+        Some(code) => anyhow::Error::new(RuntimeCustodyMintPoolNodeRefused { code, pool_did }),
         None => anyhow::anyhow!("Runtime custody mint failed"),
     }
 }
@@ -1656,12 +1737,27 @@ async fn finish_runtime_custody_remote_mint<
         "remote seal request belongs to a different minter"
     );
     let request_id = intent.request_id();
-    let finish = |record: PersistedRuntimeMint| {
-        record_runtime_pool_mint(data_dir, record.draft(), remote.descriptor(), &device_key)?;
-        Ok(record)
-    };
     if let Some(record) = journal.load_adopted_remote_mint(request_id)? {
-        return finish(record);
+        let policy = resolve_runtime_rights_policy(
+            &registry,
+            record.draft().encrypted_content(),
+            record.draft().content_access_id(),
+            RightsActionV1::View,
+        )
+        .await?;
+        anyhow::ensure!(
+            policy.identity() == record.draft().policy(),
+            "remote mint rights policy changed"
+        );
+        record_runtime_pool_mint(
+            data_dir,
+            record.draft(),
+            remote.descriptor(),
+            policy.body(),
+            &device_key,
+            None,
+        )?;
+        return Ok(record);
     }
     let source = source()?;
     let transport = PoolRemoteSealTransport(
@@ -1717,7 +1813,15 @@ async fn finish_runtime_custody_remote_mint<
         intent.nodes().to_vec(),
     )?;
     let record = journal.persist_remote_mint(request_id, &draft, &requirement, availability)?;
-    finish(record)
+    record_runtime_pool_mint(
+        data_dir,
+        record.draft(),
+        remote.descriptor(),
+        policy.body(),
+        &device_key,
+        None,
+    )?;
+    Ok(record)
 }
 
 fn runtime_custody_library_publish_facts(

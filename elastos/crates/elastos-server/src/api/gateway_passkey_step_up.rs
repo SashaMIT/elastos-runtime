@@ -38,6 +38,8 @@ const PASSKEY_STEP_UP_MAX_TOKEN_BYTES: usize = 32 * 1024;
 const PASSKEY_STEP_UP_STAGING_PREFIX: &str = ".passkey-step-up-stage-";
 const PASSKEY_STEP_UP_STAGING_SUFFIX: &str = ".tmp";
 const PASSKEY_STEP_UP_ACTORS: &[&str] = &[
+    CREATOR_CAPSULE_ID,
+    MARKETPLACE_CAPSULE_ID,
     CUSTODY_CAPSULE_ID,
     HOME_CAPSULE_ID,
     INBOX_CAPSULE_ID,
@@ -237,6 +239,17 @@ async fn passkey_step_up_begin_inner(
     )?;
     require_hosted_step_up_launch(&host_context, &launch)?;
     let operation = validate_step_up_operation(&input.operation)?;
+    if matches!(
+        launch.launch_context.executable_actor.as_str(),
+        CREATOR_CAPSULE_ID | MARKETPLACE_CAPSULE_ID
+    ) {
+        anyhow::ensure!(
+            operation == gateway_marketplace::DEFAULT_POOL_CONNECT_OPERATION
+                && input.request
+                    == serde_json::json!({ "schema": gateway_marketplace::DEFAULT_POOL_CONNECT_SCHEMA }),
+            "this Home-hosted app may only approve connecting its default custody pool"
+        );
+    }
     let request = if matches!(
         operation.as_str(),
         gateway_browser_internet::GRANT_OPERATION | gateway_browser_internet::REVOKE_OPERATION
@@ -1831,32 +1844,39 @@ mod tests {
     }
 
     /// A4 (R3): the admin's passkey for public metadata sharing is asked from
-    /// Inbox, over the request the server built. The Creator is no longer a
-    /// step-up actor, so its launch cannot begin one. The name is kept from
-    /// the Creator flow it replaces.
+    /// Inbox, over the request the server built. Commerce launches may only
+    /// approve connecting the default custody pool.
     #[tokio::test]
-    async fn public_ipfs_enable_step_up_begins_for_the_creator() {
+    async fn public_ipfs_enable_step_up_belongs_to_inbox() {
         let fixture = fixture();
-        let creator_token = issue_home_projection_launch_token_with_context(
-            fixture.data_dir.path(),
-            CREATOR_CAPSULE_ID,
-            CREATOR_CAPSULE_ID,
-            &fixture.context,
-        )
-        .unwrap();
-        let refused = passkey_step_up_begin_inner(
-            &fixture.state,
-            &fixture.host_headers,
-            PasskeyStepUpBeginRequest {
-                schema: PASSKEY_STEP_UP_BEGIN_REQUEST_SCHEMA.to_string(),
-                app_token: creator_token,
-                approving_passkey_id: None,
-                operation: crate::public_metadata_consent::ENABLE_OPERATION.to_string(),
-                request: crate::public_metadata_consent::enable_step_up_request(),
-            },
-        )
-        .await;
-        assert!(refused.is_err(), "the Creator is not a step-up actor");
+        for actor in [CREATOR_CAPSULE_ID, MARKETPLACE_CAPSULE_ID] {
+            let commerce_token = issue_home_projection_launch_token_with_context(
+                fixture.data_dir.path(),
+                actor,
+                actor,
+                &fixture.context,
+            )
+            .unwrap();
+            let refused = passkey_step_up_begin_inner(
+                &fixture.state,
+                &fixture.host_headers,
+                PasskeyStepUpBeginRequest {
+                    schema: PASSKEY_STEP_UP_BEGIN_REQUEST_SCHEMA.to_string(),
+                    app_token: commerce_token,
+                    approving_passkey_id: None,
+                    operation: crate::public_metadata_consent::ENABLE_OPERATION.to_string(),
+                    request: crate::public_metadata_consent::enable_step_up_request(),
+                },
+            )
+            .await;
+            assert!(
+                refused
+                    .unwrap_err()
+                    .to_string()
+                    .contains("only approve connecting"),
+                "{actor}"
+            );
+        }
 
         let inbox_token = issue_home_projection_launch_token_with_context(
             fixture.data_dir.path(),

@@ -2672,10 +2672,12 @@ async fn transient_read_refusals_move_to_the_backup_without_reopening() {
         let backup = *order.iter().find(|seed| **seed != failed).unwrap();
         servers.refuse_reads(failed, PoolTransportError::Refused(refusal.into()));
 
-        for _ in 0..2 {
-            read_pool_viewer(&handle(), part, &servers, &keys, NOW + 1)
+        // Chunk 2 uses the same stripe and requires a fresh server read.
+        for part in [part, ViewerPartIndexV1::ObjectChunk(2)] {
+            let clear = read_pool_viewer(&handle(), part, &servers, &keys, NOW + 1)
                 .await
                 .unwrap();
+            assert_eq!(clear.as_slice(), clear_part(part).as_slice());
         }
         assert_eq!(
             servers.read_seeds(),

@@ -393,12 +393,13 @@ fn no_existing_cap_changed() {
 mod provision {
     use elastos_protected_content_contracts::test_fixtures::{
         pool_bundle, pool_descriptor_signed_by, pool_did, pool_mint_share,
-        pool_provisioning_record, runtime_custody_provisioning, runtime_issuer,
+        pool_provisioning_record, runtime_custody_provisioning, runtime_issuer, signing_key,
         POOL_AUTHORITY_SEED,
     };
     use elastos_protected_content_contracts::{
         ContentAccessIdV1, CustodyNodeProvisioningRecordV1, Digest32, EncryptedContentIdentityV1,
-        SignedPoolDescriptorAnyV1, SignedPoolMintShareV1, SignedRuntimeCustodyProvisioningV1,
+        PoolMintShareStatementV2, SignedPoolDescriptorAnyV1, SignedPoolMintShareAnyV1,
+        SignedPoolMintShareV1, SignedPoolMintShareV2, SignedRuntimeCustodyProvisioningV1,
     };
 
     use super::*;
@@ -409,7 +410,7 @@ mod provision {
     struct Parts {
         record: CustodyNodeProvisioningRecordV1,
         statement: SignedRuntimeCustodyProvisioningV1,
-        mint_share: SignedPoolMintShareV1,
+        mint_share: SignedPoolMintShareAnyV1,
         descriptor: SignedPoolDescriptorAnyV1,
     }
 
@@ -427,7 +428,7 @@ mod provision {
         Parts {
             record,
             statement,
-            mint_share,
+            mint_share: mint_share.into(),
             descriptor: pool_descriptor_signed_by(&bundle, 1, NOW, POOL_AUTHORITY_SEED).into(),
         }
     }
@@ -466,10 +467,7 @@ mod provision {
         );
         let provision = validated.provision_pool_node_share().unwrap();
         assert_eq!(
-            provision
-                .signed_pool_mint_share()
-                .statement()
-                .minter_runtime_issuer(),
+            provision.signed_pool_mint_share().minter_runtime_issuer(),
             runtime_issuer(MINTER)
         );
         let response = PoolCustodyResponseV1::new_pool_provisioned(&validated).unwrap();
@@ -490,6 +488,37 @@ mod provision {
     }
 
     #[test]
+    fn provision_pool_node_share_accepts_v2_mint_share() {
+        use ed25519_dalek::Signer as _;
+
+        let mut parts = parts(MINTER, MINTER);
+        let statement = PoolMintShareStatementV2::new(
+            pool_did(),
+            runtime_issuer(MINTER),
+            parts.record.key_envelope_identity().clone(),
+            ContentAccessIdV1::new([0x41; 16]).unwrap(),
+            8453,
+            [0x11; 20],
+        )
+        .unwrap();
+        let signature = signing_key(MINTER)
+            .sign(&statement.canonical_bytes().unwrap())
+            .to_bytes();
+        parts.mint_share = SignedPoolMintShareV2::new(statement, signature.to_vec())
+            .unwrap()
+            .into();
+        let validated = validate(&request(&parts), 1).unwrap();
+        assert_eq!(
+            validated
+                .provision_pool_node_share()
+                .unwrap()
+                .signed_pool_mint_share()
+                .origin(),
+            Some((8453, [0x11; 20]))
+        );
+    }
+
+    #[test]
     fn guard_share_with_a_wrong_minter_signature_does_not_validate() {
         let mut parts = parts(MINTER, MINTER);
         let forged = pool_mint_share(
@@ -498,11 +527,15 @@ mod provision {
             ContentAccessIdV1::new([0x41; 16]).unwrap(),
             OTHER_HOME,
         );
+        let SignedPoolMintShareAnyV1::V1(share) = &parts.mint_share else {
+            unreachable!()
+        };
         parts.mint_share = SignedPoolMintShareV1::new(
-            parts.mint_share.statement().clone(),
+            share.statement().clone(),
             forged.runtime_signature().to_vec(),
         )
-        .unwrap();
+        .unwrap()
+        .into();
         assert!(validate(&request(&parts), 1).is_err());
     }
 
@@ -531,7 +564,8 @@ mod provision {
             other_record.key_envelope_identity(),
             ContentAccessIdV1::new([0x41; 16]).unwrap(),
             MINTER,
-        );
+        )
+        .into();
         assert!(PoolCustodyRequestV1::new_provision_pool_node_share(
             &parts.record,
             &parts.statement,

@@ -70,7 +70,7 @@ async fn audit_j1_f6_a_lost_pool_reply_is_retried_exactly_before_the_mint_aborts
             RuntimeMintSelectedNode::new(binding(3), &node3),
         ],
     )
-    .with_pool_provisioning(pool_provisioning(draft.content_access_id()));
+    .with_pool_provisioning(pool_provisioning(&draft));
 
     let outcome = coordinator
         .provision(&draft, &envelope, NOW + 10)

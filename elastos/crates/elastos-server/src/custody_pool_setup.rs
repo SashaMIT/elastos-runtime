@@ -212,7 +212,7 @@ fn verified_kubo(data_dir: &Path) -> (bool, Option<String>) {
     if !path.is_file() {
         return (false, None);
     }
-    match crate::binaries::verify_component_binary_with_data_dir(data_dir, "kubo", &path) {
+    match crate::setup::verify_installed_component(data_dir, "kubo", &path) {
         Ok(()) => (true, None),
         Err(error) => (false, Some(format!("{error:#}"))),
     }
@@ -2215,13 +2215,15 @@ pub(crate) enum ServedPoolStatus {
     NeedsRestart,
     /// Less than seven days of the consented pool are left (lead 17:55).
     ConsentEnding,
+    /// The consented pool term has ended.
+    ConsentEnded,
 }
 
 /// Below this many seconds of the pool's term, its status is `consent_ending`.
 pub(crate) const CONSENT_ENDING_SECS: u64 = 7 * SECONDS_PER_DAY;
 
 /// Every served pool, for Hosting. `name_of` gives an owner DID's People
-/// name. A root not loaded comes first: it is the one to act on.
+/// name. An ended term takes precedence over the provider's restart state.
 pub(crate) async fn served_pool_items(
     data_dir: &Path,
     registry: Option<&Arc<ProviderRegistry>>,
@@ -2262,15 +2264,15 @@ pub(crate) async fn served_pool_items(
     Ok(items)
 }
 
-/// A served pool's status: a root not loaded needs a restart; an approved
-/// pool its owner has not confirmed waits; under seven days left, the
-/// consent is ending.
+/// A finished term has ended. For a current term, a root on disk needs a
+/// restart until loaded. An unconfirmed pool waits for its owner.
 pub(crate) fn served_pool_status(
     loaded: bool,
     term_end: Option<u64>,
     now: u64,
 ) -> ServedPoolStatus {
     match term_end {
+        Some(end) if end <= now => ServedPoolStatus::ConsentEnded,
         _ if !loaded => ServedPoolStatus::NeedsRestart,
         None => ServedPoolStatus::WaitingForPool,
         Some(end) if end.saturating_sub(now) < CONSENT_ENDING_SECS => {
@@ -2826,7 +2828,7 @@ fn rule_results(members: &[SlotMember]) -> Vec<CheckResult> {
 
     let same_run_by = sharing(members, |member| Some(member.run_by()));
     let shared_run_by = same_run_by.first().map(|member| member.run_by());
-    results.push(named_failure(
+    results.push(named_advice(
         "run_by",
         &same_run_by,
         |member| member.descriptor.failure_domain.clone(),
@@ -2839,7 +2841,7 @@ fn rule_results(members: &[SlotMember]) -> Vec<CheckResult> {
     let shared_location = same_location
         .first()
         .map(|member| member.descriptor.failure_domain.clone());
-    results.push(named_failure(
+    results.push(named_advice(
         "location",
         &same_location,
         SlotMember::run_by,
@@ -2939,6 +2941,25 @@ fn named_failure(
         result: outcome(breaking.is_empty()),
         names: breaking.iter().map(|member| name(member)).collect(),
         detail: if breaking.is_empty() { None } else { detail },
+    }
+}
+
+/// Passes when nobody shares the label, else advises without blocking setup.
+fn named_advice(
+    id: &'static str,
+    sharing: &[&SlotMember],
+    name: impl Fn(&SlotMember) -> String,
+    detail: Option<String>,
+) -> CheckResult {
+    CheckResult {
+        id,
+        result: if sharing.is_empty() {
+            CheckOutcome::Pass
+        } else {
+            CheckOutcome::Advice
+        },
+        names: sharing.iter().map(|member| name(member)).collect(),
+        detail: if sharing.is_empty() { None } else { detail },
     }
 }
 
@@ -3343,7 +3364,7 @@ pub(crate) mod tests {
         assert_eq!(ids(&results), RULE_IDS);
 
         let location = result(&results, "location");
-        assert_eq!(location.result, CheckOutcome::Fail);
+        assert_eq!(location.result, CheckOutcome::Advice);
         assert_eq!(location.names, ["Alice", "Bob"]);
         assert_eq!(location.detail.as_deref(), Some("Lisbon"));
 
@@ -3376,7 +3397,7 @@ pub(crate) mod tests {
         assert_eq!(members.result, CheckOutcome::Fail);
         assert_eq!(members.names.len(), 2);
         let run_by = result(&results, "run_by");
-        assert_eq!(run_by.result, CheckOutcome::Fail);
+        assert_eq!(run_by.result, CheckOutcome::Advice);
         assert_eq!(run_by.names, ["Lisbon", "Oslo"]);
         assert_eq!(run_by.detail.as_deref(), Some("Alice"));
         let copies = result(&results, "copies");
@@ -3586,24 +3607,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn install_refuses_failed_checks_and_writes_nothing() {
+    async fn install_allows_shared_advisory_labels_and_preserves_them() {
         let dir = safe_ancestor_tempdir();
         let data_dir = data_dir(&dir);
         let cards = [
-            remote(&labelled_card("Alice", "Lisbon", STORAGE)),
-            remote(&labelled_card("Bob", "Lisbon", STORAGE)),
-            remote(&labelled_card("Carol", "Kyiv", STORAGE)),
+            remote(&labelled_card("Anders", "Panama", STORAGE)),
+            remote(&labelled_card("Anders", "Panama", STORAGE)),
+            remote(&labelled_card("Anders", "Panama", STORAGE)),
         ];
         let error = install(&data_dir, &cards, 365).await.unwrap_err();
         assert_eq!(refusal(&error).code(), "no_signing_key");
 
         create_signing_key(&data_dir).unwrap();
-        let error = install(&data_dir, &cards, 365).await.unwrap_err();
-        let refused = refusal(&error);
-        assert_eq!(refused.code(), "checks_failed");
-        assert_eq!(refused.detail(), Some("location"));
-        assert!(!runtime_custody_composition_config_path(&data_dir).exists());
-        assert!(!crate::operator_control::operator_control_path(&data_dir).exists());
+        install(&data_dir, &cards, 365).await.unwrap();
+        assert!(runtime_custody_composition_config_path(&data_dir).exists());
+        let record = load_members_record(&data_dir).unwrap().unwrap();
+        assert!(record
+            .members
+            .iter()
+            .all(|member| member.run_by == "Anders" && member.location == "Panama"));
     }
 
     #[tokio::test]
@@ -5676,6 +5698,18 @@ pub(crate) mod tests {
             ServedPoolStatus::ConsentEnding
         );
         assert_eq!(
+            served_pool_status(true, Some(now), now),
+            ServedPoolStatus::ConsentEnded
+        );
+        assert_eq!(
+            served_pool_status(false, Some(now), now),
+            ServedPoolStatus::ConsentEnded
+        );
+        assert_eq!(
+            served_pool_status(true, Some(now - 1), now),
+            ServedPoolStatus::ConsentEnded
+        );
+        assert_eq!(
             serde_json::to_value(ServedPoolStatus::WaitingForPool).unwrap(),
             serde_json::json!("waiting_for_pool")
         );
@@ -5683,5 +5717,62 @@ pub(crate) mod tests {
             serde_json::to_value(ServedPoolStatus::ConsentEnding).unwrap(),
             serde_json::json!("consent_ending")
         );
+        assert_eq!(
+            serde_json::to_value(ServedPoolStatus::ConsentEnded).unwrap(),
+            serde_json::json!("consent_ended")
+        );
+    }
+
+    /// `verified_kubo` uses archive-aware verification when `extract_path` is set.
+    #[cfg(unix)]
+    #[test]
+    fn verified_kubo_checks_archive_extracted_kubo_without_plain_binary_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("home");
+        std::fs::create_dir_all(data_dir.join("bin")).unwrap();
+        let binary = data_dir.join("bin/kubo");
+        std::fs::write(&binary, b"extracted ipfs").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let platform = crate::setup::detect_platform();
+        let checksum = format!("sha256:{}", "a".repeat(64));
+        std::fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1",
+                "external": {"kubo": {
+                    "platforms": {platform: {
+                        "release_path": "kubo.tar.gz",
+                        "extract_path": "kubo/ipfs",
+                        "install_path": "bin/kubo",
+                        "checksum": checksum
+                    }}
+                }},
+                "capsules": {},
+                "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (ready, detail) = verified_kubo(&data_dir);
+        assert!(!ready);
+        let detail = detail.expect("archive kubo without receipts should fail");
+        assert!(
+            !detail.contains("not a signed binary"),
+            "must use archive-aware verification, got: {detail}"
+        );
+        assert!(
+            detail.contains("metadata") || detail.contains("receipt") || detail.contains("archive"),
+            "{detail}"
+        );
+        let report = local_preflight(&data_dir);
+        let storage = report
+            .checks
+            .iter()
+            .find(|check| check.id == "content_storage")
+            .expect("content_storage check");
+        assert!(!storage.passed);
+        assert!(storage.detail.as_ref().is_some_and(|line| !line.is_empty()));
     }
 }

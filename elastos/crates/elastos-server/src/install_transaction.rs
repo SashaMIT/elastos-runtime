@@ -1850,10 +1850,16 @@ fn sync_directory(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn disk_space(path: &Path) -> anyhow::Result<(u128, u128)> {
+pub(crate) fn disk_space(path: &Path) -> anyhow::Result<(u128, u128)> {
+    let (total, available, _) = disk_space_with_unit(path)?;
+    Ok((total, available))
+}
+
+/// Total bytes, available bytes and the allocation unit on this volume.
+pub(crate) fn disk_space_with_unit(path: &Path) -> anyhow::Result<(u128, u128, u128)> {
     #[cfg(test)]
-    if let Some(space) = tests::injected_disk_space(path) {
-        return Ok(space);
+    if let Some((total, available)) = tests::injected_disk_space(path) {
+        return Ok((total, available, 4096));
     }
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
@@ -1862,9 +1868,12 @@ fn disk_space(path: &Path) -> anyhow::Result<(u128, u128)> {
         return Err(std::io::Error::last_os_error().into());
     }
     let status = unsafe { status.assume_init() };
+    let unit = u128::from(status.f_frsize);
+    anyhow::ensure!(unit > 0, "filesystem allocation unit is unavailable");
     Ok((
-        u128::from(status.f_blocks) * u128::from(status.f_frsize),
-        u128::from(status.f_bavail) * u128::from(status.f_frsize),
+        u128::from(status.f_blocks) * unit,
+        u128::from(status.f_bavail) * unit,
+        unit,
     ))
 }
 

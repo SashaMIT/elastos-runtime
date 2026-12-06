@@ -343,6 +343,7 @@ fn pending_approvals_are_the_173_items() {
         method("custody.messages.enable"),
         method("custody.nodes.find"),
         method("custody.node_requests.send"),
+        method("custody.node_requests.dismiss"),
         message(MESSAGE_OFFER_QUERY),
         message(MESSAGE_OFFER),
         message(MESSAGE_NODE_REQUEST),

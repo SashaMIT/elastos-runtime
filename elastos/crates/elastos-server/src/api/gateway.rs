@@ -874,9 +874,20 @@ fn gateway_router_with_public_viewer(
             "/api/auth/recovery/full-export",
             post(super::auth_gateway::full_recovery_bundle_export),
         )
-        .route(
-            "/api/auth/recovery/full-import",
-            post(super::auth_gateway::full_recovery_bundle_import),
+        .merge(
+            Router::new()
+                .route(
+                    "/api/auth/recovery/full-import",
+                    post(super::auth_gateway::full_recovery_bundle_import_upload),
+                )
+                .route(
+                    "/api/auth/owner-recovery/complete",
+                    post(super::auth_gateway::owner_recovery_complete_upload),
+                )
+                .layer(DefaultBodyLimit::max(
+                    super::auth_gateway::MAX_RECOVERY_KIT_REQUEST_BYTES,
+                ))
+                .layer(Extension(Arc::new(tokio::sync::Semaphore::new(2)))),
         )
         .route(
             "/api/auth/passkeys/:proof_binding_id/revoke",
@@ -911,10 +922,6 @@ fn gateway_router_with_public_viewer(
         .route(
             "/api/auth/owner-recovery/begin",
             post(super::auth_gateway::owner_recovery_begin),
-        )
-        .route(
-            "/api/auth/owner-recovery/complete",
-            post(super::auth_gateway::owner_recovery_complete),
         )
         .route(
             "/api/auth/passkey/authenticate/begin",
@@ -1162,6 +1169,10 @@ fn gateway_router_with_public_viewer(
             post(gateway_walletconnect::admission),
         )
         .route("/api/creator/channels", get(creator_channels))
+        .route(
+            "/api/protected-content/default-pool/connect",
+            post(protected_content_default_pool_connect),
+        )
         .route("/api/wallet/qr", post(wallet_receive_qr))
         .route(
             "/api/apps/wallet/wallet/managed",
@@ -1561,6 +1572,7 @@ fn gateway_router_with_public_viewer(
             crate::custody_surface::ROUTE_PUBLIC_IPFS,
             get(creator_public_ipfs_read),
         )
+        .route("/api/apps/creator/recovery", get(creator_recovery_status))
         .route("/api/apps/chat-room/summary", get(chat_room_summary))
         .route(
             "/api/apps/chat-room/direct/conversations",

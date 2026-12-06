@@ -1603,5 +1603,66 @@ fn install_follows_the_nodes_latest_approval() {
     assert_eq!(refusal(&error), "term_changed");
 }
 
+#[test]
+fn dismiss_retires_superseded_terms_and_preserves_later_approvals() {
+    let dir = safe_ancestor_tempdir();
+    let data_dir = dir.path().join("owner");
+    owner_only_dir(&data_dir);
+    let card = labelled_card("Bob", "Oslo", STORAGE);
+    for days in [182, 365, 730, 90] {
+        plant_approved(&data_dir, &card, days);
+    }
+    // A second profile can point at the same node. The pool slot belongs to
+    // the receiving Home, as it does when a newer approval replaces a term.
+    let mut stored = load_records(&data_dir).unwrap();
+    stored[0].recipient_profile_did = "did:key:z6MkOldNodeProfile".to_owned();
+    stored[3].recipient_home = "did:key:z6MkOtherHome".to_owned();
+    stored[3].decided_at = stored[0].decided_at;
+    store_records(&data_dir, &stored).unwrap();
+    let records = node_requests_view(&data_dir, NOW + 70).unwrap();
+    let selected = records
+        .iter()
+        .find(|record| record.term_days == 365)
+        .unwrap();
+    dismiss_request(&data_dir, &selected.request_id, NOW + 80).unwrap();
+    for record in node_requests_view(&data_dir, NOW + 90).unwrap() {
+        if matches!(record.term_days, 730 | 90) {
+            assert_eq!(record.state, OwnerRequestState::Approved);
+            assert!(record.card.is_some());
+        } else {
+            assert_eq!(record.state, OwnerRequestState::Dismissed);
+            assert!(record.card.is_none());
+        }
+    }
+}
+
+#[test]
+fn dismiss_request_marks_approved_as_dismissed_persists_and_refuses_other_states() {
+    let dir = safe_ancestor_tempdir();
+    let data_dir = dir.path().join("owner");
+    owner_only_dir(&data_dir);
+    let card = labelled_card("Bob", "Oslo", STORAGE);
+    plant_approved(&data_dir, &card, 365);
+    let initial = node_requests_view(&data_dir, NOW + 70).unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].state, OwnerRequestState::Approved);
+    let request_id = initial[0].request_id.clone();
+
+    let dismissed = dismiss_request(&data_dir, &request_id, NOW + 80).unwrap();
+    assert_eq!(dismissed.state, OwnerRequestState::Dismissed);
+    assert!(dismissed.card.is_none());
+
+    let reloaded = node_requests_view(&data_dir, NOW + 90).unwrap();
+    assert_eq!(reloaded.len(), 1);
+    assert_eq!(reloaded[0].state, OwnerRequestState::Dismissed);
+    assert!(reloaded[0].card.is_none());
+
+    let again = dismiss_request(&data_dir, &request_id, NOW + 95).unwrap_err();
+    assert_eq!(refusal(&again), "bad_request");
+
+    let missing = dismiss_request(&data_dir, "missing", NOW + 95).unwrap_err();
+    assert_eq!(refusal(&missing), "bad_request");
+}
+
 // AUDIT-REPRO J5 (red tests, no fix).
 mod audit_j5_owner;

@@ -2307,8 +2307,11 @@ class UninstallTests(unittest.TestCase):
             self.assertEqual((requests, sandbox.runtime_calls()), ([], calls))
             self.assertIn("Stopping this installation's verified Runtime processes", result.stdout)
             self.assertNotIn("Recovery Kit", result.stdout + result.stderr)
-            # Binary, components, sources and the writer lock are gone; data is byte-identical.
-            self.assertEqual(self.files(sandbox), kept)
+            # Future writers use the same lock inode. The user data stays byte-identical.
+            lock = sandbox.binary.parent / ".elastos.install.lock"
+            lock_name = str(lock.relative_to(sandbox.home))
+            lock_inode = lock.stat().st_ino
+            self.assertEqual(self.files(sandbox), {**kept, lock_name: b""})
 
             sandbox.respond("binary", RUNTIME_STUB)
             result, _ = sandbox.run("--install-only")
@@ -2323,10 +2326,51 @@ class UninstallTests(unittest.TestCase):
             self.assertIn("A Recovery Kit restores only the keys saved in that file, and the Profile if the file has one", result.stdout + result.stderr)
             # Uninstall never edits the profile; it names the install's PATH line to delete.
             line = b'export PATH="$HOME/.local/bin:$PATH" # Added by the ElastOS installer\n'
-            self.assertEqual(self.files(sandbox), {".profile": line})
+            self.assertEqual(self.files(sandbox), {".profile": line, lock_name: b""})
+            self.assertEqual(lock.stat().st_ino, lock_inode)
             self.assertIn("To finish, delete this line from ~/.profile", result.stdout)
             self.assertFalse(sandbox.data.exists())
             self.assertFalse(sandbox.binary.exists())
+
+    def test_custom_binary_directory_in_release_tree_keeps_the_writer_inode(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            binary_dir = sandbox.data / "bin/custom"
+            binary_dir.mkdir()
+            sandbox.binary.rename(binary_dir / "elastos")
+            lock = binary_dir / ".elastos.install.lock"
+            lock.touch(mode=0o600)
+            identity = lock.stat().st_ino
+            result, _ = sandbox.run("--uninstall", "--remove-data", "--install-dir", str(binary_dir))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(lock.stat().st_ino, identity)
+            self.assertEqual([p for p in sandbox.data.rglob("*") if p.is_file()], [lock])
+
+    def test_uninstall_claims_the_writer_when_only_data_remains(self):
+        did, head, release = installable_fixture()
+        with InstallerSandbox(head, release, did) as sandbox:
+            self.installed(sandbox)
+            sandbox.binary.unlink()
+            sandbox.binary.parent.rmdir()
+            result, _ = sandbox.run("--uninstall")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((sandbox.binary.parent / ".elastos.install.lock").is_file())
+            self.assertFalse((sandbox.data / "libexec").exists())
+            self.assertEqual((sandbox.data / "identity/device.key").read_bytes(), self.DATA["identity/device.key"])
+
+    def test_uninstall_removes_sealed_engine_directories(self):
+        did, head, release = installable_fixture()
+        for options in [[], ["--remove-data"]]:
+            with self.subTest(options=options), InstallerSandbox(head, release, did) as sandbox:
+                self.installed(sandbox)
+                engine = sandbox.data / "libexec/llama.cpp/b1"
+                (engine / "llama-server").chmod(0o500)
+                engine.chmod(0o500)
+                result, _ = sandbox.run("--uninstall", *options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(engine.exists())
+                self.assertEqual((sandbox.data / "identity/device.key").exists(), not options)
 
     def test_remove_data_needs_uninstall_and_a_busy_or_interrupted_writer_removes_nothing(self):
         did, head, release = installable_fixture()
@@ -2722,10 +2766,62 @@ class NativeProcessTests(unittest.TestCase):
 
     def uninstall(self, remove_data):
         (self.data / "components.json").write_bytes(b"{}\n")
-        (self.data / "identity").mkdir()
+        (self.data / "identity").mkdir(exist_ok=True)
         (self.data / "identity/device.key").write_bytes(b"device identity\n")
         return shell('HOME="$1"\nXDG_DATA_HOME="$1/xdg-data"\nuninstall_installation "$1/.local/bin" "$2"\n',
                      self.home, remove_data)
+
+    def test_uninstall_with_install_lock_keeps_runtime_alive(self):
+        lock = self.binary.parent / ".elastos.install.lock"
+        with open(lock, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            before = PROCESSES["process_snapshot"](self.child.pid)
+            result = self.uninstall("false")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("an install or update is running", result.stderr)
+            self.assertNotIn("Stopping", result.stdout)
+            self.assertEqual(PROCESSES["process_snapshot"](self.child.pid), before)
+        journal = self.binary.parent / ".elastos.update-journal.json"
+        journal.write_text("{}")
+        before = PROCESSES["process_snapshot"](self.child.pid)
+        result = self.uninstall("false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("run install.sh again to restore it", result.stderr)
+        self.assertNotIn("Stopping", result.stdout)
+        self.assertEqual(PROCESSES["process_snapshot"](self.child.pid), before)
+
+    def test_uninstall_holds_install_lock_during_runtime_stop(self):
+        (self.data / "components.json").write_bytes(b"{}\n")
+        probe = self.home / "lock-state.txt"
+        result = shell(
+            'HOME="$1"\n'
+            'XDG_DATA_HOME="$1/xdg-data"\n'
+            'real_stop="$(declare -f installer_runtime_control)"\n'
+            'eval "${real_stop/installer_runtime_control ()/real_installer_runtime_control ()}"\n'
+            'export -f real_installer_runtime_control\n'
+            'installer_runtime_control() {\n'
+            '  python3 - "$1" "$2" "$3" >"$LOCK_PROBE" <<\'PY\'\n'
+            'import fcntl, os, sys\n'
+            'from pathlib import Path\n'
+            'lock = Path(sys.argv[2]).parent / ".elastos.install.lock"\n'
+            'fd = os.open(lock, os.O_RDWR)\n'
+            'try:\n'
+            '    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+            '    print("UNLOCKED")\n'
+            'except BlockingIOError:\n'
+            '    print("LOCKED")\n'
+            'finally:\n'
+            '    os.close(fd)\n'
+            'PY\n'
+            '  real_installer_runtime_control "$@"\n'
+            '}\n'
+            'LOCK_PROBE="$2" uninstall_installation "$1/.local/bin" false\n',
+            self.home,
+            probe,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(probe.read_text().strip(), "LOCKED")
+        self.child.wait(timeout=5)
 
     def test_uninstall_stops_the_recorded_runtime_before_removing_it(self):
         result = self.uninstall("false")

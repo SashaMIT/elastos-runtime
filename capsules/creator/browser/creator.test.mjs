@@ -40,6 +40,8 @@ import {
   recoveryBundleNudgeVisible,
   RECOVERY_BUNDLE_NUDGE_STORAGE_KEY,
   safeLocalStorage,
+  royaltySplitValidation,
+  defaultPoolConnectIntent,
   resolveMime,
   scalePriceToBaseUnits,
   creatorMintFrom,
@@ -325,6 +327,51 @@ test("summarizeRoyaltyRows treats an empty or missing row list as a zero sum", (
   assert.equal(summarizeRoyaltyRows([]).sum, 0);
   assert.equal(summarizeRoyaltyRows(undefined).sum, 0);
   assert.equal(summarizeRoyaltyRows([{ royalty: "not a number" }]).sum, 0);
+});
+
+test("the untouched You row keeps the chain default royalty split", () => {
+  assert.deepEqual(
+    royaltySplitValidation([
+      { address: "You", royalty: 95 },
+      { address: "Elacity", royalty: 5, protocol: true },
+    ]),
+    { ok: true, royalties: null, message: "" },
+  );
+});
+
+test("an edited royalty split names an invalid address and refuses submission", () => {
+  const invalid = royaltySplitValidation([
+    { address: "You", royalty: 90 },
+    { address: "0x7ba979fa244b930c01bdc84de851e5bca64b9f81", royalty: 5 },
+    { address: "Elacity", royalty: 5, protocol: true },
+  ]);
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.message, /Payee 1.*valid 0x address/);
+  assert.equal(protectSubmitDisabled({ sourceReady: true, royaltiesValid: invalid.ok }), true);
+});
+
+test("valid royalty addresses must total the creator share exactly", () => {
+  const invalid = royaltySplitValidation([
+    { address: "0xab5028bdbb0826ad6f1885478e421db677b0001a", royalty: 90 },
+    { address: "Elacity", royalty: 5, protocol: true },
+  ]);
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.message, /900 of 950/);
+
+  const valid = royaltySplitValidation([
+    { address: "0xab5028bdbb0826ad6f1885478e421db677b0001a", royalty: 90 },
+    { address: "0x7ba979fa244b930c01bdc84de851e5bca64b9f81", royalty: 5 },
+    { address: "Elacity", royalty: 5, protocol: true },
+  ]);
+  assert.equal(valid.ok, true);
+  assert.deepEqual(valid.royalties.map((row) => row.units), [900, 50]);
+});
+
+test("pool readiness blocks upload and the connect intent is exact", () => {
+  assert.equal(protectSubmitDisabled({ sourceReady: true, poolReady: false }), true);
+  assert.deepEqual(defaultPoolConnectIntent(), {
+    schema: "elastos.protected-content.default-pool.connect/v1",
+  });
 });
 
 test("scalePriceToBaseUnits scales a whole amount at 18 decimals (ETH, ELA)", () => {
@@ -710,7 +757,7 @@ test("failureDetailRows breaks a failure down from typed fields only", () => {
     { label: "Cause", value: "Discard the recorded terms to start over." },
     {
       label: "Progress",
-      value: "Encrypt & escrow: done, Store on your Home: done, Assemble listing: failed",
+      value: "Encrypt and protect access: done, Store on your Home: done, Assemble listing: failed",
     },
     { label: "Existing attempt", value: "terms recorded, nothing sent to the chain" },
     { label: "Its listing id", value: "ab12" },
@@ -928,10 +975,10 @@ test("unfinishedDialogModel names each file and where its protection stopped", (
     PAY_TOKENS,
   );
   assert.equal(model.items.length, 2);
-  assert.equal(model.items[0].line, "clip.mp4 — protection stopped at Wallet approval.");
+  assert.equal(model.items[0].line, "For clip.mp4, protection stopped at Wallet approval.");
   assert.equal(model.items[0].termsText, "10 copies at 1 ELA");
   assert.equal(model.items[0].canStartOver, true);
-  assert.equal(model.items[1].line, "book.pdf — protection stopped at Store on your Home.");
+  assert.equal(model.items[1].line, "For book.pdf, protection stopped at Store on your Home.");
   assert.match(model.items[1].termsText, /enter them again/);
 });
 
@@ -1020,7 +1067,7 @@ test("renderUnfinishedDialog writes names as text and Resume posts the recorded 
     onStartOver: () => assert.fail("Resume must not start over"),
   });
   const nodes = root.all();
-  assert.ok(nodes.some((node) => node.textContent === `${hostile} — protection stopped at Wallet approval.`));
+  assert.ok(nodes.some((node) => node.textContent === `For ${hostile}, protection stopped at Wallet approval.`));
   assert.ok(!nodes.some((node) => node.tag === "img"));
   const buttons = nodes.filter((node) => node.tag === "button");
   assert.deepEqual(buttons.map((button) => button.textContent), ["Resume", "Start over"]);
@@ -1181,7 +1228,7 @@ test("a connector approval is listed as waiting in the external wallet", () => {
     { unfinished: [unfinishedEntry({ stage: "approval_in_connector", can_start_over: false })] },
     PAY_TOKENS,
   );
-  assert.equal(model.items[0].line, "clip.mp4 — protection stopped at Wallet approval.");
+  assert.equal(model.items[0].line, "For clip.mp4, protection stopped at Wallet approval.");
   assert.equal(model.items[0].canStartOver, false);
 });
 
@@ -1378,9 +1425,26 @@ test("the stage list includes public_metadata between publish and assemble", () 
   assert.match(readCreatorSource(), /\["analyze", "transcode", "encrypt", "publish", "public_metadata", "assemble"\]/);
 });
 
-test("Creator boot does not call recovery status with the app launch token", () => {
+test("Creator reads its scoped Recovery Kit status without using the auth route", () => {
   const source = readFileSync(new URL("./creator.js", import.meta.url), "utf8");
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
   assert.doesNotMatch(source, /\/api\/auth\/recovery\/status/);
+  assert.match(source, /\/api\/apps\/creator\/recovery/);
+  assert.match(html, /Save your Recovery Kit/);
+  assert.match(html, />Dismiss for now</);
+});
+
+test("Set aside recovery warns about a possible Wallet confirmation before Start over", () => {
+  const source = readCreatorSource();
+  assert.match(source, /If you already confirmed the transaction, starting over can mint the file twice/);
+  assert.match(source, /discard\.textContent = "Start over"/);
+});
+
+test("a successful listing offers a Marketplace handoff for its listing URI", () => {
+  const source = readCreatorSource();
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /id="open-marketplace-button"[^>]*>View in Marketplace</);
+  assert.match(source, /target: "marketplace",\s+query: \{ listing_uri: lastListingShareLink \}/);
 });
 
 test("boot still offers unfinished mints when gated", () => {
@@ -1415,7 +1479,9 @@ test("consent gate offers Open Inbox, never Agree", async (t) => {
   }
   assert.equal(creator.PUBLIC_IPFS_ENABLE_OPERATION, undefined);
   const source = readCreatorSource();
-  assert.doesNotMatch(source, /requestHomePasskeyStepUp|passkey-step-up\.request/);
+  const statusStart = source.indexOf("async function readPublicIpfsStatus");
+  const statusEnd = source.indexOf("function publicIpfsRefusal", statusStart);
+  assert.doesNotMatch(source.slice(statusStart, statusEnd), /requestHomePasskeyStepUp|passkey-step-up\.request/);
   assert.doesNotMatch(source, /public-ipfs\/(enable|disable)/);
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
   assert.doesNotMatch(html, /stop-sharing-button|Stop sharing metadata/);
@@ -1441,7 +1507,7 @@ test("gate_open false opens the Creator", async (t) => {
   assert.equal(h.reads.count, 1, "no waiting on a Home that does not share");
 });
 
-test("the Home shell lets the Creator open Inbox and asks no passkey for it", () => {
+test("the Home shell lets Creator open Inbox, Marketplace and System security", () => {
   const host = readFileSync(new URL("../../home/browser/home-shell-host.js", import.meta.url), "utf8");
   const creatorTargets = host.split("\n").find((text) => text.trim().startsWith("creator: new Set("));
   assert.ok(creatorTargets, "the Creator's open targets are declared");
@@ -1452,9 +1518,7 @@ test("the Home shell lets the Creator open Inbox and asks no passkey for it", ()
     /context\.targetId === "creator" && target === "system"[\s\S]*data\.query\.settings !== "security"/,
     "Creator may open System security settings with a tight query",
   );
-  const stepUps = host.split("\n").find((text) => text.startsWith("const PASSKEY_STEP_UP_TARGETS"));
-  assert.ok(stepUps, "PASSKEY_STEP_UP_TARGETS is declared");
-  assert.doesNotMatch(stepUps, /"creator"/);
+  assert.match(creatorTargets, /"marketplace"/);
 });
 
 test("creatorSystemSecurityOpenPayload targets System security settings", () => {
@@ -1555,11 +1619,28 @@ test("mergeUnfinishedProtectionAnswers deduplicates by object URI", () => {
   assert.equal(merged.unfinished.length, 2);
 });
 
-test("creatorPublicErrorMessage hides chain namespace jargon", () => {
-  assert.match(
-    creatorPublicErrorMessage("Runtime custody failed for eip155:8453"),
-    /wallet step/i,
-  );
+test("Creator names the wallet step only when the server reports an account problem", () => {
+  const ambiguous = "Runtime custody failed for eip155:8453";
+  assert.equal(creatorPublicErrorMessage(ambiguous), "This Home could not protect the file.");
+  assert.equal(creatorPublicErrorMessage("Runtime custody mint failed"), "This Home could not protect the file.");
+  assert.match(creatorPublicErrorMessage(ambiguous, { walletDefault: {} }), /Open Wallet.*default account/);
+  assert.match(creatorPublicErrorMessage(ambiguous, { walletDrift: {} }), /original account as the default/);
+  assert.equal(creatorPublicErrorMessage("Choose a file."), "Choose a file.");
+});
+
+test("a pool share refusal gives Creator the cause without a wallet, storage or retry action", () => {
+  const response = {
+    status: "error",
+    code: "library_error",
+    message: "A hosting pool node declined the key share for this file.",
+    pool_node_refused: { code: "provisioning_refused" },
+  };
+  const error = { message: response.message, poolNodeRefused: creator.poolNodeRefusedFrom(response) };
+  assert.deepEqual(error.poolNodeRefused, { code: "provisioning_refused" });
+  assert.equal(creatorPublicErrorMessage("Runtime custody mint failed", error), response.message);
+  assert.deepEqual(failureDetailRows(error), [{ label: "Reported", value: response.message }]);
+  assert.deepEqual(recoveryActionsFor(error), []);
+  assert.equal(creator.poolNodeRefusedFrom({ pool_node_refused: { code: "other" } }), null);
 });
 
 test("protectSubmitDisabled clears when finality is no longer pending", () => {
@@ -1780,6 +1861,7 @@ test("STAB-33: a pool node's storage refusal names the pool and the host action,
     });
     assert.deepEqual(refused, { code, poolDid: "did:key:zpool", action: "host_storage" });
     assert.deepEqual(recoveryActionsFor({ poolNodeRefused: refused }), ["retry"], code);
+    assert.match(creatorPublicErrorMessage("Runtime custody mint failed", { poolNodeRefused: refused }), /storage/);
     const rows = failureDetailRows({ message: "Runtime custody mint failed", poolNodeRefused: refused });
     assert.ok(
       rows.some((row) => row.label === "Pool" && row.value === "did:key:zpool"),

@@ -366,15 +366,38 @@ test("the page going away stops the waiting and leaves nothing ticking", async (
   assert.equal(world.requests.length, 1, "a disposed page asks for nothing more");
 });
 
+function directLaunchElements() {
+  const directLaunch = element("reader-direct-launch");
+  directLaunch.hidden = true;
+  const copy = element("reader-direct-launch-copy");
+  directLaunch.appendChild(copy);
+  const openLibrary = element("reader-open-library");
+  directLaunch.appendChild(openLibrary);
+  const stage = element("reader-stage");
+  return new Map([
+    ["reader-direct-launch", directLaunch],
+    ["reader-direct-launch-copy", copy],
+    ["reader-open-library", openLibrary],
+    ["reader-stage", stage],
+    ["reader-status", element("reader-status")],
+    ["reader-kind", element("reader-kind")],
+    ["reader-controls", element("reader-controls")],
+    ["reader-previous", element("reader-previous")],
+    ["reader-next", element("reader-next")],
+    ["reader-position", element("reader-position")],
+  ]);
+}
+
 test("a launch with nothing chosen explains where files come from, once", async () => {
-  const world = harness({ replies: [] });
+  const elements = directLaunchElements();
+  const posts = [];
   const empty = createReaderController({
     documentObject: {
-      getElementById: (id) => world.elements.get(id),
+      getElementById: (id) => elements.get(id),
       createElement: (tag) => element(`created-${tag}`),
     },
-    windowObject: { addEventListener() {} },
-    locationObject: { search: "", hash: `#home_token=${TOKEN}` },
+    windowObject: { addEventListener() {}, top: { postMessage: (...args) => posts.push(args) } },
+    locationObject: { origin: "https://home.example", search: "?home_origin=https%3A%2F%2Fhome.example", hash: `#home_token=${TOKEN}` },
     fetchImpl: async () => {
       throw new Error("nothing should be asked for");
     },
@@ -383,12 +406,16 @@ test("a launch with nothing chosen explains where files come from, once", async 
 
   await empty.open();
 
-  assert.match(world.statusText(), /Library/);
-  assert.doesNotMatch(world.statusText(), /unavailable/i);
+  assert.match(elements.get("reader-direct-launch-copy").textContent, /Library/);
+  assert.equal(elements.get("reader-direct-launch").hidden, false);
+  assert.equal(elements.get("reader-status").hidden, true);
+  empty.setHomeToken("renewed-token");
+  elements.get("reader-open-library").listeners.click[0]();
+  assert.deepEqual(posts, [[{ type: "home:open-target", target: "library", homeToken: "renewed-token" }, "https://home.example"]]);
   assert.equal(empty.getState().failed, false);
 });
 
-test("a copy awaiting chain finality is waited through, with an estimate and no wallet ask", () => {
+test("a copy being prepared is waited through, with an estimate and no wallet ask", () => {
   const now = 1_000_000;
   const finalizing = readOpenProgress(
     progressPayload({
@@ -404,7 +431,8 @@ test("a copy awaiting chain finality is waited through, with an estimate and no 
   assert.equal(finalizing.resumable, true);
   assert.equal(finalizing.readyAt, now + 7 * 60 + 5);
   const message = waitingMessage(finalizing, now);
-  assert.match(message, /finalized/);
+  assert.doesNotMatch(message, /finalized|chain/i);
+  assert.match(message, /ready/);
   assert.match(message, /about 8 min/);
   assert.match(message, /opens on its own/);
   assert.doesNotMatch(message, /Approve|Runtime|custody|release/i);
@@ -490,29 +518,43 @@ function sizedPartReply(index, bytes) {
   return reply;
 }
 
-test("a file of more than sixty-four parts is read whole and handed to the renderer", async () => {
-  const chunkCount = 70;
-  const replies = [sizedOpenReply(chunkCount, 5)];
-  for (let index = 0; index < chunkCount; index += 1) {
-    replies.push(sizedPartReply(index, index === chunkCount - 1 ? 5 : OBJECT_CHUNK_BYTES));
+test("a 100 MiB protected file reaches the renderer in chunk order", async () => {
+  const chunkCount = 100;
+  const replies = [sizedOpenReply(chunkCount, OBJECT_CHUNK_BYTES)];
+  const fullPart = sizedPartReply(0, OBJECT_CHUNK_BYTES).payload.data.data;
+  for (let index = 0; index < chunkCount - 1; index += 1) {
+    const reply = partReply();
+    reply.payload.data.chunk_index = index;
+    reply.payload.data.data = fullPart;
+    replies.push(reply);
   }
-  let seen = null;
+  replies.push(sizedPartReply(chunkCount - 1, OBJECT_CHUNK_BYTES));
+  let seenSize = 0;
   const world = harness({
     replies,
     render: () => async ({ bytes }) => {
-      seen = bytes;
+      seenSize = bytes.byteLength;
+      assert.equal(bytes[0], 1);
+      assert.equal(bytes.at(-1), chunkCount);
       return { release() {} };
     },
   });
-
   await world.controller.open();
-
   assert.equal(world.controller.getState().failed, false);
-  assert.equal(seen.length, 69 * OBJECT_CHUNK_BYTES + 5);
-  for (const index of [0, 1, 63, 64, 68, 69]) {
-    assert.equal(seen[index * OBJECT_CHUNK_BYTES], (index % 250) + 1, `part ${index} starts in place`);
-  }
-  assert.equal(seen[69 * OBJECT_CHUNK_BYTES + 4], (69 % 250) + 1);
+  assert.equal(seenSize, 100 * OBJECT_CHUNK_BYTES);
+  const reads = world.requests.filter((request) => request.url.endsWith("read_viewer"));
+  assert.deepEqual(reads.map((request) => request.body.chunk_index),
+    Array.from({ length: chunkCount }, (_, index) => index));
+});
+
+test("a file above 100 MiB is refused before any part is read", async () => {
+  const world = harness({
+    replies: [sizedOpenReply(101, 1), { payload: { status: "ok", data: {} } }],
+  });
+  await world.controller.open();
+  assert.equal(world.controller.getState().failed, true);
+  assert.deepEqual(world.requests.map((request) => request.url.split("/").pop()), ["open_viewer", "close_viewer"]);
+  assert.match(world.statusText(), /too large/i);
 });
 
 test("a device that cannot hold the file says it is too large, with nothing to press", async () => {

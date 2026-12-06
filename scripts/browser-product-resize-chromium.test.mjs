@@ -169,7 +169,11 @@ test("scrolling page resizes and restores with CDP visual zoom in an isolated wo
   try {
     const context = await browser.newContext({ viewport: { width: 1000, height: 700 } });
     const page = await context.newPage();
-    await page.route("http://resize.test/**", route => route.fulfill({ contentType: "text/html", body: '<style>body {height:10000px;width:2000px}</style><input id="draft" value="kept">' }));
+    // Reserve space on both axes even when the host uses overlay scrollbars.
+    await page.route("http://resize.test/**", route => route.fulfill({
+      contentType: "text/html",
+      body: '<style>html::-webkit-scrollbar { width: 15px; height: 15px } body { height: 10000px; width: 2000px }</style><input id="draft" value="kept">',
+    }));
     await page.goto("http://resize.test/");
     const session = await context.newCDPSession(page);
     const targetId = (await session.send("Target.getTargetInfo")).targetInfo.targetId;

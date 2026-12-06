@@ -203,10 +203,10 @@ pub enum ProtectedContentConfigCommand {
         /// Runtime operation issuer this custody node will trust (0x + 64 lowercase hex).
         #[arg(long)]
         trusted_runtime_issuer: String,
-        /// Operator label for this node (distinct across the three nodes).
+        /// Name of the operator who runs this node. Other nodes may use the same label.
         #[arg(long)]
         operator: String,
-        /// Failure-domain label for this node (distinct across the three nodes).
+        /// Label for this node's physical failure domain. Other nodes may use the same label.
         #[arg(long)]
         failure_domain: String,
         /// Carrier peer DID route to this node; omit for the single local route.
@@ -1073,6 +1073,23 @@ pub fn ensure_default_chain_provider_config(data_dir: &Path) -> anyhow::Result<b
 /// own and have not pinned one. The value is a generic `elastos-pool:`
 /// address; deployments may point it at any pool.
 pub(crate) const DEFAULT_CUSTODY_POOL_ADDRESS_ENV: &str = "ELASTOS_DEFAULT_CUSTODY_POOL_ADDRESS";
+pub(crate) const DEFAULT_WCI_RC2_POOL_ADDRESS: &str = "elastos-pool:ZWxhc3Rvcy5wcm90ZWN0ZWQtY29udGVudC5wb29sLWFkZHJlc3MvdjIAPazunw7Fp_auaKXR_eJRJcWp9p3fGFAu7lUjbDX9fnMAOGRpZDprZXk6ejZNa282ZXZUcVB4eVhvRHdKVXBxdFZwR3VCWXZLekRnZ1k3VDFzeEhYYVI3M3Z2";
+
+pub(crate) fn configured_or_default_custody_pool_address() -> Option<String> {
+    configured_or_default_custody_pool_address_with_env(|key| std::env::var(key))
+}
+
+fn configured_or_default_custody_pool_address_with_env(
+    getenv: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Option<String> {
+    Some(
+        getenv(DEFAULT_CUSTODY_POOL_ADDRESS_ENV)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_WCI_RC2_POOL_ADDRESS.to_string()),
+    )
+}
 
 fn custody_pool_auto_pin_candidate(
     custom_configured: bool,
@@ -1191,10 +1208,6 @@ pub(crate) fn custom_custody_pool_configured(data_dir: &Path) -> anyhow::Result<
 /// retains its signed member routes. This function supplies no WCI-specific
 /// identity or endpoint; a custom pool and a future deployment use the same
 /// path.
-#[allow(
-    dead_code,
-    reason = "reserved for an authenticated admin setup flow; catalog reads cannot call it"
-)]
 pub(crate) async fn ensure_default_custody_pool(
     _write: &crate::custody_consent::CustodyWriteGuard,
     data_dir: &Path,
@@ -1353,16 +1366,6 @@ pub(crate) fn distinct_custody_node_descriptors(
             .iter()
             .map(|d| d.custody_public_key.as_bytes().to_vec()),
         "node custody public keys",
-    )?;
-    require_distinct(
-        descriptors.iter().map(|d| d.operator.clone().into_bytes()),
-        "operator labels",
-    )?;
-    require_distinct(
-        descriptors
-            .iter()
-            .map(|d| d.failure_domain.clone().into_bytes()),
-        "failure-domain labels",
     )?;
     let local_routes = descriptors
         .iter()
@@ -2901,7 +2904,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn generate_custody_composition_rejects_duplicate_operator_labels() {
+    async fn generate_custody_composition_allows_duplicate_advisory_labels() {
         let dir = safe_ancestor_tempdir();
         let runtime_data_dir = dir.path().join("runtime/data");
         std::fs::create_dir_all(runtime_data_dir.parent().unwrap()).unwrap();
@@ -2924,14 +2927,44 @@ pub(crate) mod tests {
             [None, Some(test_peer_did(0x51)), Some(test_peer_did(0x52))],
         )
         .await;
-        // Rewrite the third descriptor with the first one's operator label.
+        let read_descriptors = || {
+            descriptors
+                .iter()
+                .map(|path| read_custody_node_descriptor(path).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut duplicate_node_key = read_descriptors();
+        duplicate_node_key[2].node_public_key = duplicate_node_key[1].node_public_key;
+        assert!(distinct_custody_node_descriptors(duplicate_node_key)
+            .err()
+            .expect("duplicate node keys must fail")
+            .to_string()
+            .contains("node public keys"));
+        let mut duplicate_custody_key = read_descriptors();
+        duplicate_custody_key[2].custody_public_key = duplicate_custody_key[1].custody_public_key;
+        assert!(distinct_custody_node_descriptors(duplicate_custody_key)
+            .err()
+            .expect("duplicate custody keys must fail")
+            .to_string()
+            .contains("node custody public keys"));
+        let mut duplicate_peer = read_descriptors();
+        duplicate_peer[2].transport = duplicate_peer[1].transport.clone();
+        assert!(distinct_custody_node_descriptors(duplicate_peer)
+            .err()
+            .expect("duplicate peer DIDs must fail")
+            .to_string()
+            .contains("carrier peer DIDs"));
+        // Rewrite the third descriptor with the first one's advisory labels.
+        let first: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&descriptors[0]).unwrap()).unwrap();
         let mut third: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&descriptors[2]).unwrap()).unwrap();
-        third["operator"] = serde_json::Value::String("operator-0".to_string());
+        third["operator"] = first["operator"].clone();
+        third["failure_domain"] = first["failure_domain"].clone();
         std::fs::write(&descriptors[2], serde_json::to_vec(&third).unwrap()).unwrap();
 
         let mut out = Vec::new();
-        let error = run_protected_content_config_command_with_writer(
+        run_protected_content_config_command_with_writer(
             ProtectedContentConfigCommand::GenerateCustodyComposition {
                 authority_key: authority_key_path,
                 nodes: descriptors,
@@ -2941,9 +2974,8 @@ pub(crate) mod tests {
             &mut out,
         )
         .await
-        .unwrap_err();
-        assert!(error.to_string().contains("distinct"), "{error}");
-        assert!(!runtime_data_dir
+        .unwrap();
+        assert!(runtime_data_dir
             .join("protected-content/custody-composition.json")
             .exists());
     }
@@ -3206,6 +3238,27 @@ pub(crate) mod tests {
         );
         assert_eq!(custody_pool_auto_pin_candidate(false, None), None);
         assert_eq!(custody_pool_auto_pin_candidate(false, Some("  ")), None);
+    }
+
+    #[test]
+    fn explicit_default_pool_address_uses_an_override_or_the_rc2_pool() {
+        crate::custody_pool_descriptor::parse_pool_address(DEFAULT_WCI_RC2_POOL_ADDRESS).unwrap();
+        assert_eq!(
+            configured_or_default_custody_pool_address_with_env(|_| {
+                Err(std::env::VarError::NotPresent)
+            }),
+            Some(DEFAULT_WCI_RC2_POOL_ADDRESS.to_string())
+        );
+        assert_eq!(
+            configured_or_default_custody_pool_address_with_env(|_| Ok("  ".to_string())),
+            Some(DEFAULT_WCI_RC2_POOL_ADDRESS.to_string())
+        );
+        assert_eq!(
+            configured_or_default_custody_pool_address_with_env(|_| {
+                Ok(" elastos-pool:custom ".to_string())
+            }),
+            Some("elastos-pool:custom".to_string())
+        );
     }
 
     #[cfg(unix)]

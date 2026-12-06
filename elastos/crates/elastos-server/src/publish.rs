@@ -36,6 +36,9 @@ const HOME_PUBLISH_CAPSULES: &[&str] = &[
     "chat-room",
     "assistant",
     "model-provider",
+    "creator",
+    "elacity-player",
+    "elacity-reader",
 ];
 const RETIRED_PRODUCT_CAPSULES: &[&str] = &["agent", "chat", "home-agent"];
 pub(crate) use crate::sources::source_discovery_uri;
@@ -2278,15 +2281,11 @@ mod tests {
         expected.sort();
         assert_eq!(selected, expected);
         assert!(selected.contains(&"archive-manager".to_string()));
-        // Hidden in 0.8.0: still published as release assets for `setup --with`.
-        for hidden in [
-            "services",
-            "content-block-graph-provider",
-            "creator",
-            "custody",
-            "elacity-player",
-            "elacity-reader",
-        ] {
+        for included in ["creator", "elacity-player", "elacity-reader"] {
+            assert!(selected.iter().any(|name| name == included), "{included}");
+        }
+        // These capsules remain optional release assets for `setup --with`.
+        for hidden in ["services", "content-block-graph-provider", "custody"] {
             assert!(!selected.contains(&hidden.to_string()), "{hidden}");
         }
         assert!(selected.contains(&"chain-provider".to_string()));

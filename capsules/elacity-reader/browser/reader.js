@@ -17,6 +17,8 @@ const VIEWER_CONTENT_KIND_OBJECT = "object";
 
 /** Plaintext bytes every part but the last one carries. */
 export const OBJECT_CHUNK_BYTES = 1024 * 1024;
+// Creator and Library accept protected object uploads through 100 MiB.
+export const MAX_PLAINTEXT_BYTES = 100 * 1024 * 1024;
 const MAX_CHUNK_BASE64_BYTES = Math.ceil(OBJECT_CHUNK_BYTES / 3) * 4;
 
 /** Longest a declared content type may be before it is refused. */
@@ -221,7 +223,7 @@ export function waitingMessage(progress, now = Math.floor(Date.now() / 1000)) {
   if (progress?.stage === "finalizing") {
     const minutes = Math.ceil((progress.readyAt - now) / 60);
     const when = progress.readyAt && minutes > 0 ? `in about ${minutes} min` : "any moment now";
-    return `This file is confirmed and being finalized on chain. It opens on its own ${when}.`;
+    return `Your file is confirmed. It opens on its own when it is ready, ${when}.`;
   }
   if (progress?.stage !== "rights_approval") {
     return "This file is not ready yet. Trying again...";
@@ -274,6 +276,16 @@ export function readLaunchContext(locationLike) {
     mintId: readSearchParam(locationLike, "mint_id").trim(),
     homeToken: readHashParam(locationLike, "home_token").trim(),
   };
+}
+
+function requestOpenLibrary({ windowObject, locationObject, homeToken }) {
+  const homeOrigin = readSearchParam(locationObject, "home_origin");
+  if (windowObject.top !== windowObject && homeToken && /^https?:\/\//.test(homeOrigin)
+    && homeOrigin === locationObject.origin) {
+    windowObject.top.postMessage({ type: "home:open-target", target: "library", homeToken }, homeOrigin);
+    return;
+  }
+  windowObject.location.assign("/home/");
 }
 
 function parseJsonObject(text) {
@@ -412,8 +424,9 @@ export function parseViewerOpenData(data, expectedMintId) {
   ) {
     throw new Error(FILE_UNAVAILABLE);
   }
-  // No size limit of its own: what this device cannot hold is found out when
-  // the file is put together (see `attemptOpen`).
+  if (plaintextBytes > MAX_PLAINTEXT_BYTES) {
+    throw finalRefusal(TOO_LARGE);
+  }
   if (chunkCount !== Math.ceil(plaintextBytes / chunkBytes)) {
     throw new Error(FILE_UNAVAILABLE);
   }
@@ -508,6 +521,9 @@ export function createReaderController({
   clearTimeoutImpl = (handle) => clearTimeout(handle),
 } = {}) {
   const stage = documentObject.getElementById("reader-stage");
+  const directLaunch = documentObject.getElementById("reader-direct-launch");
+  const directLaunchCopy = documentObject.getElementById("reader-direct-launch-copy");
+  const openLibraryButton = documentObject.getElementById("reader-open-library");
   const status = documentObject.getElementById("reader-status");
   const kindLabel = documentObject.getElementById("reader-kind");
   const controls = documentObject.getElementById("reader-controls");
@@ -561,7 +577,28 @@ export function createReaderController({
     }
   }
 
+  function hideDirectLaunch() {
+    if (directLaunch) directLaunch.hidden = true;
+    if (stage) stage.hidden = false;
+  }
+
+  function showDirectLaunch(message = NOTHING_CHOSEN) {
+    releaseView();
+    retryButton = null;
+    if (directLaunchCopy) directLaunchCopy.textContent = message;
+    if (directLaunch) directLaunch.hidden = false;
+    if (stage) stage.hidden = true;
+    try {
+      openLibraryButton?.focus?.();
+    } catch {}
+  }
+
+  openLibraryButton?.addEventListener("click", () => {
+    requestOpenLibrary({ windowObject, locationObject, homeToken });
+  });
+
   function showEmpty(message, action = null) {
+    hideDirectLaunch();
     releaseView();
     retryButton = null;
     while (stage.firstChild) stage.removeChild(stage.firstChild);
@@ -961,8 +998,8 @@ export function createReaderController({
     // plainly: it names where files come from instead of reporting that one is
     // unavailable, which would describe a file that was never named.
     if (!mintId) {
-      showEmpty(NOTHING_CHOSEN);
-      setStatus(NOTHING_CHOSEN);
+      showDirectLaunch(NOTHING_CHOSEN);
+      setStatus("");
       return;
     }
     if (!MINT_ID_HEX_RE.test(mintId)) {

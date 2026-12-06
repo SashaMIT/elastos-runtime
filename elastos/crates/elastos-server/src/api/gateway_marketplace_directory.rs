@@ -428,13 +428,14 @@ pub(in crate::api::gateway) fn mark_held_market_catalog_items(
             item.content_kind = held_listing_content_kind(data_dir, &local.mint_id);
             item.access_state = local.access_state.clone();
         }
-        if item.access_state == "available"
-            && bought.iter().any(|record| {
-                record.item.chain_namespace == chain_namespace
-                    && record.item.ledger.eq_ignore_ascii_case(&item.ledger)
-                    && record.item.token_id.eq_ignore_ascii_case(&item.token_id)
-            })
-        {
+        if matches!(
+            item.access_state.as_str(),
+            "available" | "price_unavailable"
+        ) && bought.iter().any(|record| {
+            record.item.chain_namespace == chain_namespace
+                && record.item.ledger.eq_ignore_ascii_case(&item.ledger)
+                && record.item.token_id.eq_ignore_ascii_case(&item.token_id)
+        }) {
             item.access_state = "purchased".to_string();
         }
     }
@@ -620,7 +621,12 @@ fn market_catalog_item(
                 .get("price")
                 .and_then(|value| base_units(value, decimals))
         })
-        .unwrap_or_else(|| "0".to_string());
+        .unwrap_or_default();
+    let access_state = if price.is_empty() {
+        "price_unavailable"
+    } else {
+        "available"
+    };
     Some(MarketCatalogItem {
         ledger,
         token_id,
@@ -671,7 +677,7 @@ fn market_catalog_item(
         // holds nothing for is one to buy.
         mint_id: String::new(),
         content_kind: String::new(),
-        access_state: "available".to_string(),
+        access_state: access_state.to_string(),
     })
 }
 
@@ -884,8 +890,8 @@ pub(in crate::api::gateway) struct MarketCatalogItem {
     /// copy is on no shelf, so this row is the page's only record of it.
     #[serde(rename = "contentKind", skip_serializing_if = "String::is_empty")]
     pub content_kind: String,
-    /// What this person may do with it: `creator`, `purchased`, or
-    /// `available` when this Home holds no listing for it at all.
+    /// `creator` and `purchased` identify this person's holdings. Other items
+    /// are `available` with a known price or `price_unavailable` without one.
     #[serde(rename = "accessState")]
     pub access_state: String,
 }

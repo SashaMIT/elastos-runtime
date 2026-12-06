@@ -50,6 +50,15 @@ impl AuthenticatedChunkPayloadHeaderV1 {
         Ok(value)
     }
 
+    /// Verify the complete EPC1 ciphertext against the signed identity and return
+    /// the authenticated header and its framed prefix length without opening the payload.
+    pub fn verify_framed_ciphertext(
+        reader: &mut (impl Read + Seek),
+        expected: &EncryptedContentIdentityV1,
+    ) -> Result<(Self, u64), CustodyError> {
+        verify_framed_ciphertext_identity_v1(reader, expected)
+    }
+
     pub const fn schema(&self) -> &'static str {
         PAYLOAD_SCHEMA_V1
     }

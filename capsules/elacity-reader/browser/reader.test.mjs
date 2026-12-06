@@ -144,19 +144,23 @@ test("a geometry that does not add up is refused rather than read around", () =>
   );
 });
 
-test("a file of any size opens when its geometry adds up", () => {
-  const parsed = parseViewerOpenData(
-    openData({ plaintext_bytes: 80 * OBJECT_CHUNK_BYTES, chunk_count: 80 }),
-    MINT,
+test("Reader accepts the Creator upload range through 100 MiB before allocating file bytes", () => {
+  for (const count of [65, 80, 100]) {
+    const parsed = parseViewerOpenData(
+      openData({ plaintext_bytes: count * OBJECT_CHUNK_BYTES, chunk_count: count }),
+      MINT,
+    );
+    assert.equal(parsed.plaintextBytes, count * OBJECT_CHUNK_BYTES);
+    assert.equal(parsed.chunkCount, count);
+  }
+  refuses(
+    () =>
+      parseViewerOpenData(
+        openData({ plaintext_bytes: 100 * OBJECT_CHUNK_BYTES + 1, chunk_count: 101 }),
+        MINT,
+      ),
+    /too large/i,
   );
-  assert.equal(parsed.plaintextBytes, 80 * OBJECT_CHUNK_BYTES);
-  assert.equal(parsed.chunkCount, 80);
-  const huge = parseViewerOpenData(
-    openData({ plaintext_bytes: 2 ** 40, chunk_count: 2 ** 40 / OBJECT_CHUNK_BYTES }),
-    MINT,
-  );
-  assert.equal(huge.plaintextBytes, 2 ** 40);
-  // A size no number can count exactly is unavailable, not "too large".
   refuses(
     () =>
       parseViewerOpenData(
@@ -167,7 +171,7 @@ test("a file of any size opens when its geometry adds up", () => {
   );
   // A part count that does not match the size is still refused.
   refuses(
-    () => parseViewerOpenData(openData({ plaintext_bytes: 80 * OBJECT_CHUNK_BYTES, chunk_count: 79 }), MINT),
+    () => parseViewerOpenData(openData({ plaintext_bytes: 60 * OBJECT_CHUNK_BYTES, chunk_count: 59 }), MINT),
     /could not open this item/i,
   );
 });

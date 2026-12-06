@@ -62,6 +62,7 @@ pub(crate) enum OwnerRequestState {
     Approved,
     Declined,
     Expired,
+    Dismissed,
 }
 
 /// One request this Home sent, and how its node answered.
@@ -646,7 +647,7 @@ fn make_room(records: &mut Vec<OwnerRequestRecordV1>) -> anyhow::Result<()> {
     let settled = oldest(&|record| {
         matches!(
             record.state,
-            OwnerRequestState::Declined | OwnerRequestState::Expired
+            OwnerRequestState::Declined | OwnerRequestState::Expired | OwnerRequestState::Dismissed
         )
     });
     let replaced = || {
@@ -899,6 +900,42 @@ pub(crate) fn check_install_term(
         }
     }
     Ok(())
+}
+
+/// The owner removed an approved request from the pool UI without using its
+/// card. The tombstone stays so a reload does not put the approval back.
+pub(crate) fn dismiss_request(
+    data_dir: &Path,
+    request_id: &str,
+    now: u64,
+) -> anyhow::Result<NodeRequestOutView> {
+    if request_id.trim().is_empty() {
+        return Err(CustodyRefusal::new("bad_request").into());
+    }
+    with_records(data_dir, now, |records| {
+        let selected = records
+            .iter()
+            .position(|record| {
+                record.request_id == request_id && record.state == OwnerRequestState::Approved
+            })
+            .ok_or_else(|| CustodyRefusal::new("bad_request"))?;
+        let approval = &records[selected];
+        let home = approval.recipient_home.clone();
+        let approved_at = (approval.decided_at, approval.created_at);
+        // An earlier term for the same node was superseded by this approval.
+        // Retire it in the same write so reloading cannot refill the slot.
+        for record in records.iter_mut().filter(|record| {
+            record.state == OwnerRequestState::Approved
+                && record.recipient_home == home
+                && (record.decided_at, record.created_at) <= approved_at
+        }) {
+            record.state = OwnerRequestState::Dismissed;
+            record.card = None;
+            record.envelope = None;
+            record.decided_at = Some(now);
+        }
+        Ok(NodeRequestOutView::of(&records[selected]))
+    })
 }
 
 /// The sent requests for the Custody app, newest first.

@@ -58,6 +58,10 @@ const CHUNKED_UPLOAD_TRANSPORT = "http-chunk-session";
 // This Home's public metadata sharing status (read-only; consent and Stop
 // live in Inbox).
 const PUBLIC_IPFS_API = "/api/apps/creator/public-ipfs";
+const CREATOR_RECOVERY_API = "/api/apps/creator/recovery";
+const DEFAULT_POOL_CONNECT_API = "/api/protected-content/default-pool/connect";
+const DEFAULT_POOL_CONNECT_OPERATION = "protected_content.default_pool.connect";
+const DEFAULT_POOL_CONNECT_SCHEMA = "elastos.protected-content.default-pool.connect/v1";
 
 const MAX_UINT256 = (1n << 256n) - 1n;
 const POSITIVE_DECIMAL_INTEGER_RE = /^[0-9]+$/;
@@ -275,12 +279,25 @@ export async function copyTextToClipboard(text, doc = document) {
   }
 }
 
-/** Plain error copy for banners; hides chain/runtime jargon. */
-export function creatorPublicErrorMessage(message) {
+/** Use the server's typed failure to name the step that needs attention. */
+export function creatorPublicErrorMessage(message, error) {
+  switch (error?.poolNodeRefused?.code) {
+    case "provisioning_refused":
+      return "A hosting pool node declined the key share for this file.";
+    case "storage_full":
+      return "A hosting pool node has run out of storage.";
+    case "storage_max_unset":
+      return "A hosting pool node needs a storage limit before it can accept this file.";
+  }
+  if (error?.walletDefault) {
+    return "Open Wallet and check the default account for this network, then try again.";
+  }
+  if (error?.walletDrift) {
+    return "This file was started with a different account. Open Wallet and select its original account as the default.";
+  }
   const text = String(message || "").trim();
-  if (!text) return "Protecting this file failed.";
-  if (/\beip155:\d+/i.test(text) || /\bruntime custody\b/i.test(text)) {
-    return "This Home could not finish the wallet step. Open Wallet and check your default account, then try again.";
+  if (!text || /\beip155:\d+/i.test(text) || /\bruntime custody\b/i.test(text)) {
+    return "This Home could not protect the file.";
   }
   return text;
 }
@@ -490,6 +507,8 @@ export function protectSubmitDisabled({
   sourceReady = false,
   termsValid = true,
   resellerValid = true,
+  royaltiesValid = true,
+  poolReady = true,
   fileRefusal = false,
 } = {}) {
   return Boolean(
@@ -499,8 +518,14 @@ export function protectSubmitDisabled({
     fileRefusal ||
     !sourceReady ||
     !termsValid ||
-    !resellerValid,
+    !resellerValid ||
+    !royaltiesValid ||
+    !poolReady,
   );
+}
+
+export function defaultPoolConnectIntent() {
+  return { schema: DEFAULT_POOL_CONNECT_SCHEMA };
 }
 
 /** Verbatim copy of Library's model.js decimalIntegerToHexQuantity. */
@@ -603,6 +628,57 @@ export function summarizeRoyaltyRows(rows) {
   const ok = Math.abs(sum - ROYALTY_TOTAL_TARGET_PERCENT) < 0.01;
   const overLimit = sum > ROYALTY_TOTAL_TARGET_PERCENT + 0.01;
   return { sum, target: ROYALTY_TOTAL_TARGET_PERCENT, ok, overLimit };
+}
+
+export function royaltySplitValidation(rows) {
+  const entries = Array.isArray(rows) ? rows : [];
+  const creatorRows = entries.filter((row) => row?.protocol !== true);
+  const protocolRows = entries.filter((row) => row?.protocol === true);
+  const untouched =
+    creatorRows.length === 1 &&
+    creatorRows[0]?.address === "You" &&
+    Number(creatorRows[0]?.royalty) === DEFAULT_CREATOR_ROYALTY_PERCENT &&
+    protocolRows.length === 1 &&
+    protocolRows[0]?.address === "Elacity" &&
+    Number(protocolRows[0]?.royalty) === DEFAULT_PROTOCOL_ROYALTY_PERCENT;
+  if (untouched) {
+    return { ok: true, royalties: null, message: "" };
+  }
+  if (!creatorRows.length) {
+    return { ok: false, royalties: null, message: "Add at least one royalty payee." };
+  }
+  const royalties = [];
+  for (let index = 0; index < creatorRows.length; index += 1) {
+    const row = creatorRows[index] || {};
+    const address = String(row.address || "").trim().toLowerCase();
+    const percentText = String(row.royalty ?? "").trim();
+    const percent = Number(percentText);
+    if (!EVM_ADDRESS_RE.test(address)) {
+      return {
+        ok: false,
+        royalties: null,
+        message: `Payee ${index + 1} needs a valid 0x address.`,
+      };
+    }
+    const units = percent * 10;
+    if (!percentText || !Number.isInteger(units) || units < 0) {
+      return {
+        ok: false,
+        royalties: null,
+        message: `Payee ${index + 1} needs a percentage in 0.1% steps.`,
+      };
+    }
+    royalties.push({ address, units });
+  }
+  const total = royalties.reduce((sum, row) => sum + row.units, 0);
+  if (total !== CREATOR_ROYALTY_UNITS) {
+    return {
+      ok: false,
+      royalties: null,
+      message: `Creator and collaborator split is ${total} of ${CREATOR_ROYALTY_UNITS} units.`,
+    };
+  }
+  return { ok: true, royalties, message: "" };
 }
 
 /**
@@ -829,17 +905,12 @@ export function attemptConflictFrom(envelope) {
   return read;
 }
 
-/**
- * STAB-33: reads the server's typed refusal of a pool node that would not
- * keep the mint's key share for its host storage (full, or no maximum set).
- * Returns null when the envelope carries no such refusal.
- */
+/** Read the share refusal the pool adapter reported to Creator. */
 export function poolNodeRefusedFrom(envelope) {
-  const refused = envelope && envelope.pool_node_refused;
-  if (!refused || typeof refused !== "object" || Array.isArray(refused)) return null;
-  const code = textOf(refused.code);
-  if (!code) return null;
-  return { code, poolDid: textOf(refused.pool_did), action: textOf(refused.action) };
+  const refused = envelope?.pool_node_refused;
+  if (refused?.code === "provisioning_refused") return { code: refused.code };
+  if (refused?.code !== "storage_full" && refused?.code !== "storage_max_unset") return null;
+  return { code: refused.code, poolDid: textOf(refused.pool_did), action: textOf(refused.action) };
 }
 
 /**
@@ -857,7 +928,7 @@ export function recoveryActionsFor(error) {
   }
   // STAB-33: nothing was minted; once the pool node's host has room, the same
   // publish goes through.
-  if (error?.poolNodeRefused) {
+  if (error?.poolNodeRefused?.action === "host_storage") {
     return ["retry"];
   }
   if (error?.creatorMint) {
@@ -1028,7 +1099,7 @@ export function failureDetailRows(error) {
   const stages = stagesFromProgress(error?.progress);
   if (stages.length) {
     const naming = {
-      encrypt: "Encrypt & escrow",
+      encrypt: "Encrypt and protect access",
       publish: "Store on your Home",
       public_metadata: "Publish metadata on IPFS",
       assemble: "Assemble listing",
@@ -1049,7 +1120,7 @@ export function failureDetailRows(error) {
   }
 
   const poolNodeRefused = error?.poolNodeRefused;
-  if (poolNodeRefused) {
+  if (poolNodeRefused?.action === "host_storage") {
     const why =
       poolNodeRefused.code === "storage_full"
         ? "its host storage is full"
@@ -1151,7 +1222,7 @@ export async function discardProtectionAndRetry(uri, request, retry) {
 // Where an unfinished mint stopped, in the names this page's own progress
 // list uses, so "stopped at" points at a row the creator can see.
 const UNFINISHED_STAGE_LABELS = {
-  escrow_incomplete: "Encrypt & escrow",
+  escrow_incomplete: "Encrypt and protect access",
   publish_incomplete: "Store on your Home",
   approval_pending: "Wallet approval",
   approval_in_connector: "Wallet approval",
@@ -1268,7 +1339,7 @@ export function unfinishedDialogModel(answer, payTokens) {
       : `${mints.length} protections did not finish`,
     items: mints.map((entry) => ({
       entry,
-      line: `${entry.name} — protection stopped at ${
+      line: `For ${entry.name}, protection stopped at ${
         Object.hasOwn(UNFINISHED_STAGE_LABELS, entry.stage)
           ? UNFINISHED_STAGE_LABELS[entry.stage]
           : "an unfinished step"
@@ -1671,6 +1742,10 @@ function bootCreatorApp() {
     currency: document.querySelector("#currency"),
     poolRow: document.querySelector("#pool-row"),
     poolSelect: document.querySelector("#pool-select"),
+    poolReadiness: document.querySelector("#pool-readiness"),
+    poolConnectButton: document.querySelector("#pool-connect-button"),
+    poolRefresh: document.querySelector("#pool-refresh"),
+    poolRefreshButton: document.querySelector("#pool-refresh-button"),
 
     copiesInput: document.querySelector("#copies-input"),
     category: document.querySelector("#category"),
@@ -1712,6 +1787,7 @@ function bootCreatorApp() {
     listingUriText: document.querySelector("#listing-uri-text"),
     copyListingLinkButton: document.querySelector("#copy-listing-link-button"),
     openLibraryButton: document.querySelector("#open-library-button"),
+    openMarketplaceButton: document.querySelector("#open-marketplace-button"),
     resetButton: document.querySelector("#reset-button"),
 
     unfinishedDialog: document.querySelector("#unfinished-dialog"),
@@ -1731,6 +1807,9 @@ function bootCreatorApp() {
   // and the price scale comes from whichever token is chosen.
   let offeredChannels = [];
   let offeredPayTokens = [];
+  let offeredPools = [];
+  let poolsReady = false;
+  let confirmedPoolMessage = "";
   let customThumbnail = null;
   // All three are connected. The method travels with the listing terms and
   // decides the channel's `opType`: free creates no operative at all, buy once
@@ -1798,8 +1877,123 @@ function bootCreatorApp() {
   }
 
   async function refreshRecoveryConfigured() {
-    // Creator launch tokens cannot read Home recovery status; the nudge stays dismissible without a 403 probe.
-    recoveryConfigured = false;
+    try {
+      const response = await fetch(CREATOR_RECOVERY_API, {
+        headers: { accept: "application/json", "x-elastos-home-token": homeToken },
+      });
+      const body = await response.json().catch(() => ({}));
+      recoveryConfigured = response.ok && body.recovery_configured === true;
+    } catch {
+      recoveryConfigured = false;
+    }
+  }
+
+  function requestHomePasskeyStepUp(operation, request) {
+    return new Promise((resolve, reject) => {
+      if (!homeToken || !homeParentOrigin || !window.top || window.top === window) {
+        reject(new Error("Open Creator from Home to confirm this action."));
+        return;
+      }
+      const requestId = window.crypto?.randomUUID?.()
+        || `passkey-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const finish = (error, token) => {
+        window.removeEventListener("message", receive);
+        window.clearTimeout(timer);
+        if (error) reject(error);
+        else resolve(token);
+      };
+      const receive = (event) => {
+        if (event.origin !== homeParentOrigin || event.source !== window.top) return;
+        const result = event.data;
+        if (
+          result?.type !== "elastos.home.passkey-step-up.result/v1" ||
+          result.requestId !== requestId
+        ) return;
+        const stepUpToken = typeof result.stepUpToken === "string" ? result.stepUpToken.trim() : "";
+        const expectedKeys = stepUpToken
+          ? ["requestId", "stepUpToken", "type"]
+          : ["error", "requestId", "type"];
+        const actualKeys = result && typeof result === "object" && !Array.isArray(result)
+          ? Object.keys(result).sort()
+          : [];
+        if (
+          actualKeys.length !== expectedKeys.length ||
+          !actualKeys.every((key, index) => key === expectedKeys[index])
+        ) {
+          finish(new Error("Passkey confirmation returned an invalid result."));
+          return;
+        }
+        finish(
+          stepUpToken ? null : new Error(result.error || "Passkey confirmation was refused."),
+          stepUpToken,
+        );
+      };
+      window.addEventListener("message", receive);
+      const timer = window.setTimeout(
+        () => finish(new Error("Passkey confirmation timed out.")),
+        120000,
+      );
+      window.top.postMessage({
+        type: "elastos.home.passkey-step-up.request/v1",
+        homeToken,
+        operation,
+        request,
+        requestId,
+      }, homeParentOrigin);
+    });
+  }
+
+  async function connectDefaultHostingPool() {
+    if (submitting || els.poolConnectButton?.disabled) return;
+    const request = defaultPoolConnectIntent();
+    els.poolConnectButton.disabled = true;
+    setStatus("Confirm the default hosting pool with your passkey...");
+    try {
+      const stepUpToken = await requestHomePasskeyStepUp(DEFAULT_POOL_CONNECT_OPERATION, request);
+      const response = await fetch(DEFAULT_POOL_CONNECT_API, {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          "x-elastos-home-token": homeToken,
+        },
+        body: JSON.stringify({ ...request, step_up_token: stepUpToken }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok || body.configured !== true) {
+        throw new Error(body.detail || body.error || "The default hosting pool could not be connected.");
+      }
+      confirmedPoolMessage = body.connected === true
+        ? "Default hosting pool connected."
+        : "This Home already uses the default hosting pool.";
+      els.poolReadiness.classList.add("hidden");
+      els.poolRefresh.classList.remove("hidden");
+      await refreshConnectedPool();
+    } catch (error) {
+      setStatus(String(error?.message || "The default hosting pool could not be connected."), "err");
+    } finally {
+      if (els.poolConnectButton) els.poolConnectButton.disabled = false;
+      refreshSubmitEnabled();
+    }
+  }
+
+  async function refreshConnectedPool() {
+    if (!confirmedPoolMessage || els.poolRefreshButton.disabled) return;
+    els.poolRefreshButton.disabled = true;
+    setStatus("Refreshing hosting pools...");
+    try {
+      await loadChannels();
+      if (confirmedPoolMessage) {
+        setStatus(confirmedPoolMessage + " The pool is not in Creator’s list yet.");
+      }
+    } catch {
+      if (confirmedPoolMessage) {
+        renderChannels("Channel list unavailable. Type the address instead.", "Unavailable");
+        setStatus(confirmedPoolMessage + " Creator couldn’t refresh the hosting pool list.", "err");
+      }
+    } finally {
+      els.poolRefreshButton.disabled = false;
+    }
   }
 
   function handleCreatorShellNavigate(event) {
@@ -2138,6 +2332,12 @@ function bootCreatorApp() {
     });
 
     els.royaltyAdd.addEventListener("click", () => addRoyaltyRow("", ""));
+    els.poolConnectButton?.addEventListener("click", () => {
+      void connectDefaultHostingPool();
+    });
+    els.poolRefreshButton.addEventListener("click", () => {
+      void refreshConnectedPool();
+    });
 
     els.previewEnabled.addEventListener("change", () => {
       els.previewControls.classList.toggle("hidden", !els.previewEnabled.checked);
@@ -2207,6 +2407,7 @@ function bootCreatorApp() {
       copyListingLink();
     });
     els.openLibraryButton.addEventListener("click", openLibrary);
+    els.openMarketplaceButton?.addEventListener("click", openMarketplace);
     els.resetButton.addEventListener("click", resetForAnotherFile);
   }
 
@@ -2327,20 +2528,11 @@ function bootCreatorApp() {
    * the creator. Only a split naming real addresses is worth sending.
    */
   function collectRoyaltyUnits() {
-    const rows = Array.from(els.royaltyRows.querySelectorAll(".royalty-row"))
-      .filter((row) => row.dataset.protocol !== "true")
-      .map((row) => ({
-        address: row.querySelector(".ry-addr").value.trim().toLowerCase(),
-        units: Math.round((Number.parseFloat(row.querySelector(".ry-pct").value) || 0) * 10),
-      }));
-    if (!rows.length || !rows.every((row) => EVM_ADDRESS_RE.test(row.address))) {
-      return null;
+    const validation = royaltySplitValidation(collectRoyaltyRows());
+    if (!validation.ok) {
+      throw new Error(validation.message);
     }
-    const total = rows.reduce((sum, row) => sum + row.units, 0);
-    if (total !== CREATOR_ROYALTY_UNITS) {
-      return null;
-    }
-    return rows;
+    return validation.royalties;
   }
 
   // Base64 without a data: URL round trip, and in chunks: a single
@@ -2470,9 +2662,9 @@ function bootCreatorApp() {
     return Array.from(els.royaltyRows.querySelectorAll(".royalty-row"))
       .map((row) => ({
         address: row.querySelector(".ry-addr").value.trim(),
-        royalty: Number.parseFloat(row.querySelector(".ry-pct").value) || 0,
-      }))
-      .filter((row) => row.address || row.royalty);
+        royalty: row.querySelector(".ry-pct").value,
+        protocol: row.dataset.protocol === "true",
+      }));
   }
 
   // Reverts a percent field to its last accepted value if the committed edit
@@ -2500,12 +2692,17 @@ function bootCreatorApp() {
     if (!rows.length) {
       els.royaltyTotal.textContent = "";
       els.royaltyTotal.className = "royalty-total";
+      refreshSubmitEnabled();
       return;
     }
+    const validation = royaltySplitValidation(rows);
     const { sum, ok, overLimit } = summarizeRoyaltyRows(rows);
     let text;
     let variant = "";
-    if (overLimit) {
+    if (!validation.ok) {
+      text = validation.message;
+      variant = "bad";
+    } else if (overLimit) {
       text = `Total royalty is ${sum.toFixed(1)}% — must not exceed 100%.`;
       variant = "bad";
     } else if (ok) {
@@ -2516,6 +2713,7 @@ function bootCreatorApp() {
     }
     els.royaltyTotal.textContent = text;
     els.royaltyTotal.className = `royalty-total ${variant}`.trim();
+    refreshSubmitEnabled();
   }
 
   // -- Submission gate -------------------------------------------------------
@@ -2539,10 +2737,7 @@ function bootCreatorApp() {
       // capability comes from the token, never from the route.
       headers: { accept: "application/json", "x-elastos-home-token": homeToken },
     });
-    if (!response.ok) {
-      renderChannels("Channel list unavailable — type the address instead.");
-      return;
-    }
+    if (!response.ok) throw new Error("Channel list unavailable.");
     const answer = await response.json();
     offeredChannels = Array.isArray(answer.channels) ? answer.channels : [];
     offeredPayTokens = Array.isArray(answer.payTokens) ? answer.payTokens : [];
@@ -2654,6 +2849,8 @@ function bootCreatorApp() {
     if (!els.poolSelect || !els.poolRow) {
       return;
     }
+    offeredPools = pools;
+    poolsReady = true;
     els.poolSelect.replaceChildren();
     for (const pool of pools) {
       const option = document.createElement("option");
@@ -2662,6 +2859,13 @@ function bootCreatorApp() {
       els.poolSelect.append(option);
     }
     els.poolRow.classList.toggle("hidden", pools.length < 2);
+    if (pools.length && confirmedPoolMessage) {
+      setStatus(confirmedPoolMessage, "ok");
+      confirmedPoolMessage = "";
+    }
+    els.poolReadiness?.classList.toggle("hidden", pools.length > 0 || Boolean(confirmedPoolMessage));
+    els.poolRefresh.classList.toggle("hidden", !confirmedPoolMessage);
+    refreshSubmitEnabled();
   }
 
   function selectedPoolDid() {
@@ -2758,6 +2962,8 @@ function bootCreatorApp() {
       fileRefusal: source ? Boolean(fileTypeRefusal(source.name)) : false,
       termsValid: Boolean(validCopiesAndPrice()),
       resellerValid: validResellerCut(),
+      royaltiesValid: !isPaidMethod() || royaltySplitValidation(collectRoyaltyRows()).ok,
+      poolReady: poolsReady && offeredPools.length > 0,
     });
   }
 
@@ -2825,6 +3031,10 @@ function bootCreatorApp() {
       !source ||
       fileTypeRefusal(source.name)
     ) {
+      return;
+    }
+    if (!poolsReady || offeredPools.length === 0) {
+      setStatus("Connect a hosting pool before uploading this file.", "err");
       return;
     }
     const terms = validCopiesAndPrice();
@@ -3118,6 +3328,10 @@ function bootCreatorApp() {
       els.copyListingLinkButton.classList.toggle("hidden", !lastListingShareLink);
       els.copyListingLinkButton.disabled = !lastListingShareLink;
     }
+    if (els.openMarketplaceButton) {
+      els.openMarketplaceButton.classList.toggle("hidden", !lastListingShareLink);
+      els.openMarketplaceButton.disabled = !lastListingShareLink;
+    }
     if (settled && settled.before) {
       setStatus("Already listed.", "ok");
       els.successTitle.textContent = "Already listed.";
@@ -3299,7 +3513,11 @@ function bootCreatorApp() {
     discard.addEventListener("click", () => {
       void discardAndRetry(discard, targetUri, sourceFile);
     });
-    els.recoveryActions.append(discard);
+    const warning = document.createElement("p");
+    warning.className = "hint";
+    warning.textContent =
+      "Check Wallet first. If you already confirmed the transaction, starting over can mint the file twice.";
+    els.recoveryActions.append(warning, discard);
     els.recoveryActions.classList.remove("hidden");
   }
 
@@ -3345,7 +3563,7 @@ function bootCreatorApp() {
     applyServerProgress(error?.progress);
     const failed = failedStageFrom(error?.progress);
     if (failed) setStage(failed, "err");
-    const actionable = creatorPublicErrorMessage(error?.detail || error?.message);
+    const actionable = creatorPublicErrorMessage(error?.detail || error?.message, error);
     setStatus(String(actionable || "Protecting this file failed."), "err");
     clearFailureDetails();
     renderFailureDetails(error);
@@ -3364,7 +3582,7 @@ function bootCreatorApp() {
     finalityPending = false;
     els.fileInput.value = "";
     els.dropTitle.textContent = "Choose a file";
-    els.dropMetaText.textContent = "Any file · click or drop";
+    els.dropMetaText.textContent = "Supported file types · click or drop";
     els.dropBadge.textContent = "";
     els.dropBadge.classList.add("hidden");
     els.drop.classList.remove("over");
@@ -3401,6 +3619,10 @@ function bootCreatorApp() {
       els.copyListingLinkButton.classList.add("hidden");
       els.copyListingLinkButton.disabled = true;
     }
+    if (els.openMarketplaceButton) {
+      els.openMarketplaceButton.classList.add("hidden");
+      els.openMarketplaceButton.disabled = true;
+    }
     if (els.listingUriText) {
       els.listingUriText.textContent = "";
       els.listingUriText.hidden = true;
@@ -3418,6 +3640,16 @@ function bootCreatorApp() {
     if (homeParentOrigin && window.top && window.top !== window) {
       window.top.postMessage({ type: "home:open-target", target: "library", homeToken }, homeParentOrigin);
     }
+  }
+
+  function openMarketplace() {
+    if (!lastListingShareLink || !homeParentOrigin || !window.top || window.top === window) return;
+    window.top.postMessage({
+      type: "home:open-target",
+      target: "marketplace",
+      query: { listing_uri: lastListingShareLink },
+      homeToken,
+    }, homeParentOrigin);
   }
 
   // -- Library upload transport, copied verbatim (see file header) --------

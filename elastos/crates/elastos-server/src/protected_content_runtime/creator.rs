@@ -2846,11 +2846,48 @@ pub(crate) fn rebuild_staged_remote_dash(
     kid: ContentAccessIdV1,
     expected_header: &CustodyProtectionHeader,
 ) -> anyhow::Result<CencDashMediaIdentityV2> {
+    let shape = renditions
+        .iter()
+        .map(|rendition| {
+            let kind = CencDashRenditionKindV2::from_code(rendition.kind)
+                .ok_or_else(|| anyhow::anyhow!("seal_layout_invalid"))?;
+            Ok((kind, u32::try_from(rendition.segment_lengths.len())?))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let (head, mpd) = verified_staged_dash_metadata(directory, &shape, kid, expected_header)?;
+    for (relative, expected) in [
+        (PROTECTED_CONTENT_V2_IDENTITY_PATH, head.canonical_bytes()?),
+        (PROTECTED_CONTENT_V2_MPD_PATH, mpd.into_bytes()),
+    ] {
+        match fs::symlink_metadata(directory.join(relative)) {
+            Ok(_) => {
+                let recorded = read_runtime_media_prepared_part(
+                    &directory.join(relative),
+                    true,
+                    expected.len() as u64,
+                )?;
+                anyhow::ensure!(recorded == expected, "seal_staging_mismatch");
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                write_protected_content_staging_file(directory, relative, &expected)?
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    verify_protected_content_dash_directory_shape(directory, &head)?;
+    Ok(head)
+}
+
+/// Derive both public descriptors from the protected bytes and signed custody routing.
+fn verified_staged_dash_metadata(
+    directory: &Path,
+    renditions: &[(CencDashRenditionKindV2, u32)],
+    kid: ContentAccessIdV1,
+    expected_header: &CustodyProtectionHeader,
+) -> anyhow::Result<(CencDashMediaIdentityV2, String)> {
     let mut declarations = Vec::with_capacity(renditions.len());
     let mut inits = Vec::with_capacity(renditions.len());
-    for rendition in renditions {
-        let kind = CencDashRenditionKindV2::from_code(rendition.kind)
-            .ok_or_else(|| anyhow::anyhow!("seal_layout_invalid"))?;
+    for &(kind, segment_count) in renditions {
         let init = read_runtime_media_prepared_part(
             &directory.join(runtime_media_dash_init_path(kind)),
             true,
@@ -2860,7 +2897,7 @@ pub(crate) fn rebuild_staged_remote_dash(
             kind,
             kid,
             &init,
-            u32::try_from(rendition.segment_lengths.len())?,
+            segment_count,
         )?);
         inits.push(init);
     }
@@ -2901,27 +2938,120 @@ pub(crate) fn rebuild_staged_remote_dash(
             })
             .collect::<Vec<_>>(),
     )?;
-    for (relative, expected) in [
-        (PROTECTED_CONTENT_V2_IDENTITY_PATH, head.canonical_bytes()?),
-        (PROTECTED_CONTENT_V2_MPD_PATH, mpd.into_bytes()),
-    ] {
-        match fs::symlink_metadata(directory.join(relative)) {
-            Ok(_) => {
-                let recorded = read_runtime_media_prepared_part(
-                    &directory.join(relative),
-                    true,
-                    expected.len() as u64,
-                )?;
-                anyhow::ensure!(recorded == expected, "seal_staging_mismatch");
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                write_protected_content_staging_file(directory, relative, &expected)?
-            }
-            Err(error) => return Err(error.into()),
-        }
+    Ok((head, mpd))
+}
+
+/// Check a complete, received IPFS folder against the exact share this node accepted.
+/// The Carrier caller independently checks minter admission and the managed import CID.
+pub(crate) fn verify_mint_replica_directory(
+    directory: &Path,
+    manifest: &crate::content::ContentObjectManifest,
+    share: &elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
+) -> anyhow::Result<()> {
+    const INVALID: &str = "protected mint replica does not match its signed content";
+    share.verify_signature()?;
+    let envelope = share.key_envelope();
+    let encrypted = envelope.encrypted_content();
+    let expected_object = runtime_protected_content_id(encrypted)?;
+    anyhow::ensure!(
+        manifest.object_did.as_deref() == Some(expected_object.as_str()),
+        INVALID
+    );
+    let publisher = manifest
+        .publisher_did
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!(INVALID))?;
+    ProfileIdentityV1::from_did_key(publisher)?;
+
+    // Content writes compact JSON for staged publishes and pretty JSON for directory publishes.
+    // Accept the two producer encodings. The outer descriptor cannot carry extra fields.
+    let outer = crate::content::CONTENT_OBJECT_MANIFEST_PATH;
+    let encoded = read_runtime_media_prepared_part(
+        &directory.join(outer),
+        true,
+        crate::content::MAX_LOCAL_OBJECT_MANIFEST_BYTES,
+    )?;
+    anyhow::ensure!(
+        encoded == serde_json::to_vec(manifest)? || encoded == serde_json::to_vec_pretty(manifest)?,
+        INVALID
+    );
+    let mut actual_paths = protected_content_dash_directory_paths(directory)?;
+    anyhow::ensure!(actual_paths.remove(outer), INVALID);
+    let recorded_paths: std::collections::BTreeSet<_> = manifest
+        .files
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    anyhow::ensure!(actual_paths == recorded_paths, INVALID);
+
+    if actual_paths.contains(PROTECTED_CONTENT_OBJECT_EPC1_PATH) {
+        let mut epc =
+            open_runtime_media_source_file(&directory.join(PROTECTED_CONTENT_OBJECT_EPC1_PATH))?;
+        // EPC1 has no separate KID field. Its accepted share binds the signed KID to
+        // the digest and length of the entire framed stream, including this header.
+        let (header, prefix_len) =
+            elastos_protected_content_custody::AuthenticatedChunkPayloadHeaderV1::verify_framed_ciphertext(
+                &mut epc, encrypted,
+            )?;
+        let object = ChunkedPayloadObjectIdentityV1::new(
+            encrypted.clone(),
+            header.content_type(),
+            header.plaintext_bytes(),
+            u32::try_from(prefix_len)?,
+        )?;
+        protected_content_object_manifest_files(manifest, &object)?;
+        let descriptor = protected_content_object_manifest_bytes(&object)?;
+        let bytes = read_runtime_media_prepared_part(
+            &directory.join(PROTECTED_CONTENT_OBJECT_MANIFEST_PATH),
+            true,
+            descriptor.len() as u64,
+        )?;
+        anyhow::ensure!(bytes == descriptor, INVALID);
+    } else {
+        let bytes = read_runtime_media_prepared_part(
+            &directory.join(PROTECTED_CONTENT_V2_IDENTITY_PATH),
+            true,
+            elastos_protected_content_provider_contracts::MAX_CENC_DASH_MEDIA_IDENTITY_BYTES_V2
+                as u64,
+        )?;
+        let claimed = CencDashMediaIdentityV2::from_canonical_bytes(&bytes)?;
+        anyhow::ensure!(
+            claimed.default_kid() == share.content_access_id()
+                && claimed.encrypted_content() == encrypted,
+            INVALID
+        );
+        verify_protected_content_dash_manifest(manifest, &claimed)?;
+        let shape = claimed
+            .renditions()
+            .iter()
+            .map(|r| (r.kind(), r.segment_count()))
+            .collect::<Vec<_>>();
+        let route = CustodyProtectionHeader::new(
+            share.content_access_id(),
+            &envelope.custody_pool(),
+            &envelope.custody_epoch(),
+            &envelope.custody_committee_authorization(),
+            CencMediaSuite::DashV2,
+        );
+        // Rebuild the ciphertext-stream digest in rendition/segment order and the MPD
+        // from the proven timelines. The signed stream digest alone excludes the MPD.
+        let (actual, mpd) =
+            verified_staged_dash_metadata(directory, &shape, share.content_access_id(), &route)?;
+        anyhow::ensure!(actual == claimed, INVALID);
+        let recorded = read_runtime_media_prepared_part(
+            &directory.join(PROTECTED_CONTENT_V2_MPD_PATH),
+            true,
+            mpd.len() as u64,
+        )?;
+        anyhow::ensure!(recorded == mpd.as_bytes(), INVALID);
+        let mpd_file = manifest
+            .files
+            .iter()
+            .find(|file| file.path == PROTECTED_CONTENT_V2_MPD_PATH)
+            .ok_or_else(|| anyhow::anyhow!(INVALID))?;
+        crate::content::verify_content_object_file(&expected_object, mpd_file, &recorded)?;
     }
-    verify_protected_content_dash_directory_shape(directory, &head)?;
-    Ok(head)
+    Ok(())
 }
 
 /// The object directory's descriptor file, mirroring the role
@@ -3353,35 +3483,35 @@ pub async fn publish_and_verify_protected_content_object_availability(
     requirement: &RuntimeContentAvailabilityRequirement,
     now_unix_seconds: impl Fn() -> u64,
 ) -> anyhow::Result<RuntimeVerifiedContentAvailability> {
+    publish_and_verify_mint_object_availability(
+        registry,
+        protected_content_dir,
+        object_identity,
+        requirement,
+        None,
+        now_unix_seconds,
+    )
+    .await
+}
+
+pub(super) async fn publish_and_verify_mint_object_availability(
+    registry: &ProviderRegistry,
+    protected_content_dir: &Path,
+    object_identity: &ChunkedPayloadObjectIdentityV1,
+    requirement: &RuntimeContentAvailabilityRequirement,
+    replicas: Option<&PreparedPoolMint<'_>>,
+    now_unix_seconds: impl Fn() -> u64,
+) -> anyhow::Result<RuntimeVerifiedContentAvailability> {
     validate_protected_content_availability_requirement(requirement)?;
     verify_protected_content_object_directory(protected_content_dir, object_identity)?;
-    let publish_requirements = crate::content::ContentPublishRequirements::new(
-        requirement.minimum_replicas(),
-        protected_content_live_proof_required(requirement.minimum_replicas()),
-    )?
-    .with_availability_policy(requirement.policy())?;
     // Each leg is timed separately. This step is the one a creator watches as
     // a stalled "Encrypt & escrow", and it is four different pieces of work:
     // publishing and replicating the ciphertext, then reading back a receipt,
     // a manifest and every file to prove it landed. Without this split the
     // only honest thing anyone can say about a slow publish is its total.
-    let phase = RuntimeCustodyPhase::begin(
-        "content_publish",
-        protected_content_dir.display().to_string(),
-    );
-    let content_cid = crate::content::publish_directory_via_provider_with_kind_and_requirements(
-        registry,
-        protected_content_dir,
-        PROTECTED_CONTENT_OBJECT_KIND,
-        Some(requirement.expected_object_identity()),
-        Some(requirement.expected_publisher_did()),
-        publish_requirements,
-    )
-    .await?;
-    phase.ok();
-    let phase = RuntimeCustodyPhase::begin("availability_receipt", &content_cid);
-    let receipt = fetch_content_availability_receipt(registry, &content_cid).await?;
-    phase.ok();
+    let (content_cid, receipt) =
+        publish_protected_mint_directory(registry, protected_content_dir, requirement, replicas)
+            .await?;
     let phase = RuntimeCustodyPhase::begin("object_manifest", &content_cid);
     let manifest = crate::content::fetch_content_object_manifest(registry, &content_cid).await?;
     phase.ok();
@@ -4328,6 +4458,15 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
         mint_pool.completed_local_mint,
     )?;
     if let Some(mint_id) = mint_intent.completed_mint_id() {
+        restore_completed_pool_mint(
+            data_dir,
+            &registry,
+            mint_id,
+            mint_intent.request_id(),
+            used_pool.as_ref(),
+            &device_key,
+        )
+        .await?;
         return load_completed_runtime_mint_object_facts(&mint_journal, &input, mint_id);
     }
     if remote_enabled {
@@ -4351,6 +4490,15 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
     }
     if mint_intent.protect_settled_closed_before_draft() {
         if let Some(mint_id) = adopt_settled_runtime_mint_record(&mint_journal, &mint_intent)? {
+            restore_completed_pool_mint(
+                data_dir,
+                &registry,
+                mint_id,
+                mint_intent.request_id(),
+                used_pool.as_ref(),
+                &device_key,
+            )
+            .await?;
             return load_completed_runtime_mint_object_facts(&mint_journal, &input, mint_id);
         }
     }
@@ -4412,13 +4560,16 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
     )
     .map_err(|_| anyhow::anyhow!("Runtime custody mint coordinator is invalid"))?
     .with_dispatch_clock(crate::auth::now_ts);
-    if let Some(descriptor) = &used_pool {
-        coordinator = coordinator.with_pool_provisioning(
-            elastos_protected_content_runtime::RuntimeMintPoolProvisioning::new(
-                descriptor.clone(),
-                mint_intent.content_access_id(),
-            ),
-        );
+    let replicas = PreparedPoolMint::prepare(
+        data_dir,
+        &mint_draft,
+        used_pool.as_ref(),
+        policy.body(),
+        &device_key,
+        mint_intent.request_id(),
+    )?;
+    if let Some(mint) = &replicas {
+        coordinator = coordinator.with_pool_provisioning(mint.provisioning());
     }
     let step = RuntimeMintStep::begin("custody_provision", &request_id);
     match coordinator
@@ -4442,9 +4593,6 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
         mint_id = %hex::encode(mint_draft.mint_id().as_bytes()),
         "runtime custody publish: object custody provisioned"
     );
-    if let Some(descriptor) = &used_pool {
-        record_runtime_pool_mint(data_dir, &mint_draft, descriptor, &device_key)?;
-    }
     let content_id = runtime_protected_content_id(mint_draft.encrypted_content())?;
     let publisher_profile_did = load_runtime_custody_profile_did(data_dir, &input.principal_id)?;
     let requirement = RuntimeContentAvailabilityRequirement::new(
@@ -4464,11 +4612,12 @@ pub(crate) async fn publish_runtime_custody_library_object_content(
     // a creator sees as a stalled "Encrypt & escrow", because the whole server
     // round trip is one request from the browser's side.
     let step = RuntimeMintStep::begin("availability_publish", &request_id);
-    let evidence = publish_and_verify_protected_content_object_availability(
+    let evidence = publish_and_verify_mint_object_availability(
         registry.as_ref(),
         protected.staging.path(),
         &protected.object_identity,
         &requirement,
+        replicas.as_ref(),
         crate::auth::now_ts,
     )
     .await

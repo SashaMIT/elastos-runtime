@@ -879,6 +879,49 @@ impl elastos_runtime::provider::ProviderCarrierInvoker for DescriptorDispatchCar
     }
 }
 
+async fn serving_descriptor(
+    owner: PathBuf,
+    descriptor: SignedPoolDescriptorAnyV1,
+) -> (Arc<ProviderRegistry>, Arc<CurrentDescriptorProvider>) {
+    let served = Arc::new(CurrentDescriptorProvider {
+        descriptor,
+        describe_calls: Default::default(),
+    });
+    let remote = Arc::new(ProviderRegistry::new());
+    remote
+        .register_runtime_provider_target(TARGET_CUSTODY_POOL, served.clone())
+        .await
+        .unwrap();
+    std::fs::write(owner.join("config.toml"), "protected_content = true\n").unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .set_carrier_invoker(Arc::new(DescriptorDispatchCarrier {
+            remote,
+            remote_home: owner,
+            source: iroh::SecretKey::from_bytes(&[0x79; 32]).public(),
+        }))
+        .await;
+    (registry, served)
+}
+
+/// An isolated peer serving a currently valid, signed default pool descriptor.
+pub(crate) async fn serving_default_pool_for_test(
+    owner: PathBuf,
+) -> (String, Arc<ProviderRegistry>) {
+    let now = crate::auth::now_ts();
+    let descriptor = pool_descriptor_with(
+        &pool_bundle(xwing, now),
+        1,
+        ServePolicyV1::DEFAULT,
+        None,
+        runtime_issuer(0x43),
+        now,
+    );
+    let address = address_for(pool_did());
+    let (registry, _) = serving_descriptor(owner, descriptor.into()).await;
+    (address, registry)
+}
+
 /// A same-epoch update is needed even while a cached descriptor verifies and
 /// has more than a day left: real nodes may already enforce the next sequence.
 #[tokio::test]
@@ -916,24 +959,7 @@ async fn live_same_epoch_reader_refreshes_current_descriptor_before_release() {
     assert!(!high_water
         .admits(stale.pool().issuer().as_bytes(), stale.sequence())
         .unwrap());
-    let served = Arc::new(CurrentDescriptorProvider {
-        descriptor: current.clone(),
-        describe_calls: Default::default(),
-    });
-    let remote = Arc::new(ProviderRegistry::new());
-    remote
-        .register_runtime_provider_target(TARGET_CUSTODY_POOL, served.clone())
-        .await
-        .unwrap();
-    std::fs::write(owner.join("config.toml"), "protected_content = true\n").unwrap();
-    let registry = Arc::new(ProviderRegistry::new());
-    registry
-        .set_carrier_invoker(Arc::new(DescriptorDispatchCarrier {
-            remote,
-            remote_home: owner,
-            source: iroh::SecretKey::from_bytes(&[0x79; 32]).public(),
-        }))
-        .await;
+    let (registry, served) = serving_descriptor(owner, current.clone()).await;
     // This is the production resolver an independent reader's Open uses.
     let resolved = home_pool_resolver(&reader, registry)
         .resolve(&item, &[], now)

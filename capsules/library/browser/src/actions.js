@@ -159,17 +159,17 @@ export function createLibraryActions({
       return;
     }
     if (isRuntimeCustodyProtected(object)) {
-      if (openProtectedContent(object)) {
+      if (await openProtectedContent(object)) {
         return;
       }
       setStatus("Protected content is unavailable.");
       return;
     }
-    if (isArchiveObject(object) && openWithViewer(object, "archive-manager")) {
+    if (isArchiveObject(object) && (await openWithViewer(object, "archive-manager"))) {
       return;
     }
     const viewer = viewerOptions(object)[0];
-    if (viewer && openWithViewer(object, viewer.id)) {
+    if (viewer && (await openWithViewer(object, viewer.id))) {
       return;
     }
     if (canPreviewObject(object)) {
@@ -191,15 +191,15 @@ export function createLibraryActions({
     return object?.metadata?.protected_content?.schema === RUNTIME_CUSTODY_METADATA_SCHEMA;
   }
 
-  function openProtectedContent(object) {
+  async function openProtectedContent(object) {
     const mintId = String(object?.metadata?.protected_content?.mint_id || "").trim();
     if (!MINT_ID_HEX_RE.test(mintId)) {
       return false;
     }
-    return openTarget(viewerForProtectedContent(object), { mint_id: mintId });
+    return Boolean(await openTarget(viewerForProtectedContent(object), { mint_id: mintId }));
   }
 
-  function openWithViewer(object, viewer) {
+  async function openWithViewer(object, viewer) {
     if (!viewer) return false;
     const query = {
       objectUri: object.uri,
@@ -212,7 +212,7 @@ export function createLibraryActions({
     if (viewer === "archive-manager" && object.metadata?.archive_support) {
       query.archiveSupport = JSON.stringify(object.metadata.archive_support);
     }
-    return openTarget(viewer, query);
+    return Boolean(await openTarget(viewer, query));
   }
 
   // Chat's Community posts a Library file by its address and revision, so it

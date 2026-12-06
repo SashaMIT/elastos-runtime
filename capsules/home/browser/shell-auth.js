@@ -1,10 +1,12 @@
 import { createHomeWalletSignin } from "./wallet-signin-view.mjs?v=wallet-signin-2";
 import {
+  SYSTEM_APP_ID,
   clearHomeAuthorityToken,
   fetchJson,
   setHomeAuthorityToken,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
 import { ownerRecoveryCommand } from "./owner-recovery-command.js?v=home-update-20261003a";
+import { LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, readRecoveryKitFile, recoveryKitKind, RECOVERY_KIT_SIZE_MESSAGE } from "./recovery-kit-file.js";
 
 const unlockPanel = document.querySelector("#home-unlock");
 const unlockFace = document.querySelector(".home-unlock-face");
@@ -35,7 +37,6 @@ const recoveryPasswordLabel = document.querySelector("#home-recovery-password-la
 const recoverOwner = document.querySelector("#home-recover-owner");
 const ownerRecoveryCode = document.querySelector("#home-owner-recovery-code");
 const ownerRecoveryCodeLabel = document.querySelector("#home-owner-recovery-code-label");
-const MAX_RECOVERY_KIT_BYTES = 1024 * 1024;
 const RECOVERY_SELECTION_MS = 10 * 60 * 1000;
 const FULL_RECOVERY_IMPORT_STEP_UP_SCHEMA = "elastos.full-recovery-bundle.import.step-up-intent/v1";
 let recoveryKit = null;
@@ -315,6 +316,15 @@ export async function signOutHome() {
   } finally {
     clearHomeAuthorityToken();
   }
+}
+
+const PASSKEY_STEP_UP_TARGETS = new Set(["custody", "inbox", SYSTEM_APP_ID, "wallet"]);
+
+export function canRequestAppPasskeyStepUp(targetId, operation) {
+  if (targetId === "creator" || targetId === "marketplace") {
+    return operation === "protected_content.default_pool.connect";
+  }
+  return PASSKEY_STEP_UP_TARGETS.has(targetId);
 }
 
 export async function requestPasskeyStepUp(appToken, operation, request, { signal } = {}) {
@@ -735,14 +745,17 @@ async function selectRecoveryKit() {
   if (!file || busy) { renderEnrollmentChoice(); return; }
   const version = recoverySelectionVersion;
   try {
-    if (file.size > MAX_RECOVERY_KIT_BYTES) throw new Error("Recovery Kit exceeds the 1 MB limit.");
-    const imported = JSON.parse(await file.text());
+    const imported = await readRecoveryKitFile(file);
     if (version !== recoverySelectionVersion || enrollmentPurpose !== "recover" || busy) return;
-    const encrypted = imported?.schema === "elastos.full-recovery-bundle.package/v1";
-    if (!encrypted && imported?.schema !== "elastos.full-recovery-bundle/v1") {
+    const kind = recoveryKitKind(imported);
+    const encrypted = kind === "package";
+    const staged = imported?.schema === LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA;
+    if (!kind) {
       throw new Error("Choose a full Recovery Kit JSON file.");
     }
-    if (!encrypted && !imported.people_identity?.profile_authority_bundle) {
+    const profile = imported?.people_identity?.profile_authority_bundle;
+    const hasProfile = staged ? imported.has_profile : profile && typeof profile === "object" && !Array.isArray(profile);
+    if (!encrypted && !hasProfile) {
       setUnlockStatus("This kit has no signed Profile or name. Choose a newer kit that includes your Profile.", "error");
       renderEnrollmentChoice();
       return;
@@ -756,14 +769,16 @@ async function selectRecoveryKit() {
       setUnlockStatus("Recovery Kit selection expired. Choose the kit again.", "muted");
     }, RECOVERY_SELECTION_MS);
     // The picker is cleared above, so the status names the accepted file.
-    const selected = file.name ? `Kit selected: ${file.name}.` : "Kit selected.";
+    const selected = staged ? "Local archive reference selected."
+      : (file.name ? `Kit selected: ${file.name}.` : "Kit selected.");
     setUnlockStatus(encrypted ? `${selected} Enter its password, then continue with your passkey.`
       : `${selected} Continue with your passkey to recover this account.`, "muted");
     if (encrypted) recoveryPassword?.focus();
-  } catch (_) {
+  } catch (error) {
     if (version !== recoverySelectionVersion) return;
     clearRecoverySelection();
-    setUnlockStatus("Choose a valid full Recovery Kit JSON file, up to 1 MB.", "error");
+    setUnlockStatus(error.message === RECOVERY_KIT_SIZE_MESSAGE ? RECOVERY_KIT_SIZE_MESSAGE
+      : "Choose a valid full Recovery Kit JSON file.", "error");
   }
   renderEnrollmentChoice();
 }
@@ -811,7 +826,7 @@ async function completeEnrollmentRecovery() {
     localhost_root: status.localhost_root,
     reassign_to_current_principal: true,
   };
-  if (selectedKit?.schema === "elastos.full-recovery-bundle.package/v1") {
+  if (recoveryKitKind(selectedKit) === "package") {
     request.package = selectedKit;
     request.password = password;
   } else {
@@ -826,6 +841,7 @@ async function completeEnrollmentRecovery() {
     password: request.password ?? null,
     reassign_to_current_principal: Boolean(request.reassign_to_current_principal),
     did_recovery_proof: request.did_recovery_proof ?? null,
+    require_profile: true,
   };
   const importBody = JSON.stringify(importApprovalIntent);
   const stepUpToken = await requestPasskeyStepUp(
@@ -842,7 +858,7 @@ async function completeEnrollmentRecovery() {
       method: "POST", headers, body: importBody,
     });
   } catch (_) {
-    throw new Error("Recovery could not finish. Choose your kit again, check its password, and retry.");
+    throw new Error("Recovery could not finish. Choose a kit that includes your signed Profile, check its password, and retry.");
   } finally {
     delete request.password;
     clearRecoverySelection();
@@ -879,7 +895,7 @@ async function runPasskeyCreate() {
     recoveryFile?.click();
     return;
   }
-  if (recoveryKit?.schema === "elastos.full-recovery-bundle.package/v1" && !recoveryPassword?.value) {
+  if (recoveryKitKind(recoveryKit) === "package" && !recoveryPassword?.value) {
     recoveryPassword?.focus();
     setUnlockStatus("Enter the Recovery Kit password before continuing.", "error");
     return;
@@ -1017,7 +1033,7 @@ async function runOwnerRecovery() {
     recoveryFile?.click();
     return;
   }
-  if (recoveryKit.schema === "elastos.full-recovery-bundle.package/v1" && !recoveryPassword?.value) {
+  if (recoveryKitKind(recoveryKit) === "package" && !recoveryPassword?.value) {
     recoveryPassword?.focus();
     setUnlockStatus("Enter the Recovery Kit password before continuing.", "error");
     return;
@@ -1053,8 +1069,8 @@ async function runOwnerRecovery() {
       }
       throw error;
     }
-    const body = { ceremony_id: begin.ceremony_id, response: serializeCreatedCredential(credential) };
-    if (recoveryKit.schema === "elastos.full-recovery-bundle.package/v1") {
+    const body = { ceremony_id: begin.ceremony_id, response: serializeCreatedCredential(credential), require_profile: true };
+    if (recoveryKitKind(recoveryKit) === "package") {
       body.package = recoveryKit;
       body.password = recoveryPassword.value;
     } else {
@@ -1067,7 +1083,7 @@ async function runOwnerRecovery() {
         method: "POST", headers, body: JSON.stringify(body),
       });
     } catch (_) {
-      throw new Error("Recovery was not accepted. Use the Recovery Kit of this Home's owner and its password, then try again.");
+      throw new Error("Recovery was not accepted. Use the Recovery Kit of this Home's owner. Choose a kit that includes your signed Profile and check its password.");
     } finally {
       delete body.password;
     }

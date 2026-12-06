@@ -138,7 +138,7 @@ const methodContracts = [
   ["documents", "elastos.documents.editor", "document.publish", "privileged", "user", "full"],
   ["archive-manager", "elastos.archive.viewer", "entry.extract", "write", "user", "event"],
   ["chat-room", "elastos.chat.room", "guest.approve", "privileged", "user", "full"],
-  ["marketplace", "elastos.marketplace.catalog", "capsule.install", "privileged", "user", "full"],
+  ["marketplace", "elastos.marketplace.catalog", "capsules.browse", "read", "runtime_policy", "summary"],
   ["gba-ucity", "elastos.content.asset", "asset.open", "launch", "runtime_policy", "event"],
   ...["wallet-metamask", "wallet-unisat", "wallet-walletconnect"].map((name) => [name, "elastos.wallet.approval-method", "method.connect", "privileged", "user", "event"]),
   ["browser-engine-adapter", "elastos.provider.browser.engine", "launch", "launch", "runtime_policy", "event", "elastos://browser-engine/*", "launch"],
@@ -209,8 +209,8 @@ const homeCore = [
 const protectedProviders = ["protected-content-protect-provider", "media-provider", "custody-provider", "protected-content-decrypt-provider"];
 const obsolete = ["browser-engine-supervisor", "browser-native-proxy-engine", "browser-stream-bridge", "chat", "agent", "esp-shell", "capsule-inspector", "gba-engine-provider", "ai-provider", "llama-provider", "drm-provider", "rights-provider", "key-provider", "decrypt-provider"];
 const archiveAssets = ["home", "system", "services", "people", "documents", "library", "marketplace", "archive-manager", "inbox"];
-// Hidden in 0.8.0: fresh Homes do not install them; they stay published for `setup --with` and updates.
-const hiddenFromHome = ["services", "content-block-graph-provider", "creator", "custody", "elacity-player", "elacity-reader", "protected-content-protect-provider", "protected-content-decrypt-provider", "media-provider", "media-tools"];
+// Excluded from default Home install: they stay published for `setup --with` and updates.
+const hiddenFromHome = ["services", "content-block-graph-provider", "custody", "media-tools"];
 
 export function parsePublishData(shellSource, rustSource) {
   const shell = (name) => {
@@ -274,7 +274,7 @@ export function validateComponents(components, manifests) {
   for (const name of homeCore) assert(home.includes(name), `home: required component ${name}`);
   for (const name of ["availability-provider", "site-provider", "tunnel-provider", "cloudflared", "custody-provider", "gba-emulator", "gba-ucity"]) assert(!home.includes(name), `Home: ${name} is a developer --with component`);
   for (const name of hiddenFromHome) {
-    assert(!home.includes(name), `Home: ${name} is hidden in 0.8.0 and installs only with --with`);
+    assert(!home.includes(name), `Home: ${name} is hidden from default Home and installs only with --with`);
     assert(object(components.external[name]?.platforms), `${name}: hidden component stays published for --with`);
   }
   // Local AI is optional: Assistant fetches the engine and models from the signed release on demand (#217).

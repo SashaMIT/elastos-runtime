@@ -1590,7 +1590,13 @@
         "inbox",
         "chat-room",
         "assistant",
-        "model-provider"
+        "model-provider",
+        "creator",
+        "elacity-player",
+        "elacity-reader",
+        "media-provider",
+        "protected-content-protect-provider",
+        "protected-content-decrypt-provider"
       ]
     },
     "browser-host": {

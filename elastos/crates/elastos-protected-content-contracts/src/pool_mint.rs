@@ -409,6 +409,99 @@ pub enum SignedPoolMintShareAnyV1 {
     V2(SignedPoolMintShareV2),
 }
 
+impl SignedPoolMintShareAnyV1 {
+    pub fn verify_signature(&self) -> Result<(), PoolContractError> {
+        match self {
+            Self::V1(share) => share.verify_signature().map(|_| ()),
+            Self::V2(share) => share.verify_signature().map(|_| ()),
+        }
+    }
+
+    pub fn verify_for_item(
+        &self,
+        key_envelope: &KeyEnvelopeIdentityV1,
+        content_access_id: ContentAccessIdV1,
+    ) -> Result<(), PoolContractError> {
+        match self {
+            Self::V1(share) => share
+                .verify_for_item(key_envelope, content_access_id)
+                .map(|_| ()),
+            Self::V2(share) => {
+                let statement = share.verify_signature()?;
+                if statement.key_envelope() != key_envelope {
+                    return Err(ContractError::InvalidField("pool_mint_share.key_envelope").into());
+                }
+                if statement.content_access_id() != content_access_id {
+                    return Err(
+                        ContractError::InvalidField("pool_mint_share.content_access_id").into(),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn verify_for_item_on_origin(
+        &self,
+        key_envelope: &KeyEnvelopeIdentityV1,
+        content_access_id: ContentAccessIdV1,
+        origin_chain_id: u64,
+        rights_contract: [u8; 20],
+    ) -> Result<(), PoolContractError> {
+        match self {
+            Self::V1(share) => share
+                .verify_for_item(key_envelope, content_access_id)
+                .map(|_| ()),
+            Self::V2(share) => share
+                .verify_for_item_on_origin(
+                    key_envelope,
+                    content_access_id,
+                    origin_chain_id,
+                    rights_contract,
+                )
+                .map(|_| ()),
+        }
+    }
+
+    pub fn pool(&self) -> &PoolDidV1 {
+        match self {
+            Self::V1(share) => share.statement().pool(),
+            Self::V2(share) => share.statement().pool(),
+        }
+    }
+
+    pub fn minter_runtime_issuer(&self) -> RuntimeOperationIssuerKeyV1 {
+        match self {
+            Self::V1(share) => share.statement().minter_runtime_issuer(),
+            Self::V2(share) => share.statement().minter_runtime_issuer(),
+        }
+    }
+
+    pub fn key_envelope(&self) -> &KeyEnvelopeIdentityV1 {
+        match self {
+            Self::V1(share) => share.statement().key_envelope(),
+            Self::V2(share) => share.statement().key_envelope(),
+        }
+    }
+
+    pub fn content_access_id(&self) -> ContentAccessIdV1 {
+        match self {
+            Self::V1(share) => share.statement().content_access_id(),
+            Self::V2(share) => share.statement().content_access_id(),
+        }
+    }
+
+    pub fn origin(&self) -> Option<(u64, [u8; 20])> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(share) => Some((
+                share.statement().origin_chain_id(),
+                *share.statement().rights_contract(),
+            )),
+        }
+    }
+}
+
 impl CanonicalContract for SignedPoolMintShareAnyV1 {
     fn canonical_bytes(&self) -> Result<Vec<u8>, ContractError> {
         match self {

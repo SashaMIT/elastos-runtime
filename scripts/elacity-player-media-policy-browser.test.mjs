@@ -42,14 +42,15 @@ const HANDLE = "5".repeat(64);
  */
 function runtimePlayerPolicy(homeSource) {
   const source = readFileSync(capsulePolicySource, "utf8");
-  const media = source.match(/"elacity-player" => Some\(\("", format!\("([^"]+)"\)\)\)/);
+  const media = source.match(/"elacity-player" => Some\(\("", "", format!\("([^"]+)"\)\)\)/);
   const template = source.match(
     /"(sandbox allow-scripts allow-forms allow-downloads; default-src \{home_source\};[^"]*\{media\}[^"]*)"/,
   );
   assert.ok(media, "browser_capsules.rs: the elacity-player media directive was not found");
   assert.ok(template, "browser_capsules.rs: the viewer policy template was not found");
   return template[1]
-    .replaceAll("{script_eval}", "")
+    .replaceAll("{script_extra}", "")
+    .replaceAll("{img_extra}", "")
     .replaceAll("{media}", media[1])
     .replaceAll("{home_source}", homeSource);
 }
@@ -236,15 +237,15 @@ async function playUnder(policyFor, { waitForFinality = false } = {}) {
     await page.goto(`${home.origin}/apps/elacity-player/?mint_id=${MINT}#home_token=demo-home-token`);
     if (waitForFinality) {
       const overlay = page.locator("#player-overlay-text");
-      await overlay.filter({ hasText: /being finalized on chain/ }).waitFor({ timeout: 5_000 });
+      await overlay.filter({ hasText: /Your media is confirmed\. It plays on its own when it is ready/ }).waitFor({ timeout: 5_000 });
       assert.equal(home.calls.open_viewer, 1);
       assert.equal(home.calls.read_viewer, 0);
-      assert.equal(await page.locator(".player-action").count(), 0);
+      assert.equal(await page.locator(".player-action:visible").count(), 0);
 
       await overlay.filter({ hasText: /approve playing this in metamask/i }).waitFor({ timeout: 20_000 });
       assert.equal(home.calls.open_viewer, 2);
       assert.equal(home.calls.read_viewer, 0);
-      assert.equal(await page.locator(".player-action").count(), 0);
+      assert.equal(await page.locator(".player-action:visible").count(), 0);
     }
     await page
       .waitForFunction(

@@ -25,6 +25,9 @@ pub struct NodeLocalStoredShareV1 {
     /// the signed admission evidence stored with it. `None` for a V1
     /// owner-provisioned share.
     bound_content_access_id: Option<ContentAccessIdV1>,
+    /// The immutable rights origin carried by a V2 pool-mint share. V1 and
+    /// remote pool shares have no stored origin binding.
+    bound_rights_origin: Option<(u64, [u8; 20])>,
 }
 
 impl std::fmt::Debug for NodeLocalStoredShareV1 {
@@ -36,6 +39,7 @@ impl std::fmt::Debug for NodeLocalStoredShareV1 {
             .field("node_public_key", &self.node_public_key)
             .field("stored_share", &"[redacted]")
             .field("bound_content_access_id", &self.bound_content_access_id)
+            .field("bound_rights_origin", &self.bound_rights_origin)
             .finish()
     }
 }
@@ -58,6 +62,7 @@ impl NodeLocalStoredShareV1 {
             node_public_key,
             stored_share,
             bound_content_access_id: None,
+            bound_rights_origin: None,
         };
         value.validate()?;
         Ok(value)
@@ -93,14 +98,20 @@ impl NodeLocalStoredShareV1 {
             node_public_key: selected_node_public_key,
             stored_share: record.sealed_share().clone(),
             bound_content_access_id: None,
+            bound_rights_origin: None,
         };
         value.validate()?;
         Ok(value)
     }
 
     /// The same share bound to the KID in its verified admission (ADV-02).
-    pub(crate) fn bound_to(mut self, content_access_id: ContentAccessIdV1) -> Self {
+    pub(crate) fn bound_to(
+        mut self,
+        content_access_id: ContentAccessIdV1,
+        rights_origin: Option<(u64, [u8; 20])>,
+    ) -> Self {
         self.bound_content_access_id = Some(content_access_id);
+        self.bound_rights_origin = rights_origin;
         self
     }
 
@@ -192,6 +203,15 @@ impl NodeLocalStoredShareV1 {
         if let Some(bound) = self.bound_content_access_id {
             if operation.statement().policy_body().content_access_id() != bound {
                 return Err(CustodyError::BindingMismatch("content_access_id"));
+            }
+        }
+        if let Some((chain_id, contract)) = self.bound_rights_origin {
+            let policy = operation.statement().policy_body();
+            if policy.chain_id() != chain_id {
+                return Err(CustodyError::BindingMismatch("origin_chain_id"));
+            }
+            if policy.contract_address().as_bytes() != &contract {
+                return Err(CustodyError::BindingMismatch("rights_contract"));
             }
         }
         self.node()?;

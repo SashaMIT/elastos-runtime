@@ -909,7 +909,8 @@ async fn guard_pool_provisioning_for_a_pool_this_home_does_not_serve_is_refused_
             record.key_envelope_identity(),
             ContentAccessIdV1::new([0x41; 16]).unwrap(),
             0x66,
-        ),
+        )
+        .into(),
         &attacker,
     )
     .unwrap();

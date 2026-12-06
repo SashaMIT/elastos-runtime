@@ -70,12 +70,19 @@ button {
 }
 
 .store-product-name {
-  margin: 0 12px 12px;
+  margin: 0 12px 4px;
   color: var(--text-primary);
   font-size: 28px;
   font-weight: 700;
   letter-spacing: 0;
   line-height: 1.1;
+}
+
+.store-product-context {
+  margin: 0 12px 12px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .store-search {
@@ -1200,6 +1207,16 @@ button {
 .card-actions:has(> .store-row-state),
 .card-actions:has(> [data-action="item-details"]) {
   flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.card-foot:has([data-action="view-offers"]),
+.card-actions:has(> [data-action="view-offers"]) {
+  flex-wrap: wrap;
+}
+
+.card-actions:has(> [data-action="view-offers"]) {
+  margin-inline-start: auto;
   justify-content: flex-end;
 }
 

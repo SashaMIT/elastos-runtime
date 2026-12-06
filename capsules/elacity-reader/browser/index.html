@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-TjveGTlxVFTGeJb7FRPimOCdzEDxa2eVlMln+FIWZoM='; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'none'; child-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
   <title>Elacity Reader - ElastOS</title>
   <link rel="icon" href="icons/icon-64.png" type="image/png">
-  <link rel="stylesheet" href="style.css?v=reader-20260913a">
+  <link rel="stylesheet" href="style.css?v=reader-20261203a">
   <script type="importmap">{"imports":{"three":"./vendor/three/three.module.js?v=three-0.160.0"}}</script>
 </head>
 <body>
@@ -19,10 +19,14 @@
         <button id="reader-next" class="reader-step" type="button">Next</button>
       </div>
     </header>
+    <div id="reader-direct-launch" class="view view-empty reader-direct-launch" hidden>
+      <p id="reader-direct-launch-copy">Open a file from your Library to read it here.</p>
+      <button id="reader-open-library" class="reader-action" type="button">Open Library</button>
+    </div>
     <div id="reader-stage" class="reader-stage"></div>
     <p id="reader-status" class="reader-status" role="status" aria-live="polite">Opening the file...</p>
   </main>
 
-  <script type="module" src="reader.js?v=reader-20261113c"></script>
+  <script type="module" src="reader.js?v=reader-20261203a"></script>
 </body>
 </html>

@@ -2,7 +2,7 @@
   "schema": "elastos.capsule/v1",
   "name": "marketplace",
   "version": "0.2.0",
-  "description": "Browse apps, viewers, services, and content available in ElastOS",
+  "description": "Open apps on this Home and browse protected content",
   "role": "app",
   "window_policy": "single",
   "type": "wasm",
@@ -21,7 +21,7 @@
       "methods": [
         {
           "id": "capsules.browse",
-          "description": "Browse available apps and content",
+          "description": "Browse local apps and protected content",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
@@ -36,15 +36,6 @@
           "audit": "summary",
           "resource": "elastos://marketplace/capsule",
           "operation": "inspect"
-        },
-        {
-          "id": "capsule.install",
-          "description": "Request an app installation",
-          "risk": "privileged",
-          "approval": "user",
-          "audit": "full",
-          "resource": "elastos://marketplace/install",
-          "operation": "install"
         },
         {
           "id": "content.use",

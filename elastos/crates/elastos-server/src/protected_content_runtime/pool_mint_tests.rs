@@ -16,8 +16,11 @@ use elastos_protected_content_contracts::test_fixtures::{
 };
 use elastos_protected_content_contracts::{
     CanonicalContract, ContentAccessIdV1, Digest32, EncryptedContentIdentityV1,
-    KeyEnvelopeIdentityV1, PoolDescriptorStatementV3, PoolEpochBundleV1, SignedPoolDescriptorAnyV1,
-    SignedPoolDescriptorV3, SignedPoolMintShareV1, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
+    EvmContractAddressV1, EvmFunctionSelectorV1, EvmRightsMethodAbiV1, KeyEnvelopeIdentityV1,
+    PoolDescriptorStatementV3, PoolEpochBundleV1, PoolMintShareStatementV2, RightsActionV1,
+    RightsObservationFinalityV1, RightsPolicyBodyV1, RightsSubjectSourceV1,
+    RuntimeOperationIssuerKeyV1, SignedPoolDescriptorAnyV1, SignedPoolDescriptorV3,
+    SignedPoolMintShareV1, SignedPoolMintShareV2, PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES,
 };
 use elastos_runtime::provider::{
     ProviderCarrierRoute, ProviderInvocationTransport, ProviderRegistry,
@@ -624,15 +627,45 @@ fn b64(value: &impl CanonicalContract) -> String {
     base64::engine::general_purpose::STANDARD.encode(value.canonical_bytes().unwrap())
 }
 
+fn rights_policy(chain_id: u64, contract: u8) -> RightsPolicyBodyV1 {
+    RightsPolicyBodyV1::new(
+        envelope(0x11).encrypted_content().clone(),
+        kid(),
+        RightsActionV1::View,
+        RightsSubjectSourceV1::WalletAddress,
+        chain_id,
+        EvmContractAddressV1::new([contract; 20]).unwrap(),
+        EvmFunctionSelectorV1::new([0x12, 0x34, 0x56, 0x78]).unwrap(),
+        EvmRightsMethodAbiV1::HasAccessByContentIdAddressBytes16,
+        RightsObservationFinalityV1::finalized(),
+    )
+    .unwrap()
+}
+
+fn pool_mint_share_v2(chain_id: u64, contract: u8) -> SignedPoolMintShareV2 {
+    let key = signing_key(MINTER);
+    let statement = PoolMintShareStatementV2::new(
+        pool_did(),
+        RuntimeOperationIssuerKeyV1::new(key.verifying_key().to_bytes()).unwrap(),
+        envelope(0x11),
+        kid(),
+        chain_id,
+        [contract; 20],
+    )
+    .unwrap();
+    let signature = key.sign(&statement.canonical_bytes().unwrap()).to_bytes();
+    SignedPoolMintShareV2::new(statement, signature.to_vec()).unwrap()
+}
+
 #[test]
 fn a_pool_minted_listing_is_pool_bound_on_every_home() {
     let share = pool_mint_share(pool_did(), &envelope(0x11), kid(), MINTER);
     assert_eq!(
-        verify_pool_mint_share(Some(&b64(&share)), &envelope(0x11), kid()).unwrap(),
+        verify_pool_mint_share(Some(&b64(&share)), &envelope(0x11), kid(), None).unwrap(),
         Some(share.statement().minter_runtime_issuer())
     );
     assert_eq!(
-        verify_pool_mint_share(None, &envelope(0x11), kid()).unwrap(),
+        verify_pool_mint_share(None, &envelope(0x11), kid(), None).unwrap(),
         None
     );
     // The owner (who holds the ciphertext) and a third Home take one path.
@@ -650,15 +683,42 @@ fn guard_a_tampered_or_swapped_pool_mint_share_is_refused() {
     let mut signature = share.runtime_signature().to_vec();
     signature[3] ^= 1;
     let tampered = SignedPoolMintShareV1::new(share.statement().clone(), signature).unwrap();
-    assert!(verify_pool_mint_share(Some(&b64(&tampered)), &envelope(0x11), kid()).is_err());
+    assert!(verify_pool_mint_share(Some(&b64(&tampered)), &envelope(0x11), kid(), None).is_err());
     // Another item's statement, or another KID.
-    assert!(verify_pool_mint_share(Some(&b64(&share)), &envelope(0x12), kid()).is_err());
+    assert!(verify_pool_mint_share(Some(&b64(&share)), &envelope(0x12), kid(), None).is_err());
     assert!(verify_pool_mint_share(
         Some(&b64(&share)),
         &envelope(0x11),
-        ContentAccessIdV1::new([0x42; 16]).unwrap()
+        ContentAccessIdV1::new([0x42; 16]).unwrap(),
+        None,
     )
     .is_err());
+}
+
+#[test]
+fn v2_pool_mint_share_is_bound_to_the_verified_rights_origin() {
+    let share = pool_mint_share_v2(8453, 0x11);
+    let encoded = b64(&share);
+    let policy = rights_policy(8453, 0x11);
+    assert_eq!(
+        verify_pool_mint_share(Some(&encoded), &envelope(0x11), kid(), Some(&policy)).unwrap(),
+        Some(share.statement().minter_runtime_issuer())
+    );
+    assert!(verify_pool_mint_share(
+        Some(&encoded),
+        &envelope(0x11),
+        kid(),
+        Some(&rights_policy(1, 0x11)),
+    )
+    .is_err());
+    assert!(verify_pool_mint_share(
+        Some(&encoded),
+        &envelope(0x11),
+        kid(),
+        Some(&rights_policy(8453, 0x22)),
+    )
+    .is_err());
+    assert!(verify_pool_mint_share(Some(&encoded), &envelope(0x11), kid(), None).is_err());
 }
 
 /// Adoption by the owner or a third Home reads the item's pool path from its

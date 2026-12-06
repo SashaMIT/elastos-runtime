@@ -12,7 +12,7 @@ use elastos_protected_content_contracts::{
     CanonicalContract, ContentAccessIdV1, CustodyNodeProvisioningRecordIdentityV1,
     CustodyNodeProvisioningRecordV1, Digest32, KeyEnvelopeIdentityV1, NodePublicKey, PoolDidV1,
     RemoteShareAdmissionV1, RuntimeCustodyProvisioningIdV1, RuntimeOperationIssuerKeyV1,
-    SealCompletedV1, SignedPoolMintShareV1, SignedRuntimeCustodyProvisioningV1,
+    SealCompletedV1, SignedPoolMintShareAnyV1, SignedRuntimeCustodyProvisioningV1,
     MAX_KEY_ENVELOPE_BYTES, MAX_REMOTE_SHARE_ADMISSION_BYTES_V1,
 };
 
@@ -345,7 +345,7 @@ impl NodeLocalShareStoreV1 {
         &self,
         record: &CustodyNodeProvisioningRecordV1,
         signed_provisioning: &SignedRuntimeCustodyProvisioningV1,
-        mint_share: &SignedPoolMintShareV1,
+        mint_share: &SignedPoolMintShareAnyV1,
         node_custody_secret: &NodeCustodySecretKeyV1,
         now: u64,
     ) -> Result<PoolProvisionedNodeShareV1, NodeShareProvisionErrorV1> {
@@ -413,28 +413,20 @@ impl NodeLocalShareStoreV1 {
         &self,
         record: &CustodyNodeProvisioningRecordV1,
         signed_provisioning: &SignedRuntimeCustodyProvisioningV1,
-        mint_share: &SignedPoolMintShareV1,
+        mint_share: &SignedPoolMintShareAnyV1,
         node_custody_secret: &NodeCustodySecretKeyV1,
         now: u64,
     ) -> Result<PreparedNodeShareV1, crate::CustodyError> {
-        let (minter, content_access_id) = mint_share_binding(mint_share, record)?;
+        let binding = mint_share_binding(mint_share, record)?;
         let prepared = self.prepare_node_share(
             record,
             signed_provisioning,
-            minter,
+            binding.minter,
             node_custody_secret,
             now,
         )?;
         let authority = ShareAuthority::PoolMint(canonical_pool_mint_share_bytes(mint_share)?);
-        Ok(self.bind_pool_slot(
-            prepared,
-            PoolShareBinding {
-                minter,
-                signing_issuer: minter,
-                content_access_id,
-            },
-            authority,
-        ))
+        Ok(self.bind_pool_slot(prepared, binding, authority))
     }
 
     fn bind_pool_slot(
@@ -444,7 +436,9 @@ impl NodeLocalShareStoreV1 {
         authority: ShareAuthority,
     ) -> PreparedNodeShareV1 {
         prepared.entry.authority = authority;
-        prepared.node_share = prepared.node_share.bound_to(binding.content_access_id);
+        prepared.node_share = prepared
+            .node_share
+            .bound_to(binding.content_access_id, binding.rights_origin);
         // PM-F1: the file is the (minting Home, KID) slot, and the receipt
         // names that slot.
         let slot_hash = pool_slot_hash_for(
@@ -864,7 +858,7 @@ impl NodeLocalShareStoreV1 {
         &self,
         minter: RuntimeOperationIssuerKeyV1,
         content_access_id: elastos_protected_content_contracts::ContentAccessIdV1,
-    ) -> Result<Option<SignedPoolMintShareV1>, crate::CustodyError> {
+    ) -> Result<Option<SignedPoolMintShareAnyV1>, crate::CustodyError> {
         let slot_hash = pool_slot_hash_for(minter, content_access_id, self.node_public_key);
         if !self.slot_held(slot_hash)? {
             return Ok(None);
@@ -873,12 +867,11 @@ impl NodeLocalShareStoreV1 {
         let ShareAuthority::PoolMint(bytes) = entry.authority else {
             return Ok(None);
         };
-        let share = SignedPoolMintShareV1::from_canonical_bytes(&bytes)?;
-        let statement = share
+        let share = SignedPoolMintShareAnyV1::from_canonical_bytes(&bytes)?;
+        share
             .verify_signature()
             .map_err(|_| NodeLocalShareStoreErrorV1::Unavailable)?;
-        if statement.minter_runtime_issuer() != minter
-            || statement.content_access_id() != content_access_id
+        if share.minter_runtime_issuer() != minter || share.content_access_id() != content_access_id
         {
             return Err(NodeLocalShareStoreErrorV1::Unavailable.into());
         }
@@ -1088,6 +1081,7 @@ struct PoolShareBinding {
     minter: RuntimeOperationIssuerKeyV1,
     signing_issuer: RuntimeOperationIssuerKeyV1,
     content_access_id: ContentAccessIdV1,
+    rights_origin: Option<(u64, [u8; 20])>,
 }
 
 impl ShareAuthority {
@@ -1099,13 +1093,8 @@ impl ShareAuthority {
         match self {
             Self::Root => Ok(None),
             Self::PoolMint(bytes) => {
-                let share = SignedPoolMintShareV1::from_canonical_bytes(bytes)?;
-                let (minter, content_access_id) = mint_share_binding(&share, record)?;
-                Ok(Some(PoolShareBinding {
-                    minter,
-                    signing_issuer: minter,
-                    content_access_id,
-                }))
+                let share = SignedPoolMintShareAnyV1::from_canonical_bytes(bytes)?;
+                mint_share_binding(&share, record).map(Some)
             }
             Self::Remote(bytes) => {
                 let admission = RemoteShareAdmissionV1::from_canonical_bytes(bytes)?;
@@ -1116,7 +1105,7 @@ impl ShareAuthority {
 
     fn matches_pool_retry(&self, incoming: &Self) -> Result<bool, crate::CustodyError> {
         match (self, incoming) {
-            (Self::PoolMint(_), Self::PoolMint(_)) => Ok(true),
+            (Self::PoolMint(stored), Self::PoolMint(incoming)) => Ok(stored == incoming),
             (Self::Remote(stored), Self::Remote(incoming)) => {
                 // The request stays fixed even when authorization is renewed.
                 // Both admissions are verified separately at their own times.
@@ -1151,35 +1140,33 @@ fn remote_share_binding(
         minter,
         signing_issuer: statement.sealer_runtime_issuer,
         content_access_id: statement.content_access_id,
+        rights_origin: None,
     })
 }
 
 /// The issuer and KID a pool entry's share statement binds (no clock, S1 rev 3
 /// F1): its minter signature verifies and its key envelope is the record's.
 fn mint_share_binding(
-    mint_share: &SignedPoolMintShareV1,
+    mint_share: &SignedPoolMintShareAnyV1,
     record: &CustodyNodeProvisioningRecordV1,
-) -> Result<
-    (
-        RuntimeOperationIssuerKeyV1,
-        elastos_protected_content_contracts::ContentAccessIdV1,
-    ),
-    crate::CustodyError,
-> {
-    let statement = mint_share
+) -> Result<PoolShareBinding, crate::CustodyError> {
+    mint_share
         .verify_signature()
         .map_err(|_| crate::CustodyError::BindingMismatch("pool_mint_share"))?;
-    if statement.key_envelope() != record.key_envelope_identity() {
+    if mint_share.key_envelope() != record.key_envelope_identity() {
         return Err(crate::CustodyError::BindingMismatch("key_envelope"));
     }
-    Ok((
-        statement.minter_runtime_issuer(),
-        statement.content_access_id(),
-    ))
+    let minter = mint_share.minter_runtime_issuer();
+    Ok(PoolShareBinding {
+        minter,
+        signing_issuer: minter,
+        content_access_id: mint_share.content_access_id(),
+        rights_origin: mint_share.origin(),
+    })
 }
 
 fn canonical_pool_mint_share_bytes(
-    mint_share: &SignedPoolMintShareV1,
+    mint_share: &SignedPoolMintShareAnyV1,
 ) -> Result<Vec<u8>, crate::CustodyError> {
     let bytes = mint_share.canonical_bytes()?;
     if bytes.is_empty() || bytes.len() > MAX_POOL_MINT_SHARE_BYTES {
@@ -1233,7 +1220,7 @@ fn validate_loaded_entry(
         node_custody_secret,
     )?;
     if let Some(binding) = binding {
-        node_share = node_share.bound_to(binding.content_access_id);
+        node_share = node_share.bound_to(binding.content_access_id, binding.rights_origin);
     }
     let receipt = receipt_for(
         entry.slot_hash,

@@ -914,11 +914,28 @@ in place if a lost import reply leaves the backend's use of the spool uncertain.
 An exact import retry reuses the import charge, which remains in the host total
 after the spool is removed.
 
-The source policy is exactly 2-of-3 across distinct operators and failure
-domains. Each custody node stores one share and checks the exact signed Runtime
+Runtime enforces a 2-of-3 threshold for key release. Each Home in the pool
+needs its own node public key and custody public key. Pool setup allows at
+most one local route and requires a distinct Carrier peer DID for each remote
+route. The pool owner chooses independent operators and checks that their
+nodes use separate physical failure domains. Runtime accepts repeated
+operator and failure-domain labels.
+
+Each custody node stores one share and checks the exact signed Runtime
 operation, Wallet subject, KID, full encrypted-content identity, action,
 custody epoch, policy, finalized rights evidence, recipient authorization, and
 time window.
+
+For a new pool mint, Creator first pins the encrypted video or document in
+its private store. It signs a transfer for each member of the mint's custody
+epoch. The transfer names the encrypted folder CID, the accepted mint share,
+the receiving Home and an expiry time. While the transfer is open, only that
+Home can read the pending folder with its transfer grant. The member checks
+the encrypted files against the signed mint, recomputes the folder CID, charges
+the bytes to its storage allowance and signs its copy receipt. Creator needs
+three verified copies before listing. A member starts serving the stored copy
+when it receives the verified listing. A buyer opens the item through the
+existing Wallet and custody release flow.
 
 Custody membership and content storage are separate roles. A pool member with
 an accepted copy obligation pulls the bound package after share acceptance,
@@ -1498,10 +1515,12 @@ the resulting composition end to end.
 
 ## Remaining work
 
-Protected content is an opt-in configuration. A fresh Home leaves out the
-protected-content providers, Creator, Custody, Elacity Player and Elacity
-Reader; each stays published for `elastos setup --with <name>`. Home shows
-their surfaces only after `elastos config set protected_content true`.
+The managed Home profile in `components.json` installs Creator, Elacity Player,
+Elacity Reader, `media-provider`, `protected-content-protect-provider`, and
+`protected-content-decrypt-provider`. Operators can add `custody` and
+`custody-provider` with `elastos setup --with`. The protected-content setting
+controls access to the apps. Custody entry points also require operator or
+pool policy.
 [#388](https://github.com/elastos/elastos-runtime/issues/388) owns the ordered
 installed proof and acceptance. The source interfaces described here do not
 replace that gate.

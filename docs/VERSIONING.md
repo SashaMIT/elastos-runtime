@@ -96,9 +96,10 @@ Use dotted prerelease identifiers such as `-rc.31`, not `-rc31`.
 
 Use `-alpha.N` for a signed test release published while a version is still
 being built (the 0.8.0 test releases ran to `0.8.0-alpha.26`). Use `-rc.N` for
-a signed candidate that is published before its final version; 2.0.2 is
-published as `2.0.2-rc.1`, then `2.0.2-rc.3`, then `2.0.2-rc.4`, then `2.0.2` in version order.
-The signed `2.0.2-rc.2` candidate was never published.
+a signed candidate that precedes its final version. The version order for
+the next release is `2.1.0-rc.1`, `2.1.0-rc.2`, then `2.1.0`.
+The 2.0.2 series went from `2.0.2-rc.1` to `2.0.2-rc.3`, `2.0.2-rc.4`,
+and `2.0.2`. The signed `2.0.2-rc.2` candidate was never published.
 A monthly source release (a repository tag; signed releases over Carrier are
 the only binary distribution) uses plain `X.Y.Z`; its notes state what is not
 ready for users.

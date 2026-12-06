@@ -258,6 +258,9 @@ const summary = {
     { target: "chat-room", title: "Chat", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "assistant", title: "Assistant", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "home-agent", title: "Home Agent", attach_kind: "iframe", role: "app", target_kind: "app" },
+    { target: "creator", title: "Creator", attach_kind: "iframe", role: "app", target_kind: "app" },
+    { target: "elacity-player", title: "Player", attach_kind: "iframe", role: "viewer", target_kind: "app" },
+    { target: "elacity-reader", title: "Reader", attach_kind: "iframe", role: "viewer", target_kind: "app" },
     { target: "marketplace", title: "Marketplace", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "system", title: "System", attach_kind: "iframe", role: "app", target_kind: "app" },
     { target: "wallet", title: "Wallet", attach_kind: "iframe", role: "app", target_kind: "app" },
@@ -575,7 +578,7 @@ globalThis.fetch = async (url, init = {}) => {
         title: "System",
       });
     }
-    if (["assistant", "home-agent", "marketplace", "inbox", "wallet-walletconnect"].includes(body?.target)) {
+    if (["assistant", "home-agent", "creator", "elacity-player", "elacity-reader", "marketplace", "inbox", "wallet-walletconnect"].includes(body?.target)) {
       return jsonResponse({ attach_kind: "iframe", target: body.target,
         route: `/apps/${body.target}/?home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=${body.target}-token` });
     }
@@ -1609,6 +1612,37 @@ for (const actor of ["assistant", "home-agent"]) {
   assert(count() === before + 1, "Marketplace opens Assistant with exact CID", shellMessages);
   const opened = shellMessages.filter(m => m.payload?.command === "open-target").at(-1).payload;
   assert(opened.target === "assistant" && JSON.stringify(opened.query) === JSON.stringify({ model_cid: modelCid }), "exact Assistant handoff", opened);
+}
+
+// Open a published listing or return to Library through the actual shell listener.
+for (const app of ["creator", "elacity-player", "elacity-reader"]) {
+  const launchId = `launch-${app}`;
+  sendChildMessage("null", shellFrameWindow, {
+    type: "home:launch-target", requestId: launchId, target: app, query: {}, homeToken: "gui-token",
+  });
+  await waitForShellResponse(shellMessages, launchId);
+  const source = { parent: shellFrameWindow, postMessage() {} };
+  const homeToken = `${app}-token`;
+  sendChildMessage("null", source, { type: "home:app-ready", homeToken });
+  const target = app === "creator" ? "marketplace" : "library";
+  const query = app === "creator" ? { listing_uri: "elastos://listing/example" } : {};
+  const opens = () => shellMessages.map(({ payload }) => payload)
+    .filter((payload) => payload?.command === "open-target" && payload.target === target);
+  const prior = opens().length;
+  if (app === "creator") {
+    for (const invalid of [{ listing_uri: " " }, { listing_uri: "x".repeat(2049) }, { ...query, title: "Extra" }]) {
+      sendChildMessage("null", source, { type: "home:open-target", target, homeToken, query: invalid });
+    }
+    await settleLinks();
+    assert(opens().length === prior, "Creator listing opens require one nonempty, bounded URI");
+  }
+  sendChildMessage("null", source, {
+    type: "home:open-target", target, homeToken, ...(app === "creator" ? { query } : {}),
+  });
+  await settleLinks();
+  const opened = opens();
+  assert(opened.length === prior + 1 && JSON.stringify(opened.at(-1).query) === JSON.stringify(query),
+    `${app} opens ${target} with the intended selection`, opened);
 }
 
 const connectorLaunchesBeforeDeniedRequests = requests.filter(

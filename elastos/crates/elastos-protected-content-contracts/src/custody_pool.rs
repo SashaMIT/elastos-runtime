@@ -805,8 +805,6 @@ fn validate_custody_epoch_with_member_rule(
         return Err(CustodyPoolError::PolicyViolation("committee_threshold"));
     }
 
-    let mut operators = HashSet::with_capacity(usize::from(verified_epoch.threshold().total()));
-    let mut domains = HashSet::with_capacity(usize::from(verified_epoch.threshold().total()));
     for node in verified_epoch.nodes() {
         let member = verified_pool
             .member(node.node_public_key())
@@ -818,14 +816,6 @@ fn validate_custody_epoch_with_member_rule(
             return Err(CustodyPoolError::BindingMismatch("approved_suites"));
         }
         member_rule(member)?;
-        if !operators.insert(member.operator_id()) {
-            return Err(CustodyPoolError::PolicyViolation("duplicate_operator"));
-        }
-        if !domains.insert(member.failure_domain_id()) {
-            return Err(CustodyPoolError::PolicyViolation(
-                "duplicate_failure_domain",
-            ));
-        }
     }
 
     Ok(ValidatedCustodyCommitteeV1 {
@@ -1251,7 +1241,7 @@ mod tests {
     }
 
     #[test]
-    fn custody_pool_rejects_inactive_revoked_members_and_duplicate_domains() {
+    fn custody_pool_rejects_inactive_members_but_allows_shared_advisory_labels() {
         let now_unix_seconds = 2_000_000_000;
         let expected_issuer =
             CustodyEpochIssuerKeyV1::new(node_signing_key(0x71).verifying_key().to_bytes())
@@ -1422,17 +1412,15 @@ mod tests {
             duplicate_operator_pool.pool_identity().unwrap(),
             epoch.epoch_identity().unwrap(),
         );
-        assert_eq!(
-            validate_custody_epoch_against_pool_at(
-                expected_issuer,
-                committee_authorization_identity(&duplicate_operator_authorization),
-                &duplicate_operator_pool,
-                &epoch,
-                &duplicate_operator_authorization,
-                now_unix_seconds,
-            ),
-            Err(CustodyPoolError::PolicyViolation("duplicate_operator"))
-        );
+        assert!(validate_custody_epoch_against_pool_at(
+            expected_issuer,
+            committee_authorization_identity(&duplicate_operator_authorization),
+            &duplicate_operator_pool,
+            &epoch,
+            &duplicate_operator_authorization,
+            now_unix_seconds,
+        )
+        .is_ok());
 
         let duplicate_domain_pool = signed_pool_with_issuer(
             0x71,
@@ -1465,19 +1453,15 @@ mod tests {
             duplicate_domain_pool.pool_identity().unwrap(),
             epoch.epoch_identity().unwrap(),
         );
-        assert_eq!(
-            validate_custody_epoch_against_pool_at(
-                expected_issuer,
-                committee_authorization_identity(&duplicate_domain_authorization),
-                &duplicate_domain_pool,
-                &epoch,
-                &duplicate_domain_authorization,
-                now_unix_seconds,
-            ),
-            Err(CustodyPoolError::PolicyViolation(
-                "duplicate_failure_domain"
-            ))
-        );
+        assert!(validate_custody_epoch_against_pool_at(
+            expected_issuer,
+            committee_authorization_identity(&duplicate_domain_authorization),
+            &duplicate_domain_pool,
+            &epoch,
+            &duplicate_domain_authorization,
+            now_unix_seconds,
+        )
+        .is_ok());
     }
 
     #[test]

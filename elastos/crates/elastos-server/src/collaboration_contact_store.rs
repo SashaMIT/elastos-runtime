@@ -3646,15 +3646,8 @@ pub(crate) fn restore_profile_contact_store_state_for_recovery(
     state_value: &serde_json::Value,
     expected_profile_did: &str,
 ) -> anyhow::Result<()> {
-    let state: ProfileContactStoreState = serde_json::from_value(state_value.clone())
-        .context("recovered Profile contact state is not a current-schema store")?;
-    if state.schema != PROFILE_CONTACT_STORE_SCHEMA {
-        anyhow::bail!("recovered Profile contact state schema is not current");
-    }
-    if state.binding.local_profile_did != expected_profile_did {
-        anyhow::bail!("recovered Profile contact state is bound to another Profile");
-    }
-    let bytes = canonical_profile_state_bytes(&state)?;
+    let bytes =
+        validated_profile_contact_store_bytes_for_recovery(state_value, expected_profile_did)?;
     let uri = profile_contact_store_state_object_uri(localhost_root);
     let Some(path) = rooted_localhost_fs_path(data_dir, &uri) else {
         anyhow::bail!("invalid Profile contact store state root");
@@ -3667,6 +3660,21 @@ pub(crate) fn restore_profile_contact_store_state_for_recovery(
         &path,
         &bytes,
     )
+}
+
+pub(crate) fn validated_profile_contact_store_bytes_for_recovery(
+    state_value: &serde_json::Value,
+    expected_profile_did: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let state = ProfileContactStoreState::deserialize(state_value)
+        .context("recovered Profile contact state is not a current-schema store")?;
+    if state.schema != PROFILE_CONTACT_STORE_SCHEMA {
+        anyhow::bail!("recovered Profile contact state schema is not current");
+    }
+    if state.binding.local_profile_did != expected_profile_did {
+        anyhow::bail!("recovered Profile contact state is bound to another Profile");
+    }
+    canonical_profile_state_bytes(&state)
 }
 
 /// The signed contact-store state for the Full Recovery Bundle. `None` when
@@ -3714,16 +3722,7 @@ pub(crate) fn restore_contact_store_state_for_recovery(
     state_value: &serde_json::Value,
     expected_profile_did: &str,
 ) -> anyhow::Result<()> {
-    let state: ContactStoreState = serde_json::from_value(state_value.clone())
-        .context("recovered contact state is not a current-schema store")?;
-    if state.schema != CONTACT_STORE_SCHEMA {
-        anyhow::bail!("recovered contact state schema is not current");
-    }
-    if state.binding.local_profile_did != expected_profile_did {
-        anyhow::bail!("recovered contact state is bound to another Profile");
-    }
-    // The store loads only its own canonical byte form.
-    let bytes = canonical_state_bytes(&state)?;
+    let bytes = validated_contact_store_bytes_for_recovery(state_value, expected_profile_did)?;
     let uri = contact_store_state_object_uri(localhost_root);
     let Some(path) = rooted_localhost_fs_path(data_dir, &uri) else {
         anyhow::bail!("invalid contact store state root");
@@ -3736,6 +3735,22 @@ pub(crate) fn restore_contact_store_state_for_recovery(
         &path,
         &bytes,
     )
+}
+
+pub(crate) fn validated_contact_store_bytes_for_recovery(
+    state_value: &serde_json::Value,
+    expected_profile_did: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let state = ContactStoreState::deserialize(state_value)
+        .context("recovered contact state is not a current-schema store")?;
+    if state.schema != CONTACT_STORE_SCHEMA {
+        anyhow::bail!("recovered contact state schema is not current");
+    }
+    if state.binding.local_profile_did != expected_profile_did {
+        anyhow::bail!("recovered contact state is bound to another Profile");
+    }
+    // The store loads only its own canonical byte form.
+    canonical_state_bytes(&state)
 }
 
 fn derive_pending_incoming_requests(

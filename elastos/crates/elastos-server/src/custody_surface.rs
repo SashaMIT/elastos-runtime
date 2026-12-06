@@ -470,6 +470,11 @@ pub(crate) const CUSTODY_SURFACE: &[SurfaceItem] = &[
         METHOD,
         STAGE_CUSTODY_DISCOVERY,
     ),
+    pending(
+        "custody.node_requests.dismiss",
+        METHOD,
+        STAGE_CUSTODY_DISCOVERY,
+    ),
     pending(METHOD_KNOWN_POOLS_READ, METHOD, STAGE_POOL_PLAY),
     pending(METHOD_SERVED_POOLS_READ, METHOD, STAGE_POOL_HOSTING),
     pending(METHOD_SERVED_POOL_REMOVE, METHOD, STAGE_POOL_HOSTING),

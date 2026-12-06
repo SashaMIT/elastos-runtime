@@ -65,9 +65,18 @@ export function catalogCardControl(listing, ctx) {
   // access watch, so a settled card is re-read on its TTL and after an
   // account switch, not only while it says "Checking…".
   const watch = `data-access-key="${escapeAttr(ctx.key)}"`;
-  const mint = ctx.mint && listing.accessState === "available"
+  const mint = ctx.mint && ["available", "price_unavailable"].includes(listing.accessState)
     ? `data-mint="${escapeAttr(ctx.mint)}"`
     : "";
+  const loading = ctx.listingLoading ? ' aria-busy="true" aria-disabled="true"' : "";
+  const unpriced = listing.accessState === "price_unavailable" || listing.price === "";
+  const locallyOwned = listing.accessState === "purchased" || listing.accessState === "creator";
+  if (unpriced && !locallyOwned && (ctx.finalityPending || ctx.access !== "held")) {
+    const offers = !ctx.finalityPending && ctx.access === "available"
+      ? `<button class="btn btn-ghost ${size}" type="button" data-action="view-offers" ${item}${loading}>View offers</button>`
+      : "";
+    return `<button class="btn btn-ghost ${size}" type="button" disabled aria-disabled="true" title="Price unavailable" ${watch}>Buy unavailable</button>${offers}`;
+  }
   if (ctx.finalityPending) {
     // Disabled and with no action until a listing read says the item is
     // final; the card's note says why. The label is what this account's
@@ -91,7 +100,8 @@ export function catalogCardControl(listing, ctx) {
   }
   // This Home cannot reach the item's pool: nothing here can be bought,
   // downloaded or opened, held or not, until the pool is added in Custody.
-  const elsewhere = `<span class="store-row-state" ${watch} title="${escapeAttr(CUSTODY_ELSEWHERE_COPY)}">${CUSTODY_UNRESOLVED_LABEL}</span>`;
+  const connect = `<button class="btn btn-ghost ${size}" type="button" data-action="connect-default-pool" ${item}>Connect default hosting pool</button>`;
+  const elsewhere = `<span class="store-row-state" ${watch} title="${escapeAttr(CUSTODY_ELSEWHERE_COPY)}">${CUSTODY_UNRESOLVED_LABEL}</span>${connect}`;
   if (listing.accessState === "purchased" || listing.accessState === "creator") {
     const purchased = listing.accessState === "purchased";
     const details = purchased ? detailsButton(item, size, ctx) : "";
@@ -140,7 +150,6 @@ export function catalogCardControl(listing, ctx) {
         return `<button class="btn btn-primary ${size}" type="button" data-action="buy-media" ${mint} ${watch}>Buy</button>`;
       }
       // A known account with no access: Buy opens the sheet.
-      const loading = ctx.listingLoading ? ' aria-busy="true" aria-disabled="true"' : "";
       return `<button class="btn btn-primary ${size}" type="button" data-action="buy-listing" ${item} ${watch}${loading}>Buy</button>`;
     }
     case "no_account":

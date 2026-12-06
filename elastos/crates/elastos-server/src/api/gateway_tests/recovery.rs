@@ -1,5 +1,7 @@
 use super::*;
 
+mod recovery_kit_roundtrip;
+
 fn decode_recorded_wallet_requests(requests: &[serde_json::Value]) -> Vec<WalletProviderRequestV2> {
     requests
         .iter()
@@ -1215,7 +1217,8 @@ async fn test_full_recovery_fresh_export_rejects_envelope_shaped_data_before_mut
         (StatusCode::FORBIDDEN, "already been used"),
     ] {
         let response =
-            post_full_recovery_export(&app, &authority, &export_intent, &fresh_token).await;
+            post_full_recovery_export(&app, &authority.system_token, &export_intent, &fresh_token)
+                .await;
         assert_eq!(response.status(), expected_status);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -1244,7 +1247,7 @@ async fn test_full_recovery_fresh_export_rejects_envelope_shaped_data_before_mut
 
 async fn post_full_recovery_export(
     app: &axum::Router,
-    authority: &TestPasskeyAuthority,
+    system_token: &str,
     intent: &Value,
     step_up_token: &str,
 ) -> Response {
@@ -1256,7 +1259,7 @@ async fn post_full_recovery_export(
             test_browser_request("localhost:61180", "null")
                 .method("POST")
                 .uri("/api/auth/recovery/full-export")
-                .header("x-elastos-home-token", authority.system_token.as_str())
+                .header("x-elastos-home-token", system_token)
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(request.to_string()))
                 .unwrap(),
@@ -1302,7 +1305,7 @@ async fn export_consumes_approval_before_scan_and_survives_long_scan() {
             .unwrap()
             .join("recovery-archive.key");
 
-    let refused = post_full_recovery_export(&app, &authority, &intent, &token).await;
+    let refused = post_full_recovery_export(&app, &authority.system_token, &intent, &token).await;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
         .await
@@ -1319,7 +1322,7 @@ async fn export_consumes_approval_before_scan_and_survives_long_scan() {
         "upload it again in Library. After that, select Download Recovery Kit again; you will \
          approve with your passkey again."
     ));
-    let replay = post_full_recovery_export(&app, &authority, &intent, &token).await;
+    let replay = post_full_recovery_export(&app, &authority.system_token, &intent, &token).await;
     assert_eq!(replay.status(), StatusCode::FORBIDDEN);
     let body = axum::body::to_bytes(replay.into_body(), usize::MAX)
         .await
@@ -2564,17 +2567,7 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
     let owner = passkey_authority_with_name(dir.path(), Some("owner"));
     let owner_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id).unwrap();
-    // A real Home keeps the owner's (now lost) passkey in its identity store.
-    let owner_passkey = owner_principal.proof_binding.passkey.as_ref().unwrap();
-    let mut store = elastos_identity::IdentityStore::new(dir.path()).unwrap();
-    store.load().unwrap();
-    store.add_credential(elastos_identity::StoredCredential {
-        credential_id: owner_passkey.credential_id.clone(),
-        public_key: owner_passkey.public_key.clone(),
-        sign_count: owner_passkey.sign_count,
-        rp_id: owner_passkey.rp_id.clone(),
-    });
-    store.save().unwrap();
+    store_owner_passkey(dir.path(), &owner_principal);
     let export =
         export_full_recovery_bundle_response(&app, dir.path(), &owner, &owner_principal).await;
     assert_eq!(export.status(), StatusCode::OK);
@@ -2600,8 +2593,103 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
         assert_eq!(earlier["runtime_audit"]["status"], "complete", "{earlier}");
     }
 
+    let (complete, reused_request) = replace_owner_passkey_from_kit(
+        &app,
+        dir.path(),
+        &owner_principal,
+        &json!({"bundle": &bundle}),
+        b"replacement-owner-passkey",
+    )
+    .await;
+    // The new session restores the rest exactly as the sign-in screen does.
+    let import = post_full_recovery_bundle_import(
+        &app,
+        dir.path(),
+        complete["system_token"].as_str().unwrap(),
+        json!({
+            "schema": "elastos.full-recovery-bundle.import.request/v1",
+            "principal_id": owner_principal.principal_id,
+            "localhost_root": owner_principal.localhost_root,
+            "bundle": bundle,
+            "reassign_to_current_principal": true
+        }),
+        None,
+    )
+    .await;
+    let import_status = import.status();
+    let import: Value = serde_json::from_slice(
+        &axum::body::to_bytes(import.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(import_status, StatusCode::OK, "{import}");
+    assert_eq!(import["wallet_restore"]["status"], "complete", "{import}");
+    assert_eq!(import["runtime_audit"]["status"], "complete", "{import}");
+
+    // The code was used once; it opens nothing now.
+    let reused = app.oneshot(reused_request).await.unwrap();
+    assert_eq!(reused.status(), StatusCode::FORBIDDEN);
+}
+
+fn store_owner_passkey(data_dir: &std::path::Path, owner_principal: &crate::auth::PrincipalRecord) {
+    // A real Home keeps the owner's (now lost) passkey in its identity store.
+    let owner_passkey = owner_principal.proof_binding.passkey.as_ref().unwrap();
+    let mut store = elastos_identity::IdentityStore::new(data_dir).unwrap();
+    store.load().unwrap();
+    store.add_credential(elastos_identity::StoredCredential {
+        credential_id: owner_passkey.credential_id.clone(),
+        public_key: owner_passkey.public_key.clone(),
+        sign_count: owner_passkey.sign_count,
+        rp_id: owner_passkey.rp_id.clone(),
+    });
+    store.save().unwrap();
+}
+
+async fn replace_owner_passkey_from_kit(
+    app: &axum::Router,
+    data_dir: &std::path::Path,
+    previous: &crate::auth::PrincipalRecord,
+    file: &Value,
+    credential_id: &[u8],
+) -> (Value, axum::http::Request<Body>) {
+    let (request, replay) = owner_recovery_requests(app, data_dir, file, credential_id).await;
+    let complete = app.clone().oneshot(request).await.unwrap();
+    let status = complete.status();
+    let body = axum::body::to_bytes(complete.into_body(), 65536)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let complete: Value = serde_json::from_slice(&body).unwrap();
+
+    let recovered = crate::auth::load_principal_for_proof_binding(
+        data_dir,
+        complete["proof_binding_id"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recovered.principal_id, previous.principal_id);
+    assert_eq!(recovered.localhost_root, previous.localhost_root);
+    assert_eq!(recovered.role, crate::auth::RuntimePrincipalRole::Admin);
+    assert!(
+        crate::auth::load_principal_for_proof_binding(data_dir, &previous.proof_binding_id)
+            .is_err()
+    );
+    assert_eq!(
+        crate::auth::active_admin_passkey_principal_count(data_dir).unwrap(),
+        1
+    );
+
+    (complete, replay)
+}
+
+async fn owner_recovery_requests(
+    app: &axum::Router,
+    data_dir: &std::path::Path,
+    file: &Value,
+    credential_id: &[u8],
+) -> (axum::http::Request<Body>, axum::http::Request<Body>) {
     let code =
-        crate::auth::arm_owner_recovery(dir.path(), "http://localhost:61180", "localhost", 300)
+        crate::auth::arm_owner_recovery(data_dir, "http://localhost:61180", "localhost", 300)
             .unwrap();
     let request = |path: &str, body: Value| {
         axum::http::Request::builder()
@@ -2633,71 +2721,15 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
         begin["options"]["publicKey"]["challenge"].as_str().unwrap(),
         "localhost",
         "http://localhost:61180",
-        b"replacement-owner-passkey",
+        credential_id,
     );
-    let complete = app
-        .clone()
-        .oneshot(request(
-            "/api/auth/owner-recovery/complete",
-            json!({"ceremony_id": begin["ceremony_id"], "response": attestation, "bundle": bundle}),
-        ))
-        .await
-        .unwrap();
-    let status = complete.status();
-    let body = axum::body::to_bytes(complete.into_body(), 65536)
-        .await
-        .unwrap();
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    let complete: Value = serde_json::from_slice(&body).unwrap();
-
-    let recovered = crate::auth::load_principal_for_proof_binding(
-        dir.path(),
-        complete["proof_binding_id"].as_str().unwrap(),
+    let mut input = file.clone();
+    input["ceremony_id"] = begin["ceremony_id"].clone();
+    input["response"] = serde_json::to_value(attestation).unwrap();
+    (
+        request("/api/auth/owner-recovery/complete", input),
+        request("/api/auth/owner-recovery/begin", json!({})),
     )
-    .unwrap();
-    assert_eq!(recovered.principal_id, owner_principal.principal_id);
-    assert_eq!(recovered.role, crate::auth::RuntimePrincipalRole::Admin);
-    assert!(
-        crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id).is_err()
-    );
-    assert_eq!(
-        crate::auth::active_admin_passkey_principal_count(dir.path()).unwrap(),
-        1
-    );
-
-    // The new session restores the rest exactly as the sign-in screen does.
-    let import = post_full_recovery_bundle_import(
-        &app,
-        dir.path(),
-        complete["system_token"].as_str().unwrap(),
-        json!({
-            "schema": "elastos.full-recovery-bundle.import.request/v1",
-            "principal_id": recovered.principal_id,
-            "localhost_root": recovered.localhost_root,
-            "bundle": bundle,
-            "reassign_to_current_principal": true
-        }),
-        None,
-    )
-    .await;
-    let import_status = import.status();
-    let import: Value = serde_json::from_slice(
-        &axum::body::to_bytes(import.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(import_status, StatusCode::OK, "{import}");
-    assert_eq!(import["wallet_restore"]["status"], "complete", "{import}");
-    assert_eq!(import["runtime_audit"]["status"], "complete", "{import}");
-
-    // The code was used once; it opens nothing now.
-    let reused = app
-        .clone()
-        .oneshot(request("/api/auth/owner-recovery/begin", json!({})))
-        .await
-        .unwrap();
-    assert_eq!(reused.status(), StatusCode::FORBIDDEN);
 }
 
 fn write_protected_test_object(

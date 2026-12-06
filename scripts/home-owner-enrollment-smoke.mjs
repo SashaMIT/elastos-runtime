@@ -2,9 +2,10 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync } from "node:fs";
 import vm from "node:vm";
-import { webcrypto } from "node:crypto";
+import { createHash, webcrypto } from "node:crypto";
 import {readSigninChoice} from "../capsules/home/browser/wallet-signin-options.mjs";
 import { ownerRecoveryCommand } from "../capsules/home/browser/owner-recovery-command.js";
+import { LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, readRecoveryKitFile, recoveryKitKind, RECOVERY_KIT_SIZE_MESSAGE } from "../capsules/home/browser/recovery-kit-file.js";
 import { resolve } from "node:path";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { windowTestOptions } from "./lib/walletconnect-window-resources.mjs";
@@ -15,6 +16,7 @@ const previousWindow = globalThis.window;
 globalThis.window = { addEventListener() {} };
 globalThis.document = { querySelector: () => null };
 const { createHomeWalletSignin } = await import("../capsules/home/browser/wallet-signin-view.mjs");
+const { SYSTEM_APP_ID } = await import("../capsules/home/browser/shell-core.js");
 if (previousDocument === undefined) delete globalThis.document;
 else globalThis.document = previousDocument;
 if (previousWindow === undefined) delete globalThis.window;
@@ -28,6 +30,11 @@ const grant = { schema: "elastos.auth.passkey.verify/v2", principal_id: "owner",
   session_id: "one-session", home_token: "one-grant" };
 const recoveryBundle = { schema: "elastos.full-recovery-bundle/v1", principal_id: "original", localhost_root: "root",
   people_identity: { profile_authority_bundle: { signed_profile: "fixture-profile-material" } } };
+function stagedKit(kind, hasProfile) {
+  return { schema: LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, kind, has_profile: hasProfile,
+    principal_id: "fixture", localhost_root: "localhost://fixture", bytes: 64_000_000,
+    sha256: "a".repeat(64), filename: "a".repeat(64) + ".json", capability: "c".repeat(64) };
+}
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const settle = async () => {
   for (let index = 0; index < 8; index += 1) {
@@ -80,6 +87,7 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
     };
     let opened = null;
     const context = vm.createContext({
+      SYSTEM_APP_ID, LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, readRecoveryKitFile, recoveryKitKind, RECOVERY_KIT_SIZE_MESSAGE,
       ownerRecoveryCommand, createHomeWalletSignin, readSigninChoice:()=>readSigninChoice(signinStorage), location: { origin: "https://home.test", hostname: "home.test" },
       document: { querySelector: element, querySelectorAll: () => [], getElementById: id => element("#" + id), body: element("body") },
       window: { PublicKeyCredential: {}, location: { protocol: "https:" }, sessionStorage: storage, atob, btoa,
@@ -109,7 +117,9 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
           if (path.endsWith("/begin")) return { schema: "elastos.auth.passkey.register.begin/v1", ceremony_id: "recovery",
             options: { publicKey: { challenge: "AQ", user: { id: "AQ", name: passkeyName, displayName: passkeyName }, excludeCredentials: [] } } };
           const request = JSON.parse(options.body);
-          assert.deepEqual(Object.keys(request).sort(), ["bundle", "ceremony_id", "response"]);
+          assert.deepEqual(Object.keys(request).sort(), request.package
+            ? ["ceremony_id", "package", "password", "require_profile", "response"] : ["bundle", "ceremony_id", "require_profile", "response"]);
+          assert.equal(request.require_profile, true);
           assert.equal(request.ceremony_id, "recovery");
           if (responseMode === "rejected") { const error = Error("not accepted"); error.status = 403; throw error; }
           return grant;
@@ -135,7 +145,8 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
           assert.equal(options.headers["x-elastos-step-up-token"], "approved-import");
           const request = JSON.parse(options.body);
           assert.equal(request.reassign_to_current_principal, true);
-          if (request.bundle) assert.equal(request.bundle.people_identity.profile_authority_bundle.signed_profile, "fixture-profile-material");
+          assert.equal(request.require_profile, true);
+          if (request.bundle && request.bundle.schema !== LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA) assert.equal(request.bundle.people_identity.profile_authority_bundle.signed_profile, "fixture-profile-material");
           if (importResult) return importResult(request, options);
           return { schema: "elastos.full-recovery-bundle.import.response/v2", home_token: grant.home_token,
             people_identity_restore: { status: "restored", profile_did: "original-profile" },
@@ -491,6 +502,14 @@ for (const stage of ["before-begin", "after-create"]) {
   assert.match(home.element("#home-unlock-status").textContent, /no signed Profile/);
   await home.api.runPasskeyCreate();
   assert.equal(f.creates(), 0, "kit without Profile started a passkey");
+  await home.selectKit(stagedKit("bundle", false));
+  assert.match(home.element("#home-unlock-status").textContent, /no signed Profile/);
+  await home.api.runPasskeyCreate();
+  assert.equal(f.creates(), 0, "a staged raw archive without a Profile started a passkey");
+  for (const malformedProfile of ["placeholder", []]) {
+    await home.selectKit({ ...recoveryBundle, people_identity: { profile_authority_bundle: malformedProfile } });
+    assert.match(home.element("#home-unlock-status").textContent, /no signed Profile/);
+  }
   const encrypted = { schema: "elastos.full-recovery-bundle.package/v1", ciphertext: "fixture-secret-ciphertext" };
   await home.selectKit(encrypted);
   assert.match(home.element("#home-unlock-status").textContent, /^Kit selected: my-recovery-kit\.json\. Enter its password/,
@@ -552,7 +571,7 @@ for (const peopleStatus of ["absent", "incomplete"]) {
 
 // Owner who lost every passkey, guest registration off: the sign-in screen
 // offers recovery with the terminal code and the Recovery Kit.
-for (const outcome of ["accepted", "rejected"]) {
+for (const outcome of ["accepted", "rejected", "password", "staged plain", "staged password"]) {
   const f = fixture({ purpose: "recover", ownerRecovery: true }), home = f.reload();
   await home.show();
   assert.equal(home.element("#home-unlock-secondary").hidden, true, "guest registration stays off");
@@ -568,7 +587,26 @@ for (const outcome of ["accepted", "rejected"]) {
   assert.match(home.element("#home-unlock-status").textContent, /code from the terminal/);
   assert.equal(f.creates(), 0);
   home.element("#home-owner-recovery-code").value = "terminal-code";
-  await home.selectKit();
+  const password = "legacy password ".repeat(80);
+  const sealed = { schema: "elastos.full-recovery-bundle.package/v1", ciphertext: "fixture" };
+  const encrypted = outcome.includes("password");
+  const staged = outcome.startsWith("staged");
+  const reference = stagedKit(encrypted ? "package" : "bundle", !encrypted);
+  if (staged) {
+    await home.selectKit(stagedKit("bundle", false));
+    assert.match(home.element("#home-unlock-status").textContent, /no signed Profile/);
+    await home.api.runOwnerRecovery();
+    assert.equal(f.creates(), 0);
+    assert(!f.requests.some(r => r.path.startsWith("/api/auth/owner-recovery/")));
+  }
+  const kit = staged ? reference : (encrypted ? sealed : recoveryBundle);
+  await home.selectKit(kit);
+  if (staged) {
+    const note = home.element("#home-unlock-status").textContent;
+    assert.match(note, /Local archive reference selected/);
+    assert.equal(note.includes(reference.capability), false);
+  }
+  if (encrypted) home.element("#home-recovery-password").value = password;
   assert.equal(home.element("#home-unlock-primary").textContent, "Continue with passkey");
   if (outcome === "rejected") {
     f.response("rejected");
@@ -581,6 +619,19 @@ for (const outcome of ["accepted", "rejected"]) {
   assert.equal(f.creates(), 1);
   assert.ok(f.requests.findIndex(r => r.path === "/api/auth/owner-recovery/complete")
     < f.requests.findIndex(r => r.path === "/api/auth/recovery/full-import"));
+  if (staged) {
+    const approval = JSON.parse(f.requests.find(r => r.path === "/api/auth/passkey-step-up/begin").options.body);
+    const imported = f.requests.find(r => r.path === "/api/auth/recovery/full-import").options.body;
+    assert.equal(approval.request.request_sha256, "sha256:" + createHash("sha256").update(imported).digest("hex"));
+    assert(!JSON.stringify(approval).includes(reference.capability));
+  }
+  if (encrypted || staged) {
+    for (const path of ["/api/auth/owner-recovery/complete", "/api/auth/recovery/full-import"]) {
+      const body = JSON.parse(f.requests.find(r => r.path === path).options.body);
+      assert.deepEqual(body[encrypted ? "package" : "bundle"], kit);
+      assert.equal(body.password ?? null, encrypted ? password : null);
+    }
+  }
   assert.equal(home.element("#home-owner-recovery-code").value, "");
   assert.ok(home.opened());
 }
@@ -717,6 +768,7 @@ if (engines) for (const engine of selectedEngine ? [selectedEngine] : ["chromium
       await page.goto("https://home-enrollment.test/apps/home/index.html");
       const dialog = page.getByRole("dialog", { name: "Set up Home", exact: true });
       await dialog.waitFor({ state: "visible" });
+      assert.equal(await dialog.getByLabel("Recovery Kit password", { exact: true }).evaluate(input => input.maxLength), -1);
       assert.equal(await dialog.getAttribute("aria-describedby"), "home-unlock-copy");
       const create = page.getByRole("radio", { name: "Create account", exact: true });
       const recover = page.getByRole("radio", { name: "Recover account", exact: true });
@@ -778,6 +830,22 @@ if (engines) for (const engine of selectedEngine ? [selectedEngine] : ["chromium
       await recover.click();
       await page.getByRole("dialog", { name: "Recover this Home", exact: true }).waitFor();
       assert(await page.getByLabel("Code from the terminal", { exact: true }).isVisible());
+      for (const [kind, hasProfile] of [["bundle", false], ["bundle", true], ["package", false]]) {
+        const ref = stagedKit(kind, hasProfile);
+        await page.getByLabel("Recovery Kit", { exact: true }).setInputFiles({
+          name: "fixture.reference.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(ref)),
+        });
+        const note = page.locator("#home-unlock-status");
+        if (kind === "bundle" && !hasProfile) {
+          await note.filter({ hasText: "Choose a newer kit that includes your Profile." }).waitFor();
+          assert(await page.getByRole("button", { name: "Choose Recovery Kit", exact: true }).isVisible());
+          continue;
+        }
+        await note.filter({ hasText: kind === "package" ? "Enter its password" : "recover this account" }).waitFor();
+        assert((await note.textContent()).includes("Local archive reference selected."));
+        assert(!(await note.textContent()).includes(ref.capability));
+        assert.equal(await page.getByLabel("Recovery Kit password", { exact: true }).isVisible(), kind === "package");
+      }
     }
     assert.equal(statusRequests.length, 6);
     assert.deepEqual(errors, []);

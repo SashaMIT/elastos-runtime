@@ -24,12 +24,7 @@ fn audit_j1_f7_a_pool_node_storage_refusal_reaches_the_creator() {
         };
         // What the pool adapter does with a node's failure.
         let diagnostics = super::super::RuntimeCustodyCallDiagnostics::default();
-        diagnostics.record(
-            op,
-            &failure
-                .clone()
-                .into_message(super::super::CUSTODY_PROVIDER_ID, op),
-        );
+        diagnostics.record_pool_failure(op, &failure);
         let refused = super::super::classify_custody_failure(op, &failure);
         assert_eq!(
             refused,
@@ -58,8 +53,8 @@ fn audit_j1_f7_a_pool_node_storage_refusal_reaches_the_creator() {
 
 /// STAB-33: the refusal the pool's nodes reported reaches Creator as a typed
 /// error that names the pool and the host-storage action, and keeps the
-/// stable "Runtime custody mint failed" sentence. Any other refusal keeps the
-/// plain failure.
+/// stable "Runtime custody mint failed" sentence. An unrelated refusal keeps
+/// the plain failure.
 #[test]
 fn stab_33_a_pool_node_storage_refusal_is_a_typed_creator_error() {
     let op = crate::custody_surface::OP_CUSTODY_PROVISION_POOL_NODE_SHARE;
@@ -69,10 +64,7 @@ fn stab_33_a_pool_node_storage_refusal_is_a_typed_creator_error() {
             code: code.to_string(),
             message: "this host's storage is full".to_string(),
         };
-        diagnostics.record(
-            op,
-            &failure.into_message(super::super::CUSTODY_PROVIDER_ID, op),
-        );
+        diagnostics.record_pool_failure(op, &failure);
         diagnostics
     };
     for code in [
@@ -97,4 +89,48 @@ fn stab_33_a_pool_node_storage_refusal_is_a_typed_creator_error() {
     assert!(crate::library::provider_error_from_for_test(&plain)
         .get("pool_node_refused")
         .is_none());
+}
+
+#[test]
+fn only_a_reported_pool_share_refusal_reaches_creator_as_provisioning_refused() {
+    use super::super::ProviderInvocationFailure::{NotCompleted, Refused};
+    let op = crate::custody_surface::OP_CUSTODY_PROVISION_POOL_NODE_SHARE;
+    let refusal = Refused {
+        code: "provisioning_refused".into(),
+        message: "private receiver detail".into(),
+    };
+    let diagnostics = super::super::RuntimeCustodyCallDiagnostics::default();
+    diagnostics.record_pool_failure(op, &refusal);
+    let error =
+        super::super::runtime_custody_mint_failed(&diagnostics, Some("private pool".into()));
+    let envelope = crate::library::provider_error_from_for_test(&error);
+    assert_eq!(
+        envelope["pool_node_refused"],
+        serde_json::json!({"code": "provisioning_refused"})
+    );
+    assert_eq!(
+        envelope["message"],
+        "A hosting pool node declined the key share for this file."
+    );
+    assert!(!envelope.to_string().contains("private"));
+
+    let other = super::super::RuntimeCustodyCallDiagnostics::default();
+    other.record_pool_failure("another_op", &refusal);
+    other.record_pool_failure(
+        op,
+        &NotCompleted {
+            detail: "provisioning_refused".into(),
+        },
+    );
+    other.record_pool_failure(
+        op,
+        &Refused {
+            code: "other".into(),
+            message: "details: storage_full: provisioning_refused".into(),
+        },
+    );
+    let error = super::super::runtime_custody_mint_failed(&other, None);
+    let envelope = crate::library::provider_error_from_for_test(&error);
+    assert!(envelope.get("pool_node_refused").is_none());
+    assert_eq!(envelope["message"], "Runtime custody mint failed");
 }

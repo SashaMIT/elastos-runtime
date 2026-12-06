@@ -253,6 +253,7 @@ pub(crate) enum RecoveryReassignmentTestFault {
     AuditChainRejection,
     AuthStateSave,
     AfterAuthStateWrite,
+    PostCommitOutcomeSign,
     PostCommitOutcomeAudit,
 }
 
@@ -4687,41 +4688,114 @@ fn mutate_auth_state<T>(
     data_dir: &Path,
     mutation: impl FnOnce(&mut AuthState) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let _guard = auth_state_mutation_lock()
-        .lock()
-        .map_err(|_| anyhow!("auth state mutation lock poisoned"))?;
-    let lock = lock_auth_state_file(open_auth_state_lock(data_dir)?)?;
-    let (mut state, device_key_identity) = load_auth_state_with_identity(data_dir)?;
-    let baseline = AuditBaseline::new(&state, device_key_identity);
-    let previous_principals = state
-        .principals
-        .iter()
-        .map(|p| p.principal_id.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    ensure_audit_chain_state(data_dir, &mut state)?;
-    let value = mutation(&mut state)?;
-    save_auth_state(data_dir, &state, Some(&baseline))?;
-    if wallet_signin::observe_auth_commit(
-        data_dir,
-        &state,
-        baseline.links.last().map_or(0, |link| link.sequence),
-    )
-    .is_err()
-    {
-        tracing::warn!("Wallet sign-in storage requires repair; passkey access remains available");
-    }
-    for principal in previous_principals {
-        if !state.principals.iter().any(|p| p.principal_id == principal)
-            && crate::api::gateway::clear_walletconnect_principal_storage(data_dir, &principal)
-                .is_err()
+    mutate_auth_state_impl(data_dir, mutation, None::<fn(&AuthState) -> bool>).0
+}
+
+fn mutate_auth_state_with_commit_probe<T>(
+    data_dir: &Path,
+    mutation: impl FnOnce(&mut AuthState) -> anyhow::Result<T>,
+    commit_probe: impl Fn(&AuthState) -> bool,
+) -> (anyhow::Result<T>, bool) {
+    mutate_auth_state_impl(data_dir, mutation, Some(commit_probe))
+}
+
+fn mutate_auth_state_impl<T, P>(
+    data_dir: &Path,
+    mutation: impl FnOnce(&mut AuthState) -> anyhow::Result<T>,
+    commit_probe: Option<P>,
+) -> (anyhow::Result<T>, bool)
+where
+    P: Fn(&AuthState) -> bool,
+{
+    let mut durable_commit = false;
+    let result = (|| -> anyhow::Result<T> {
+        let _guard = auth_state_mutation_lock()
+            .lock()
+            .map_err(|_| anyhow!("auth state mutation lock poisoned"))?;
+        let lock = lock_auth_state_file(open_auth_state_lock(data_dir)?)?;
+        let (mut state, device_key_identity) = load_auth_state_with_identity(data_dir)?;
+        let baseline = AuditBaseline::new(&state, device_key_identity);
+        let previous_principals = state
+            .principals
+            .iter()
+            .map(|p| p.principal_id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        ensure_audit_chain_state(data_dir, &mut state)?;
+        let value = mutation(&mut state)?;
+        if let Err(error) = save_auth_state(data_dir, &state, Some(&baseline)) {
+            let Some(probe) = commit_probe.as_ref() else {
+                return Err(error);
+            };
+            match load_auth_state_unverified(data_dir) {
+                Ok(Some(published)) if probe(&published) => {
+                    // The candidate reached its canonical path. Complete the
+                    // durability and audit-checkpoint steps while both auth
+                    // mutation locks still exclude another writer. Only then
+                    // can the caller safely return its prepared credentials.
+                    durable_commit = true;
+                    let repaired = auth_state_path(data_dir)
+                        .and_then(|path| sync_parent_directory(&path))
+                        .and_then(|()| verify_auth_audit_chain_ready(data_dir))
+                        .and_then(|()| audit_chain_activation_path(data_dir))
+                        .and_then(|path| sync_parent_directory(&path))
+                        .and_then(|()| {
+                            let exact = load_auth_state_unverified(data_dir)?
+                                .as_ref()
+                                .is_some_and(probe);
+                            anyhow::ensure!(exact, "repaired auth state changed unexpectedly");
+                            Ok(())
+                        });
+                    if let Err(repair_error) = repaired {
+                        return Err(anyhow!(
+                            "{error}; committed auth state requires repair: {repair_error}"
+                        ));
+                    }
+                }
+                Ok(_) => return Err(error),
+                Err(_) => {
+                    // An unreadable file may already contain the published
+                    // candidate. Keep its coupled material for repair, but do
+                    // not issue credentials for an unknown state.
+                    durable_commit = true;
+                    return Err(error);
+                }
+            }
+        }
+        durable_commit = commit_probe.is_some();
+        if wallet_signin::observe_auth_commit(
+            data_dir,
+            &state,
+            baseline.links.last().map_or(0, |link| link.sequence),
+        )
+        .is_err()
         {
             tracing::warn!(
-                "WalletConnect session cleanup requires operator retry after principal removal"
+                "Wallet sign-in storage requires repair; passkey access remains available"
             );
         }
-    }
-    unlock_auth_state_file(lock)?;
-    Ok(value)
+        for principal in previous_principals {
+            if !state.principals.iter().any(|p| p.principal_id == principal)
+                && crate::api::gateway::clear_walletconnect_principal_storage(data_dir, &principal)
+                    .is_err()
+            {
+                tracing::warn!(
+                    "WalletConnect session cleanup requires operator retry after principal removal"
+                );
+            }
+        }
+        if let Err(error) = unlock_auth_state_file(lock) {
+            if durable_commit {
+                tracing::warn!(
+                    %error,
+                    "auth state lock release reported an error after a durable recovery commit"
+                );
+            } else {
+                return Err(error);
+            }
+        }
+        Ok(value)
+    })();
+    (result, durable_commit)
 }
 
 fn recovery_archive_key_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
@@ -7033,6 +7107,11 @@ pub fn ensure_recovered_root_reassignable(
 
 pub struct RecoveredRootReassignment {
     pub proof_binding_id: String,
+    pub authorizing_session_id: String,
+    pub authorizing_grant_id: String,
+    pub expected_principal_id: String,
+    pub expected_localhost_root: String,
+    pub expected_role: RuntimePrincipalRole,
     pub recovered_principal_id: String,
     pub recovered_localhost_root: String,
     pub protection: PrincipalRootProtectionV1,
@@ -7044,15 +7123,46 @@ pub struct RecoveredRootReassignment {
     pub updated_at: u64,
 }
 
-pub fn commit_recovered_root_reassignment(
+pub(crate) fn commit_recovered_root_reassignment(
     data_dir: &Path,
+    activation: &PrincipalRootProtectionActivationGuard,
     reassignment: RecoveredRootReassignment,
+) -> anyhow::Result<PrincipalRecord> {
+    commit_recovered_root_reassignment_inner(data_dir, activation, reassignment, None)
+}
+
+pub(crate) fn commit_recovered_root_reassignment_with_creator_recovery_wraps(
+    data_dir: &Path,
+    activation: &PrincipalRootProtectionActivationGuard,
+    reassignment: RecoveredRootReassignment,
+    creator_recovery_wraps: crate::protected_content_runtime::PreparedCreatorRecoveryWraps,
+) -> anyhow::Result<PrincipalRecord> {
+    commit_recovered_root_reassignment_inner(
+        data_dir,
+        activation,
+        reassignment,
+        Some(creator_recovery_wraps),
+    )
+}
+
+fn commit_recovered_root_reassignment_inner(
+    data_dir: &Path,
+    _activation: &PrincipalRootProtectionActivationGuard,
+    reassignment: RecoveredRootReassignment,
+    mut creator_recovery_wraps: Option<
+        crate::protected_content_runtime::PreparedCreatorRecoveryWraps,
+    >,
 ) -> anyhow::Result<PrincipalRecord> {
     let RecoveredRootReassignment {
         proof_binding_id,
+        authorizing_session_id,
+        authorizing_grant_id,
+        expected_principal_id,
+        expected_localhost_root,
+        expected_role,
         recovered_principal_id,
         recovered_localhost_root,
-        mut protection,
+        protection,
         kit,
         replacement_grant,
         signed_audit_event,
@@ -7081,121 +7191,300 @@ pub fn commit_recovered_root_reassignment(
     let (_, runtime_did) = elastos_identity::load_or_create_did(data_dir)?;
     verify_audit_event_signature(&signed_audit_event, &runtime_did)?;
 
+    let durable_grant_id = replacement_grant.grant_id.clone();
+    let durable_session_id = replacement_grant.session_id.clone();
+    let durable_proof_binding_id = proof_binding_id.clone();
+    let durable_principal_id = recovered_principal_id.clone();
+    let durable_localhost_root = recovered_localhost_root.clone();
+    let durable_data_key_id = protection.data_key_id.clone();
     // Set only when this commit created the archive key: the archive it sealed.
-    let created_archive_key = std::cell::Cell::new(None::<String>);
-    let result = mutate_auth_state(data_dir, |state| {
-        normalize_principal_records(state);
-        ensure_recovered_root_reassignable_in_state(
-            state,
-            &proof_binding_id,
-            &recovered_principal_id,
-            &recovered_localhost_root,
-            &protection.data_key_id,
-        )?;
-        if state.sessions.iter().any(|stored| {
-            stored.grant.session_id == replacement_grant.session_id
-                || stored.grant.grant_id == replacement_grant.grant_id
-        }) {
-            anyhow::bail!("replacement recovery session collides with existing auth state");
-        }
-
-        let removed_proof_binding_ids = state
-            .principals
-            .iter()
-            .filter(|principal| {
-                principal.proof_binding_id != proof_binding_id
-                    && (principal.principal_id == recovered_principal_id
-                        || principal.localhost_root == recovered_localhost_root)
-            })
-            .map(|principal| principal.proof_binding_id.clone())
-            .collect::<Vec<_>>();
-        // The recovered root keeps its authority: the importer becomes Admin if
-        // it already was, or if any record it replaces was Admin.
-        let role = if state.principals.iter().any(|principal| {
-            principal.role == RuntimePrincipalRole::Admin
-                && (principal.proof_binding_id == proof_binding_id
-                    || removed_proof_binding_ids.contains(&principal.proof_binding_id))
-        }) {
-            RuntimePrincipalRole::Admin
-        } else {
-            RuntimePrincipalRole::Guest
-        };
-        state.principals.retain(|principal| {
-            principal.proof_binding_id == proof_binding_id
-                || (principal.principal_id != recovered_principal_id
-                    && principal.localhost_root != recovered_localhost_root)
-        });
-        let principal = state
-            .principals
-            .iter_mut()
-            .find(|principal| principal.proof_binding_id == proof_binding_id)
-            .ok_or_else(|| anyhow!("passkey proof binding not found after reassignment cleanup"))?;
-        principal.principal_id = recovered_principal_id;
-        principal.localhost_root = recovered_localhost_root;
-        principal.initial_profile_display_name = None;
-        principal.role = role;
-        principal.updated_at = updated_at;
-        let record = principal.clone();
-        for stored in &mut state.sessions {
-            if stored.grant.proof_binding_id == proof_binding_id
-                || removed_proof_binding_ids
-                    .iter()
-                    .any(|removed| removed == &stored.grant.proof_binding_id)
+    let mut created_archive_key = None;
+    let mut creator_recovery_wrap_reservation = None;
+    let (result, durable_reassignment) = mutate_auth_state_with_commit_probe(
+        data_dir,
+        |state| {
+            normalize_principal_records(state);
+            let authorizing_principal = state
+                .principals
+                .iter()
+                .find(|principal| principal.proof_binding_id == proof_binding_id)
+                .ok_or_else(|| anyhow!("passkey proof binding not found"))?;
+            if authorizing_principal.principal_id != expected_principal_id
+                || authorizing_principal.localhost_root != expected_localhost_root
+                || authorizing_principal.role != expected_role
             {
-                stored.revoked_at = Some(updated_at);
+                anyhow::bail!("recovery authorization changed before commit");
             }
-        }
-        state.principal_root_protections.retain(|stored| {
-            stored.principal_id != protection.principal_id
-                || stored.localhost_root != protection.localhost_root
-        });
-        if attach_recovery_archive(data_dir, &mut protection, &kit)? {
-            created_archive_key.set(
-                protection
-                    .protectors
-                    .iter()
-                    .find(|protector| protector.kind == PrincipalRootProtectorKind::RecoveryKit)
-                    .and_then(|protector| protector.archive.as_ref())
-                    .map(|archive| archive.encrypted_recovery_kit.clone()),
-            );
-        }
-        state.principal_root_protections.push(protection);
-        state.sessions.push(StoredAuthSession {
-            grant: replacement_grant,
-            revoked_at: None,
-        });
-        #[cfg(test)]
-        consume_recovery_reassignment_test_fault(
-            data_dir,
-            RecoveryReassignmentTestFault::AuditChainRejection,
-        )?;
-        push_audit_event(data_dir, state, signed_audit_event)?;
-        Ok(record)
+            let authorization_is_active = state.sessions.iter().any(|stored| {
+                stored.revoked_at.is_none()
+                    && stored.grant.session_id == authorizing_session_id
+                    && stored.grant.grant_id == authorizing_grant_id
+                    && stored.grant.proof_binding_id == proof_binding_id
+                    && stored.grant.principal_id == expected_principal_id
+                    && stored.grant.expires_at > now_ts()
+            });
+            if !authorization_is_active {
+                anyhow::bail!("recovery authorization is no longer active");
+            }
+            ensure_recovered_root_reassignable_in_state(
+                state,
+                &proof_binding_id,
+                &recovered_principal_id,
+                &recovered_localhost_root,
+                &protection.data_key_id,
+            )?;
+            if state.sessions.iter().any(|stored| {
+                stored.grant.session_id == replacement_grant.session_id
+                    || stored.grant.grant_id == replacement_grant.grant_id
+            }) {
+                anyhow::bail!("replacement recovery session collides with existing auth state");
+            }
+            if let Some(prepared) = creator_recovery_wraps.take() {
+                creator_recovery_wrap_reservation = Some(
+                    crate::protected_content_runtime::reserve_prepared_creator_recovery_wraps(
+                        data_dir, prepared,
+                    )?,
+                );
+            }
+
+            let removed_proof_binding_ids = state
+                .principals
+                .iter()
+                .filter(|principal| {
+                    principal.proof_binding_id != proof_binding_id
+                        && (principal.principal_id == recovered_principal_id
+                            || principal.localhost_root == recovered_localhost_root)
+                })
+                .map(|principal| principal.proof_binding_id.clone())
+                .collect::<Vec<_>>();
+            // The recovered root keeps its authority: the importer becomes Admin if
+            // it already was, or if any record it replaces was Admin.
+            let role = if state.principals.iter().any(|principal| {
+                principal.role == RuntimePrincipalRole::Admin
+                    && (principal.proof_binding_id == proof_binding_id
+                        || removed_proof_binding_ids.contains(&principal.proof_binding_id))
+            }) {
+                RuntimePrincipalRole::Admin
+            } else {
+                RuntimePrincipalRole::Guest
+            };
+            state.principals.retain(|principal| {
+                principal.proof_binding_id == proof_binding_id
+                    || (principal.principal_id != recovered_principal_id
+                        && principal.localhost_root != recovered_localhost_root)
+            });
+            let principal = state
+                .principals
+                .iter_mut()
+                .find(|principal| principal.proof_binding_id == proof_binding_id)
+                .ok_or_else(|| {
+                    anyhow!("passkey proof binding not found after reassignment cleanup")
+                })?;
+            principal.principal_id = recovered_principal_id;
+            principal.localhost_root = recovered_localhost_root;
+            principal.initial_profile_display_name = None;
+            principal.role = role;
+            principal.updated_at = updated_at;
+            let record = principal.clone();
+            for stored in &mut state.sessions {
+                if stored.grant.proof_binding_id == proof_binding_id
+                    || removed_proof_binding_ids
+                        .iter()
+                        .any(|removed| removed == &stored.grant.proof_binding_id)
+                {
+                    stored.revoked_at = Some(updated_at);
+                }
+            }
+            install_imported_root_protection(
+                data_dir,
+                state,
+                protection,
+                &kit,
+                &mut created_archive_key,
+            )?;
+            state.sessions.push(StoredAuthSession {
+                grant: replacement_grant,
+                revoked_at: None,
+            });
+            #[cfg(test)]
+            consume_recovery_reassignment_test_fault(
+                data_dir,
+                RecoveryReassignmentTestFault::AuditChainRejection,
+            )?;
+            push_audit_event(data_dir, state, signed_audit_event)?;
+            Ok(record)
+        },
+        |state| {
+            state.principals.iter().any(|principal| {
+                principal.proof_binding_id == durable_proof_binding_id
+                    && principal.principal_id == durable_principal_id
+                    && principal.localhost_root == durable_localhost_root
+            }) && state.sessions.iter().any(|stored| {
+                stored.revoked_at.is_none()
+                    && stored.grant.grant_id == durable_grant_id
+                    && stored.grant.session_id == durable_session_id
+                    && stored.grant.proof_binding_id == durable_proof_binding_id
+                    && stored.grant.principal_id == durable_principal_id
+                    && stored.grant.expires_at > now_ts()
+            }) && state.principal_root_protections.iter().any(|stored| {
+                stored.principal_id == durable_principal_id
+                    && stored.localhost_root == durable_localhost_root
+                    && stored.data_key_id == durable_data_key_id
+            })
+        },
+    );
+    finish_recovery_storage(
+        data_dir,
+        result,
+        durable_reassignment,
+        creator_recovery_wrap_reservation,
+        created_archive_key,
+    )
+}
+
+fn install_imported_root_protection(
+    data_dir: &Path,
+    state: &mut AuthState,
+    mut protection: PrincipalRootProtectionV1,
+    kit: &RecoveryKitV1,
+    created_archive_key: &mut Option<String>,
+) -> anyhow::Result<()> {
+    state.principal_root_protections.retain(|stored| {
+        stored.principal_id != protection.principal_id
+            || stored.localhost_root != protection.localhost_root
     });
-    if let (Err(_), Some(sealed)) = (&result, created_archive_key.take()) {
+    if attach_recovery_archive(data_dir, &mut protection, kit)? {
+        *created_archive_key = protection
+            .protectors
+            .iter()
+            .find(|protector| protector.kind == PrincipalRootProtectorKind::RecoveryKit)
+            .and_then(|protector| protector.archive.as_ref())
+            .map(|archive| archive.encrypted_recovery_kit.clone());
+    }
+    state.principal_root_protections.push(protection);
+    Ok(())
+}
+
+/// An import into the current account commits its protection and success event
+/// together. Sidecar conflicts are checked before either can change.
+pub(crate) fn commit_current_root_recovery(
+    data_dir: &Path,
+    _activation: &PrincipalRootProtectionActivationGuard,
+    protection: PrincipalRootProtectionV1,
+    kit: &RecoveryKitV1,
+    wraps: Option<crate::protected_content_runtime::PreparedCreatorRecoveryWraps>,
+    grant_id: &str,
+    event: RuntimeAuditEventV1,
+) -> anyhow::Result<()> {
+    validate_principal_root_protection(&protection).map_err(anyhow::Error::msg)?;
+    let signed = sign_audit_event(data_dir, event)?;
+    let signature = signed.signature.clone();
+    let event_id = signed.event_id.clone();
+    let mut reservation = None;
+    let mut created_archive_key = None;
+    let (result, durable_commit) = mutate_auth_state_with_commit_probe(
+        data_dir,
+        |state| {
+            let active = state.sessions.iter().any(|stored| {
+                let grant = &stored.grant;
+                stored.revoked_at.is_none()
+                    && grant.expires_at > now_ts()
+                    && grant.grant_id == grant_id
+                    && grant.principal_id == protection.principal_id
+                    && Some(grant.proof_binding_id.as_str()) == signed.proof_binding_id.as_deref()
+                    && Some(grant.session_id.as_str()) == signed.session_id.as_deref()
+            });
+            let bound = state.principals.iter().any(|principal| {
+                principal.principal_id == protection.principal_id
+                    && principal.localhost_root == protection.localhost_root
+                    && Some(principal.proof_binding_id.as_str())
+                        == signed.proof_binding_id.as_deref()
+            });
+            anyhow::ensure!(
+                active && bound,
+                "recovery authorization is no longer active"
+            );
+            if let Some(prepared) = wraps {
+                reservation = Some(
+                    crate::protected_content_runtime::reserve_prepared_creator_recovery_wraps(
+                        data_dir, prepared,
+                    )?,
+                );
+            }
+            install_imported_root_protection(
+                data_dir,
+                state,
+                protection,
+                kit,
+                &mut created_archive_key,
+            )?;
+            push_audit_event(data_dir, state, signed)
+        },
+        |state| {
+            state
+                .audit
+                .iter()
+                .any(|event| event.event_id == event_id && event.signature == signature)
+        },
+    );
+    finish_recovery_storage(
+        data_dir,
+        result,
+        durable_commit,
+        reservation,
+        created_archive_key,
+    )
+}
+
+fn finish_recovery_storage<T>(
+    data_dir: &Path,
+    result: anyhow::Result<T>,
+    durable_commit: bool,
+    creator_recovery_wrap_reservation: Option<
+        crate::protected_content_runtime::CreatorRecoveryWrapReservation,
+    >,
+    created_archive_key: Option<String>,
+) -> anyhow::Result<T> {
+    let sidecar_rollback_error = creator_recovery_wrap_reservation.and_then(|reservation| {
+        if durable_commit {
+            reservation.keep();
+            None
+        } else {
+            reservation.rollback().err()
+        }
+    });
+    if let (Err(_), Some(sealed)) = (&result, created_archive_key) {
         // This commit created the archive key and then failed. Remove the key
         // only if the auth file on disk does not reference its archive: a
         // failure after the auth write (for example the checkpoint) has
         // already committed it. An unreadable file keeps the key.
-        let durable = load_auth_state_unverified(data_dir)
-            .map(|raw| {
-                raw.into_iter().any(|state| {
-                    state.principal_root_protections.iter().any(|protection| {
-                        protection.protectors.iter().any(|protector| {
-                            protector
-                                .archive
-                                .as_ref()
-                                .is_some_and(|archive| archive.encrypted_recovery_kit == sealed)
+        if !durable_commit {
+            let durable = load_auth_state_unverified(data_dir)
+                .map(|raw| {
+                    raw.into_iter().any(|state| {
+                        state.principal_root_protections.iter().any(|protection| {
+                            protection.protectors.iter().any(|protector| {
+                                protector
+                                    .archive
+                                    .as_ref()
+                                    .is_some_and(|archive| archive.encrypted_recovery_kit == sealed)
+                            })
                         })
                     })
                 })
-            })
-            .unwrap_or(true);
-        if !durable {
-            let _ = std::fs::remove_file(recovery_archive_key_path(data_dir)?);
+                .unwrap_or(true);
+            if !durable {
+                let _ = std::fs::remove_file(recovery_archive_key_path(data_dir)?);
+            }
         }
     }
-    result
+    match (result, sidecar_rollback_error) {
+        (Err(error), Some(rollback_error)) => Err(anyhow!(
+            "{error}; creator recovery wrap rollback failed: {rollback_error}"
+        )),
+        (result, None) => result,
+        (Ok(_), Some(_)) => unreachable!("a durable recovery commit keeps its sidecars"),
+    }
 }
 
 /// Seal the Kit into the protection's Recovery Kit protector. Returns whether
@@ -12408,6 +12697,11 @@ mod tests {
         PrincipalRecord,
         AuthSessionGrantV1,
     ) {
+        create_owner_only_dir_all(
+            data_dir,
+            &crate::protected_content_runtime::protected_content_root(data_dir),
+        )
+        .unwrap();
         let updated_at = now_ts();
         let current = upsert_principal_for_binding_as_role(
             data_dir,
@@ -12464,6 +12758,11 @@ mod tests {
         (
             RecoveredRootReassignment {
                 proof_binding_id: current.proof_binding_id.clone(),
+                authorizing_session_id: current_grant.session_id.clone(),
+                authorizing_grant_id: current_grant.grant_id.clone(),
+                expected_principal_id: current.principal_id.clone(),
+                expected_localhost_root: current.localhost_root.clone(),
+                expected_role: current.role,
                 recovered_principal_id,
                 recovered_localhost_root: protection.localhost_root.clone(),
                 kit: recovery_kit_from_archive(
@@ -12478,6 +12777,85 @@ mod tests {
             },
             current,
             current_grant,
+        )
+    }
+
+    fn prepared_creator_recovery_wraps_for_reassignment(
+        reassignment: &RecoveredRootReassignment,
+        mint_id: elastos_protected_content_contracts::Digest32,
+    ) -> crate::protected_content_runtime::PreparedCreatorRecoveryWraps {
+        use elastos_protected_content_contracts::CanonicalContract as _;
+
+        let data_key = recovery_kit_data_key(&reassignment.kit).unwrap();
+        let recovery_public_key =
+            elastos_protected_content_custody::derive_creator_recovery_public_key(
+                &data_key,
+                &reassignment.recovered_principal_id,
+                &reassignment.recovered_localhost_root,
+            )
+            .unwrap();
+        let (mut sealer, framed_prefix) =
+            elastos_protected_content_custody::PayloadSealerV1::open("text/plain", 1).unwrap();
+        sealer.seal_chunk(0, b"x").unwrap();
+        let sealed = sealer.finish_unprovisioned().unwrap();
+        let commitment = elastos_protected_content_contracts::Digest32::new(
+            framed_prefix[framed_prefix.len() - 32..]
+                .try_into()
+                .unwrap(),
+        );
+        let wrap = elastos_protected_content_custody::wrap_creator_backup_cek_with_os_rng(
+            sealed.content_key(),
+            commitment,
+            &recovery_public_key,
+        )
+        .unwrap();
+        let bundle = serde_json::json!({
+            "creator_recovery_wraps": [{
+                "mint_id": hex::encode(mint_id.as_bytes()),
+                "canonical_creator_recovery_wrap":
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                        wrap.canonical_bytes().unwrap(),
+                    ),
+            }],
+        });
+        crate::protected_content_runtime::prepare_creator_recovery_wraps_from_bundle(
+            &bundle,
+            &reassignment.kit,
+        )
+        .unwrap()
+    }
+
+    fn commit_recovered_root_reassignment_for_test(
+        data_dir: &Path,
+        reassignment: RecoveredRootReassignment,
+    ) -> anyhow::Result<PrincipalRecord> {
+        let data_key = recovery_kit_data_key(&reassignment.kit)?;
+        let activation = begin_declarative_principal_root_protection_activation_with_candidate(
+            data_dir,
+            &reassignment.protection,
+            &data_key,
+            &[],
+        )?;
+        commit_recovered_root_reassignment(data_dir, &activation, reassignment)
+    }
+
+    fn commit_recovered_root_reassignment_with_creator_recovery_wraps_for_test(
+        data_dir: &Path,
+        reassignment: RecoveredRootReassignment,
+        creator_recovery_wraps: crate::protected_content_runtime::PreparedCreatorRecoveryWraps,
+    ) -> anyhow::Result<PrincipalRecord> {
+        let data_key = recovery_kit_data_key(&reassignment.kit)?;
+        let activation = begin_declarative_principal_root_protection_activation_with_candidate(
+            data_dir,
+            &reassignment.protection,
+            &data_key,
+            &[],
+        )?;
+        commit_recovered_root_reassignment_with_creator_recovery_wraps(
+            data_dir,
+            &activation,
+            reassignment,
+            creator_recovery_wraps,
         )
     }
 
@@ -12517,7 +12895,8 @@ mod tests {
         let device_key_path = elastos_identity::device_key_path(data_dir.path());
         let device_key = std::fs::read(&device_key_path).unwrap();
 
-        let recovered = commit_recovered_root_reassignment(data_dir.path(), reassignment).unwrap();
+        let recovered =
+            commit_recovered_root_reassignment_for_test(data_dir.path(), reassignment).unwrap();
         assert_eq!(recovered.principal_id, replacement_grant.principal_id);
         assert_eq!(recovered.localhost_root, recovered_root);
         // A Guest importing a Kit from another Home stays Guest; the admin is untouched.
@@ -12599,7 +12978,8 @@ mod tests {
         )
         .unwrap();
 
-        let recovered = commit_recovered_root_reassignment(data_dir.path(), reassignment).unwrap();
+        let recovered =
+            commit_recovered_root_reassignment_for_test(data_dir.path(), reassignment).unwrap();
 
         assert_eq!(recovered.proof_binding_id, current.proof_binding_id);
         assert_eq!(recovered.role, RuntimePrincipalRole::Admin);
@@ -12647,7 +13027,7 @@ mod tests {
             let path = auth_state_path(data_dir.path()).unwrap();
             let before = std::fs::read(&path).unwrap();
 
-            let error = commit_recovered_root_reassignment(data_dir.path(), reassignment)
+            let error = commit_recovered_root_reassignment_for_test(data_dir.path(), reassignment)
                 .unwrap_err()
                 .to_string();
 
@@ -12687,7 +13067,7 @@ mod tests {
             let auth_path = auth_state_path(data_dir.path()).unwrap();
             let before = std::fs::read(&auth_path).unwrap();
 
-            commit_recovered_root_reassignment(data_dir.path(), reassignment).unwrap_err();
+            commit_recovered_root_reassignment_for_test(data_dir.path(), reassignment).unwrap_err();
 
             assert!(!key_path.exists(), "{case}");
             assert_eq!(std::fs::read(&auth_path).unwrap(), before, "{case}");
@@ -12695,7 +13075,102 @@ mod tests {
     }
 
     #[test]
-    fn recovered_root_reassignment_keeps_archive_key_once_auth_state_is_written() {
+    fn recovered_root_reassignment_rolls_back_reserved_sidecars_before_auth_write() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let (reassignment, current, current_grant) =
+            recovered_root_reassignment_fixture(data_dir.path());
+        upsert_principal_for_binding_as_role(
+            data_dir.path(),
+            passkey_binding_with_credential("credential-home-admin", 1, 10, 10),
+            "person:local:home-admin".to_string(),
+            RuntimePrincipalRole::Admin,
+            10,
+        )
+        .unwrap();
+        let replacement_session_id = reassignment.replacement_grant.session_id.clone();
+        let mint_id = elastos_protected_content_contracts::Digest32::new([0x81; 32]);
+        let prepared = prepared_creator_recovery_wraps_for_reassignment(&reassignment, mint_id);
+        let sidecar_root = data_dir
+            .path()
+            .join("protected-content/creator-recovery-wraps");
+        let sidecar = sidecar_root.join(format!("{}.bin", hex::encode(mint_id.as_bytes())));
+        let binding = sidecar_root.join(format!("{}.binding", hex::encode(mint_id.as_bytes())));
+        let auth_path = auth_state_path(data_dir.path()).unwrap();
+        let before = std::fs::read(&auth_path).unwrap();
+        inject_recovery_reassignment_test_fault(
+            data_dir.path(),
+            RecoveryReassignmentTestFault::AuthStateSave,
+        );
+
+        let error = commit_recovered_root_reassignment_with_creator_recovery_wraps_for_test(
+            data_dir.path(),
+            reassignment,
+            prepared,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected recovery reassignment AuthStateSave failure"),
+            "{error}"
+        );
+
+        assert_eq!(std::fs::read(auth_path).unwrap(), before);
+        assert!(!sidecar.exists());
+        assert!(!binding.exists());
+        assert_eq!(
+            load_principal_for_proof_binding(data_dir.path(), &current.proof_binding_id)
+                .unwrap()
+                .principal_id,
+            current.principal_id
+        );
+        assert!(
+            is_auth_session_active(data_dir.path(), &current_grant.session_id, now_ts(),).unwrap()
+        );
+        assert!(
+            !is_auth_session_active(data_dir.path(), &replacement_session_id, now_ts(),).unwrap()
+        );
+    }
+
+    #[test]
+    fn recovered_root_reassignment_finishes_exact_commit_after_auth_write() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let (reassignment, _, _) = recovered_root_reassignment_fixture(data_dir.path());
+        upsert_principal_for_binding_as_role(
+            data_dir.path(),
+            passkey_binding_with_credential("credential-home-admin", 1, 10, 10),
+            "person:local:home-admin".to_string(),
+            RuntimePrincipalRole::Admin,
+            10,
+        )
+        .unwrap();
+        let replacement_session_id = reassignment.replacement_grant.session_id.clone();
+        let mint_id = elastos_protected_content_contracts::Digest32::new([0x82; 32]);
+        let prepared = prepared_creator_recovery_wraps_for_reassignment(&reassignment, mint_id);
+        inject_recovery_reassignment_test_fault(
+            data_dir.path(),
+            RecoveryReassignmentTestFault::AfterAuthStateWrite,
+        );
+
+        commit_recovered_root_reassignment_with_creator_recovery_wraps_for_test(
+            data_dir.path(),
+            reassignment,
+            prepared,
+        )
+        .unwrap();
+
+        assert!(
+            is_auth_session_active(data_dir.path(), &replacement_session_id, now_ts()).unwrap()
+        );
+        assert!(
+            crate::protected_content_runtime::load_creator_recovery_wrap(data_dir.path(), mint_id,)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn recovered_root_reassignment_finishes_archive_commit_after_auth_write() {
         let data_dir = tempfile::tempdir().unwrap();
         let (reassignment, _, _) = recovered_root_reassignment_fixture(data_dir.path());
         upsert_principal_for_binding_as_role(
@@ -12716,7 +13191,7 @@ mod tests {
             RecoveryReassignmentTestFault::AfterAuthStateWrite,
         );
 
-        commit_recovered_root_reassignment(data_dir.path(), reassignment).unwrap_err();
+        commit_recovered_root_reassignment_for_test(data_dir.path(), reassignment).unwrap();
 
         let written = load_auth_state_unverified(data_dir.path())
             .unwrap()
@@ -12743,7 +13218,7 @@ mod tests {
         let path = auth_state_path(data_dir.path()).unwrap();
         let before = std::fs::read(&path).unwrap();
 
-        let error = commit_recovered_root_reassignment(data_dir.path(), reassignment)
+        let error = commit_recovered_root_reassignment_for_test(data_dir.path(), reassignment)
             .unwrap_err()
             .to_string();
 
@@ -12787,7 +13262,7 @@ mod tests {
             let replacement_session_id = reassignment.replacement_grant.session_id.clone();
             let before = serde_json::to_value(load_auth_state(data_dir.path()).unwrap()).unwrap();
 
-            let error = commit_recovered_root_reassignment(data_dir.path(), reassignment)
+            let error = commit_recovered_root_reassignment_for_test(data_dir.path(), reassignment)
                 .unwrap_err()
                 .to_string();
 

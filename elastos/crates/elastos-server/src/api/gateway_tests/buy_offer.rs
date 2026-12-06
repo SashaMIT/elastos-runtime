@@ -689,9 +689,17 @@ async fn foreign_purchase_completes_without_adoption() {
         "only the shared document is read: {paths:?}"
     );
 
+    let unpriced = |token_id| {
+        let mut item = catalog_row(token_id);
+        item.price.clear();
+        item.access_state = "price_unavailable".to_string();
+        item
+    };
     let mut items = vec![
         catalog_row(LISTING_TOKEN_ID),
         catalog_row(LISTING_OTHER_TOKEN_ID),
+        unpriced(LISTING_TOKEN_ID),
+        unpriced(LISTING_OTHER_TOKEN_ID),
     ];
     mark_held_market_catalog_items(
         env._dir.path(),
@@ -702,26 +710,29 @@ async fn foreign_purchase_completes_without_adoption() {
     assert_eq!(items[0].access_state, "purchased");
     assert_eq!(items[0].mint_id, "", "a foreign asset has no mint here");
     assert_eq!(items[1].access_state, "available");
+    assert_eq!(items[2].access_state, "purchased");
+    assert!(items[2].price.is_empty());
+    assert_eq!(items[3].access_state, "price_unavailable");
 
     // Another principal on the same Home owns nothing.
-    let mut theirs = vec![catalog_row(LISTING_TOKEN_ID)];
+    let mut theirs = vec![unpriced(LISTING_TOKEN_ID)];
     mark_held_market_catalog_items(
         env._dir.path(),
         "someone-else",
         Some("eip155:8453"),
         &mut theirs,
     );
-    assert_eq!(theirs[0].access_state, "available");
+    assert_eq!(theirs[0].access_state, "price_unavailable");
 
     // T8-M2: the same ledger and token id on another chain is another item.
-    let mut elsewhere = vec![catalog_row(LISTING_TOKEN_ID)];
+    let mut elsewhere = vec![unpriced(LISTING_TOKEN_ID)];
     mark_held_market_catalog_items(
         env._dir.path(),
         &env.authority.principal_id,
         Some("eip155:20"),
         &mut elsewhere,
     );
-    assert_eq!(elsewhere[0].access_state, "available");
+    assert_eq!(elsewhere[0].access_state, "price_unavailable");
 }
 
 /// The capsule's `parseBuyOfferAnswer` fixture is written by this producer,

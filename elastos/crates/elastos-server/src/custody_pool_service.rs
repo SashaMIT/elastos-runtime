@@ -12,6 +12,7 @@
 //! inside `{ok:true, result}`; nothing the buyer receives is key material.
 
 use std::collections::BTreeMap;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -71,6 +72,36 @@ const INVALID_REQUEST: &str = "invalid_request";
 const MAX_CID_BYTES: usize = 256;
 /// More contributions than any committee answers with.
 const MAX_OPEN_CONTRIBUTIONS: usize = 64;
+
+fn read_staged_range(
+    path: &Path,
+    start: u64,
+    end: u64,
+    expected_file_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent_metadata = std::fs::symlink_metadata(parent)?;
+    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+        anyhow::bail!("pool session object parent is invalid");
+    }
+    let mut file = crate::protected_content_runtime::open_owner_only_runtime_record_file(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+            anyhow::bail!("pool session object must be owner-only");
+        }
+    }
+    if metadata.len() != expected_file_bytes || end < start || end > expected_file_bytes {
+        anyhow::bail!("pool session object range is invalid");
+    }
+    let length = usize::try_from(end - start)?;
+    let mut bytes = vec![0; length];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
 
 // ---------------------------------------------------------------------------
 // Policy
@@ -713,19 +744,27 @@ impl<S: PoolContentSource> PoolSessionContentPort for ContentPlanePoolContentPor
             }
             (ViewerPartIndexV1::ObjectChunk(index), PoolContentIdentityV1::Object(identity)) => {
                 let staged_path = self.session_dir(staged.handle).join(STAGED_OBJECT_FILE);
-                let cap = usize::try_from(identity.encrypted_content().ciphertext_bytes())
-                    .map_err(content_unavailable)?;
-                let framed = match crate::collaboration_config::read_owner_only_file(
+                let range = elastos_protected_content_custody::framed_chunk_ranges_v1(
+                    identity.framed_header_bytes(),
+                    identity.plaintext_bytes(),
+                )
+                .nth(usize::try_from(index).map_err(content_unavailable)?)
+                .ok_or(PoolSessionRefusal::ContentUnavailable)?;
+                let expected_file_bytes = identity.encrypted_content().ciphertext_bytes();
+                let framed_chunk = match read_staged_range(
                     &staged_path,
-                    cap,
-                    "pool session object",
+                    range.start,
+                    range.end,
+                    expected_file_bytes,
                 ) {
-                    Ok(framed) => framed,
+                    Ok(chunk) => chunk,
                     // The stage is gone, as after a restart: fetch and verify again.
-                    Err(_) => self.verified_object(&stage.cid, identity).await?,
+                    Err(_) => {
+                        let framed = self.verified_object(&stage.cid, identity).await?;
+                        runtime_custody_object_framed_chunk(&framed, identity, index)
+                            .map_err(content_unavailable)?
+                    }
                 };
-                let framed_chunk = runtime_custody_object_framed_chunk(&framed, identity, index)
-                    .map_err(content_unavailable)?;
                 Ok(PoolStagedPartV1::ObjectChunk {
                     index,
                     framed_chunk,
@@ -745,6 +784,34 @@ impl<S: PoolContentSource> PoolSessionContentPort for ContentPlanePoolContentPor
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => tracing::warn!(%error, "a pool session stage was not removed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod staged_range_tests {
+    use super::read_staged_range;
+    use std::fs;
+
+    #[test]
+    fn staged_object_read_returns_only_the_requested_range() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("object.epc1");
+        let bytes = (0..(2 * 1024 * 1024 + 17))
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        fs::write(&path, &bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let start = 1024 * 1024 + 9;
+        let end = start + 4096;
+        let selected =
+            read_staged_range(&path, start as u64, end as u64, bytes.len() as u64).unwrap();
+        assert_eq!(selected, bytes[start..end]);
+        assert_eq!(selected.len(), 4096);
     }
 }
 

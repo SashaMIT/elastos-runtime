@@ -9,6 +9,7 @@ import {
 } from "./esp-projections.mjs";
 import { createHomeClipboardClient } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 import { createHomeBackgroundImage } from "/apps/home/home-background-image.js?v=home-20261101d";
+import { LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA, readRecoveryKitFile, recoveryKitKind } from "/apps/home/recovery-kit-file.js";
 
 const errorNode = document.querySelector(".system-error");
 const backgroundInput = document.querySelector("#background-input");
@@ -49,6 +50,7 @@ const passkeyRemoveDialog = document.querySelector("#passkey-remove-dialog");
 const LAST_ACCOUNT_PASSKEY_REMOVAL_MESSAGE = "Keep a passkey on this account, or choose Remove account.";
 const LAST_ADMIN_PASSKEY_REMOVAL_MESSAGE = "Add another admin passkey first.";
 const recoveryDownloadButton = document.querySelector("#recovery-download");
+const recoverySaveLocalButton = document.querySelector("#recovery-save-local");
 const recoveryProfileSetup = document.querySelector("#recovery-profile-setup");
 const recoveryProfileName = document.querySelector("#recovery-profile-name");
 let recoveryProfileRequired = false;
@@ -387,6 +389,15 @@ function normalizedRequestedSettingsTab(settings) {
 }
 
 function focusRequestedSettingsAction() {
+  const activeElement = document.activeElement;
+  if (
+    activeElement
+    && activeElement !== document.body
+    && activeElement !== document.documentElement
+  ) {
+    requestedSettingsActionFocused = true;
+    return;
+  }
   const action = readQueryParam("recovery") === "import"
     ? recoveryImportInput
     : (recoveryProfileRequired ? recoveryProfileName : recoveryDownloadButton);
@@ -1450,11 +1461,12 @@ function configureAccountListPresses() {
 
 function configureRecoveryAccess() {
   if (recoveryDownloadButton) {
-    recoveryDownloadButton.disabled = !hasShellAccess();
+    recoveryDownloadButton.disabled = true;
   }
   if (hasShellAccess()) {
     if (recoveryDownloadButton) {
       recoveryDownloadButton.addEventListener("click", onRecoveryDownload);
+      recoverySaveLocalButton?.addEventListener("click", () => onRecoveryDownload({ saveToHome: true }));
     }
     if (recoveryImportInput) {
       recoveryImportInput.addEventListener("change", onRecoveryImport);
@@ -3147,7 +3159,7 @@ async function refreshRecoveryStatus() {
     return;
   }
   try {
-    const status = await fetchJson("/api/auth/recovery/status", {
+    const status = await fetchJson("/api/auth/recovery/status?include_local_archive=true", {
       headers: shellHeaders(),
     });
     setRecoveryStatus(status);
@@ -3155,6 +3167,7 @@ async function refreshRecoveryStatus() {
   } catch (error) {
     showRecoveryStatus("Unavailable", "error");
     showRecoveryNote(String(error.message || error), "error");
+    if (recoverySaveLocalButton) recoverySaveLocalButton.hidden = true;
     setRecoveryButton("Download Recovery Kit", true);
   }
 }
@@ -3181,6 +3194,7 @@ function recoveryAttentionNote(status) {
 }
 
 function setRecoveryStatus(status) {
+  if (recoverySaveLocalButton) recoverySaveLocalButton.hidden = status?.local_archive_export_available !== true;
   if (status && typeof status === "object") {
     recoveryStatusSnapshot = status;
   }
@@ -3248,13 +3262,26 @@ async function onRecoveryDownload(options = {}) {
   showRecoveryStatus("Preparing", "muted");
   showRecoveryNote("", "muted");
   try {
-    const status = await fetchJson("/api/auth/recovery/status", {
+    const status = await fetchJson("/api/auth/recovery/status?include_local_archive=true", {
       headers: shellHeaders(),
     });
     if (!isActive()) return false;
-    const bundle = await exportFullRecoveryBundle(status, isActive);
+    const saveToHome = options?.saveToHome === true;
+    if (saveToHome && status.local_archive_export_available !== true) setRecoveryStatus(status);
+    const bundle = await exportFullRecoveryBundle(status, isActive, saveToHome);
     if (!isActive()) return false;
-    const fileName = downloadRecoveryKit(bundle);
+    let note;
+    if (saveToHome) {
+      if (bundle?.schema !== LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA || !recoveryKitKind(bundle)
+        || bundle.filename !== `${bundle.sha256}.json` || bundle.principal_id !== status.principal_id
+        || bundle.localhost_root !== status.localhost_root) throw new Error("Home could not confirm the saved archive.");
+      note = `Copy recovery-kit-transfer/${bundle.filename} from this Home’s data directory to private offline storage. On the destination Home computer, run elastos recovery-kit stage --file <path> with the archive’s path. Choose the new reference file in Home or System. Keep the archive offline.`;
+    } else {
+      if (bundle?.schema === LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA) throw new Error("Home returned a reference instead of the requested Recovery Kit file.");
+      const fileName = downloadRecoveryKit(bundle);
+      note = `Recovery Kit downloaded as ${fileName}. Store it offline.`;
+      if (bundle?.included?.people_identity === true) note += " It includes your Profile.";
+    }
     if (recoveryPasswordInput) {
       recoveryPasswordInput.value = "";
     }
@@ -3264,13 +3291,9 @@ async function onRecoveryDownload(options = {}) {
     if (peopleIdentity) {
       renderRecoveryProfileSetup({ profile_readiness: { schema: "elastos.profile.readiness/v1", status: "ready" } });
     }
-    showRecoveryNote(
-      peopleIdentity
-        ? `Recovery Kit downloaded as ${fileName}. Store it offline. It includes your Profile.`
-        : `Recovery Kit downloaded as ${fileName}. Store it offline.`,
-      "success"
-    );
-    setRecoveryButton("Download Recovery Kit", false);
+    if (saveToHome) setRecoveryStatus(status);
+    else setRecoveryButton("Download Recovery Kit", false);
+    showRecoveryNote(note, "success");
     notifyHomeSummaryChanged();
     return true;
   } catch (error) {
@@ -3287,7 +3310,17 @@ async function onRecoveryDownload(options = {}) {
       } else {
         showRecoveryStatus("Error", "error");
       }
-      showRecoveryNote(publicSystemError(error, "Recovery action could not be completed."), "error");
+      let note = publicSystemError(error, "Recovery action could not be completed.");
+      if (error?.detail?.includes("Recovery Kit exceeds the available file size limit.")) {
+        if (options?.saveToHome === true) {
+          note = "Home needs more available memory to save this archive. Free memory on the Home computer and try again.";
+        } else {
+          note = recoverySaveLocalButton?.hidden === false
+            ? "This kit is too large to download here. Choose Save kit on Home computer and approve the save with your passkey."
+            : "This kit is too large to download here. Ask the operator to run elastos recovery-kit enable-export on the Home computer. Reopen Security and choose Save kit on Home computer.";
+        }
+      }
+      showRecoveryNote(note, "error");
     }
     setRecoveryButton("Download Recovery Kit", false);
     return false;
@@ -3310,7 +3343,11 @@ async function onRecoveryImport(event) {
   showRecoveryStatus("Importing", "muted");
   showRecoveryNote("", "muted");
   try {
-    const imported = JSON.parse(await file.text());
+    const imported = await readRecoveryKitFile(file);
+    if (imported?.schema === LOCAL_RECOVERY_KIT_REFERENCE_SCHEMA && imported.kind === "package" && !recoveryDownloadPassword()) {
+      recoveryPasswordInput?.focus();
+      throw new Error("Enter the Recovery Kit password, then choose the local archive reference again.");
+    }
     const status = await fetchJson("/api/auth/recovery/status", {
       headers: shellHeaders(),
     });
@@ -3443,12 +3480,12 @@ function requestFullRecoveryImportApproval(request) {
 function recoveryImportPlan(status, imported, options = {}) {
   const principalId = readText(status && status.principal_id);
   const localhostRoot = readText(status && status.localhost_root);
-  const importedSchema = readText(imported && imported.schema);
+  const kind = recoveryKitKind(imported);
   const kitPrincipal = readText(imported && imported.principal_id);
   const kitRoot = readText(imported && imported.localhost_root);
   const reassign = kitPrincipal !== principalId || kitRoot !== localhostRoot;
   const allowReassign = options.allowReassign === true;
-  if (importedSchema === "elastos.full-recovery-bundle/v1") {
+  if (kind === "bundle") {
     return {
       request: fullRecoveryImportRequest(principalId, localhostRoot, imported, null, reassign, allowReassign),
       reassign,
@@ -3456,7 +3493,7 @@ function recoveryImportPlan(status, imported, options = {}) {
       kitRoot,
     };
   }
-  if (importedSchema === "elastos.full-recovery-bundle.package/v1") {
+  if (kind === "package") {
     return {
       request: fullRecoveryImportRequest(principalId, localhostRoot, null, imported, reassign, allowReassign),
       reassign,
@@ -3467,9 +3504,12 @@ function recoveryImportPlan(status, imported, options = {}) {
   throw new Error("Unsupported Recovery Kit file.");
 }
 
-async function exportFullRecoveryBundle(status, isActive = () => true) {
+async function exportFullRecoveryBundle(status, isActive = () => true, saveToHome = false) {
   if (recoveryProfileStatus === "unavailable") {
     throw new Error("Profile setup could not be checked. Refresh System and try again.");
+  }
+  if (saveToHome && status.local_archive_export_available !== true) {
+    throw new Error("Saving on the Home computer is unavailable. Download the Recovery Kit or ask the operator to run elastos recovery-kit enable-export on the Home computer.");
   }
   const downloadPassword = recoveryDownloadPassword();
   const intent = {
@@ -3477,6 +3517,7 @@ async function exportFullRecoveryBundle(status, isActive = () => true) {
     localhost_root: readText(status.localhost_root),
     label: "Recovery Kit",
     download_password: downloadPassword || null,
+    ...(saveToHome ? { save_to_home: true } : {}),
   };
   if (recoveryProfileRequired) {
     const name = recoveryProfileName?.value.trim() || "";
@@ -3502,6 +3543,7 @@ async function exportFullRecoveryBundle(status, isActive = () => true) {
       step_up_token: stepUpToken,
       ...(intent.profile_display_name ? { profile_display_name: intent.profile_display_name } : {}),
       ...(downloadPassword ? { download_password: downloadPassword } : {}),
+      ...(saveToHome ? { save_to_home: true } : {}),
     }),
   });
 }
@@ -3616,6 +3658,7 @@ function setRecoveryButton(label, disabled) {
   if (recoveryDownloadButton) {
     recoveryDownloadButton.textContent = readText(label) || "Download Recovery Kit";
     recoveryDownloadButton.disabled = disabled || recoveryExportBusy || !hasShellAccess();
+    if (recoverySaveLocalButton) recoverySaveLocalButton.disabled = recoveryDownloadButton.disabled;
   }
 }
 

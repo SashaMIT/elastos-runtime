@@ -105,7 +105,20 @@ pub(super) struct RuntimeValidatedCustodyCompositionConfig {
 /// buffer for one composition's calls, and the text in it comes from a remote
 /// peer, so it is bounded in both count and length and is never parsed.
 #[derive(Clone, Default)]
-pub(crate) struct RuntimeCustodyCallDiagnostics(Arc<std::sync::Mutex<Vec<String>>>);
+pub(crate) struct RuntimeCustodyCallDiagnostics(Arc<std::sync::Mutex<CustodyCallReports>>);
+
+#[derive(Default)]
+struct CustodyCallReports {
+    lines: Vec<String>,
+    share_refusals: std::collections::BTreeSet<&'static str>,
+}
+
+// A specific storage refusal takes precedence when different nodes decline.
+const MINT_SHARE_REFUSALS: [&str; 3] = [
+    crate::host_trust::HOST_STORAGE_FULL,
+    crate::host_trust::HOST_STORAGE_MAX_UNSET,
+    "provisioning_refused",
+];
 
 /// Enough to hear from all three nodes on both the rights and the contribution
 /// call, and no more: this is a hint, not a transcript.
@@ -119,7 +132,7 @@ impl RuntimeCustodyCallDiagnostics {
         let Ok(mut recorded) = self.0.lock() else {
             return;
         };
-        if recorded.len() >= RUNTIME_CUSTODY_CALL_DIAGNOSTICS_MAX {
+        if recorded.lines.len() >= RUNTIME_CUSTODY_CALL_DIAGNOSTICS_MAX {
             return;
         }
         let detail = detail.trim();
@@ -129,17 +142,39 @@ impl RuntimeCustodyCallDiagnostics {
             .collect();
         let line = format!("{op}: {detail}");
         // Three nodes refusing for one reason is one fact, not three.
-        if recorded.iter().any(|existing| existing == &line) {
+        if recorded.lines.contains(&line) {
             return;
         }
-        recorded.push(line);
+        recorded.lines.push(line);
+    }
+
+    pub(super) fn record_pool_failure(&self, op: &str, failure: &ProviderInvocationFailure) {
+        if let (
+            OP_CUSTODY_PROVISION_POOL_NODE_SHARE,
+            ProviderInvocationFailure::Refused { code, .. },
+        ) = (op, failure)
+        {
+            if let Some(known) = MINT_SHARE_REFUSALS.into_iter().find(|known| *known == code) {
+                if let Ok(mut reports) = self.0.lock() {
+                    reports.share_refusals.insert(known);
+                }
+            }
+        }
+        self.record(op, &failure.clone().into_message(CUSTODY_PROVIDER_ID, op));
+    }
+
+    pub(super) fn mint_share_refusal(&self) -> Option<&'static str> {
+        let reports = self.0.lock().ok()?;
+        MINT_SHARE_REFUSALS
+            .into_iter()
+            .find(|code| reports.share_refusals.contains(code))
     }
 
     /// What the nodes said, for reporting alongside a refusal.
     pub(crate) fn recorded(&self) -> Vec<String> {
         self.0
             .lock()
-            .map(|recorded| recorded.clone())
+            .map(|recorded| recorded.lines.clone())
             .unwrap_or_default()
     }
 }
@@ -328,21 +363,19 @@ impl InactiveCustodyProvider {
                     );
                     refused("provisioning_refused")
                 })?;
-        let statement = mint_share.statement().clone();
         let accepted = AcceptedPoolShare {
             root_dir: root_dir.clone(),
-            minter: statement.minter_runtime_issuer(),
+            minter: mint_share.minter_runtime_issuer(),
         };
+        let minter = mint_share.minter_runtime_issuer();
+        let content_access_id = mint_share.content_access_id();
         Ok((
             move || {
                 elastos_protected_content_custody::NodeLocalShareStoreV1::new(
                     node,
                     custody_provider::node_share_store_dir(&root_dir),
                 )
-                .pool_slot_held(
-                    statement.minter_runtime_issuer(),
-                    statement.content_access_id(),
-                )
+                .pool_slot_held(minter, content_access_id)
                 // An unreadable slot is charged as a new one.
                 .unwrap_or(false)
             },
@@ -886,8 +919,7 @@ impl RuntimeCustodyRegistryAdapter {
         )
         .await
         .map_err(|failure| {
-            self.diagnostics
-                .record(op, &failure.clone().into_message(CUSTODY_PROVIDER_ID, op));
+            self.diagnostics.record_pool_failure(op, &failure);
             classify_custody_failure(op, &failure)
         })?;
         // As for V1: an `ok` this Runtime cannot read came after the node acted.

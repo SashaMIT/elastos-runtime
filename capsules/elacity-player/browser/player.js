@@ -41,6 +41,14 @@ export const MAX_VIEWER_SEGMENT_COUNT_V2 = 1 << 20;
 export const LOOKAHEAD_SECONDS = 30;
 const MEDIA_UNAVAILABLE = "Protected media is unavailable.";
 const NOTHING_CHOSEN = "Open something from your Library to play it here.";
+// Runtime can try up to four servers for a read (35 s each), and walks up to
+// sixteen members to prepare an open before release and cleanup (65 s per
+// control call). An expired read closes up to four sessions before replying.
+const PROVIDER_REQUEST_TIMEOUT_MS = {
+  open_viewer: 40 * 60_000,
+  read_viewer: 5 * 60_000,
+  close_viewer: 5 * 60_000,
+};
 const RETRY_LABEL = "Try again";
 // C3: once the local clock says the rights expired, a stalled read is woken
 // at most this many times on its own; then only Retry asks again.
@@ -166,7 +174,7 @@ export function waitingMessage(progress, now = Math.floor(Date.now() / 1000)) {
   if (progress?.stage === "finalizing") {
     const minutes = Math.ceil((progress.readyAt - now) / 60);
     const when = progress.readyAt && minutes > 0 ? `in about ${minutes} min` : "any moment now";
-    return `This is confirmed and being finalized on chain. It plays on its own ${when}.`;
+    return `Your media is confirmed. It plays on its own when it is ready, ${when}.`;
   }
   if (progress?.stage !== "rights_approval") {
     return "This is not ready yet. Trying again...";
@@ -178,9 +186,13 @@ function approvalMessage(progress) {
   if (!progress.awaitsPerson) {
     return "Your wallet is approving this. It plays on its own.";
   }
-  return progress.connectorId
-    ? `Approve playing this in ${progress.connectorId}. It plays on its own once you do.`
-    : "Approve playing this in your wallet. It plays on its own once you do.";
+  const connector = new Map([
+    ["metamask", "MetaMask"],
+    ["walletconnect", "WalletConnect"],
+  ]).get(progress.connectorId);
+  return connector
+    ? `Approve playing this in ${connector}. It plays on its own once you do.`
+    : "Approve playing this in your wallet app. It plays on its own once you do.";
 }
 
 /**
@@ -219,6 +231,16 @@ export function readLaunchContext(locationLike) {
     mintId: readSearchParam(locationLike, "mint_id").trim(),
     homeToken: readHashParam(locationLike, "home_token").trim(),
   };
+}
+
+function requestOpenLibrary({ windowObject, locationObject, homeToken }) {
+  const homeOrigin = readSearchParam(locationObject, "home_origin");
+  if (windowObject.top !== windowObject && homeToken && /^https?:\/\//.test(homeOrigin)
+    && homeOrigin === locationObject.origin) {
+    windowObject.top.postMessage({ type: "home:open-target", target: "library", homeToken }, homeOrigin);
+    return;
+  }
+  windowObject.location.assign("/home/");
 }
 
 function parseJsonObject(text) {
@@ -582,11 +604,15 @@ export function createPlayerController({
   nowSeconds = () => Math.floor(Date.now() / 1000),
   setTimeoutImpl = (handler, delay) => setTimeout(handler, delay),
   clearTimeoutImpl = (handle) => clearTimeout(handle),
+  setRequestTimeoutImpl = (handler, delay) => setTimeout(handler, delay),
+  clearRequestTimeoutImpl = (handle) => clearTimeout(handle),
+  requestTimeoutMs,
 } = {}) {
   const video = documentObject.getElementById("player-video");
   const status = documentObject.getElementById("player-status");
   const overlay = documentObject.getElementById("player-overlay");
   const overlayText = documentObject.getElementById("player-overlay-text");
+  const openLibraryButton = documentObject.getElementById("player-open-library");
   const { mintId, homeToken: launchHomeToken } = readLaunchContext(locationObject);
   // Home renews this frame's launch authority before it expires; every
   // request reads the current token.
@@ -595,6 +621,7 @@ export function createPlayerController({
   let objectUrl = "";
   let closed = false;
   let closePromise = null;
+  const pendingReads = new Set();
   let failed = false;
   // The ceremony's own state. `attempts` counts asks of one waiting stage, so
   // moving from one stage to another starts its bound afresh.
@@ -628,6 +655,11 @@ export function createPlayerController({
     overlayText.textContent = message;
   }
 
+  function setOpenLibraryVisible(visible) {
+    if (!openLibraryButton) return;
+    openLibraryButton.hidden = !visible;
+  }
+
   function clearRetry() {
     if (retryButton && typeof overlay.removeChild === "function") {
       try {
@@ -640,6 +672,7 @@ export function createPlayerController({
   function showOverlay(message, state = "info", action = null) {
     setStatus(message, state);
     overlay.hidden = false;
+    setOpenLibraryVisible(false);
     clearRetry();
     if (!action) return;
     const button = documentObject.createElement("button");
@@ -668,7 +701,12 @@ export function createPlayerController({
     status.textContent = message;
     status.dataset.state = "ready";
     overlay.hidden = true;
+    setOpenLibraryVisible(false);
   }
+
+  openLibraryButton?.addEventListener("click", () => {
+    requestOpenLibrary({ windowObject, locationObject, homeToken });
+  });
 
   function clearMedia() {
     renditionBuffers = [];
@@ -701,21 +739,48 @@ export function createPlayerController({
     if (!homeToken) {
       throw new Error(MEDIA_UNAVAILABLE);
     }
-    const response = await fetchImpl(`/api/provider/object/${op}`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-elastos-home-token": homeToken,
-      },
-      body: JSON.stringify(body),
-      ...(options.keepalive ? { keepalive: true } : {}),
+    const controller = new AbortController();
+    if (op === "read_viewer") pendingReads.add(controller);
+    let timeoutHandle = null;
+    const timeout = new Promise((_, reject) => {
+      timeoutHandle = setRequestTimeoutImpl(() => {
+        controller.abort();
+        reject(new Error(responseFallback(op)));
+      }, requestTimeoutMs ?? PROVIDER_REQUEST_TIMEOUT_MS[op]);
     });
-    return readProviderEnvelope(response, responseFallback(op));
+    try {
+      return await Promise.race([
+        fetchImpl(`/api/provider/object/${op}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-elastos-home-token": homeToken,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+          ...(options.keepalive ? { keepalive: true } : {}),
+        }).then((response) => readProviderEnvelope(response, responseFallback(op))),
+        timeout,
+      ]);
+    } finally {
+      pendingReads.delete(controller);
+      if (timeoutHandle !== null) clearRequestTimeoutImpl(timeoutHandle);
+    }
+  }
+
+  async function startMediaPlayback() {
+    try {
+      await video.play?.();
+      hideOverlay("Playing");
+    } catch {
+      hideOverlay("Tap Play to start");
+    }
   }
 
   async function closeViewer(options = {}) {
     // A reopen waiting on the Wallet stops with the session (Plan B T4.5).
     wakeReopen();
+    for (const read of pendingReads) read.abort();
     if (closePromise || closed || !session) {
       return closePromise || Promise.resolve();
     }
@@ -742,7 +807,7 @@ export function createPlayerController({
    * refusal Runtime called final gets no button, because a button that cannot
    * work invites the person to keep trying something already decided.
    */
-  async function fail(message, { retry = false } = {}) {
+  async function fail(message, { retry = false, retryLabel = RETRY_LABEL } = {}) {
     // A page that has gone away has nothing to show and nothing to close. The
     // video element fires an error as its MediaSource is torn down, so without
     // this the overlay would be repainted on a page nobody is looking at.
@@ -753,7 +818,7 @@ export function createPlayerController({
     cancelResume();
     releaseLookahead();
     clearMedia();
-    showOverlay(message, "error", retry ? { label: RETRY_LABEL, run: () => void restart() } : null);
+    showOverlay(message, "error", retry ? { label: retryLabel, run: () => void restart() } : null);
     await closeViewer({ quiet: true });
   }
 
@@ -1022,6 +1087,12 @@ export function createPlayerController({
     // something is unavailable, which would describe an item never named.
     if (!mintId) {
       showOverlay(NOTHING_CHOSEN);
+      status.hidden = true;
+      video.controls = false;
+      setOpenLibraryVisible(true);
+      try {
+        openLibraryButton?.focus?.();
+      } catch {}
       return;
     }
     if (!MINT_ID_HEX_RE.test(mintId)) {
@@ -1157,10 +1228,7 @@ export function createPlayerController({
         }
         if (first) {
           first = false;
-          hideOverlay("Playing");
-          try {
-            await video.play?.();
-          } catch {}
+          await startMediaPlayback();
         }
         segmentIndex += 1;
       }
@@ -1239,10 +1307,7 @@ export function createPlayerController({
       const sourceBuffer = mediaSource.addSourceBuffer(mimeTypes[0]);
       await appendBytes(sourceBuffer, await readPart());
       await appendBytes(sourceBuffer, await readPart(0));
-      hideOverlay("Playing");
-      try {
-        await video.play?.();
-      } catch {}
+      await startMediaPlayback();
       for (let segmentIndex = 1; segmentIndex < session.segmentCount; segmentIndex += 1) {
         // J3-F7: the same pacing as v2, so a long item never overflows the
         // SourceBuffer.
@@ -1297,7 +1362,7 @@ export function createPlayerController({
   video.addEventListener("timeupdate", releaseLookahead);
   video.addEventListener("seeking", onSeeking);
   video.addEventListener("error", () => {
-    void fail("Playback failed.");
+    void fail("Playback failed.", { retry: true, retryLabel: "Retry" });
   });
   windowObject.addEventListener("pagehide", dispose, { once: true });
 

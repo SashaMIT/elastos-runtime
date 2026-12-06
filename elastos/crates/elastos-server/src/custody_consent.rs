@@ -1907,6 +1907,9 @@ pub(crate) struct MemberCopyV1 {
     /// record's earlier shape.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) borrowed: bool,
+    /// A mint copy starts serving peers when its verified listing arrives.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) prelisting: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1990,6 +1993,7 @@ pub(crate) fn record_member_copy(data_dir: &Path, copy: MemberCopyV1) -> anyhow:
         {
             // M0R2-F2: a commit that pinned an absent CID owns it from now.
             kept.borrowed &= copy.borrowed;
+            kept.prelisting &= copy.prelisting;
             kept.bytes = copy.bytes;
             return Ok(false);
         }
@@ -2209,7 +2213,7 @@ pub(crate) fn member_copy_kept_for(data_dir: &Path, cid: &str, pool: &str) -> bo
     member_copies(data_dir).is_ok_and(|copies| {
         copies
             .iter()
-            .any(|copy| copy.cid == cid && copy.pool_fingerprint == pool)
+            .any(|copy| !copy.prelisting && copy.cid == cid && copy.pool_fingerprint == pool)
     })
 }
 
@@ -2310,7 +2314,7 @@ pub(crate) fn minter_copy_pool(
     data_dir: &Path,
     requester: &str,
     pool: elastos_protected_content_contracts::CustodyPoolIdentityV1,
-    statement: &elastos_protected_content_contracts::PoolMintShareStatementV1,
+    statement: &elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
 ) -> Option<String> {
     let minter = iroh::PublicKey::from_bytes(statement.minter_runtime_issuer().as_bytes()).ok()?;
     if crate::carrier::public_key_to_did(&minter).ok()? != requester {
@@ -2347,7 +2351,7 @@ pub(crate) fn minter_copy_pool(
 fn pool_mint_share_accepted(
     data_dir: &Path,
     entry: &ServedPoolEntryV2,
-    statement: &elastos_protected_content_contracts::PoolMintShareStatementV1,
+    statement: &elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
 ) -> bool {
     pool_mint_share_accepted_at(data_dir, &entry.root_path, statement)
 }
@@ -2356,7 +2360,7 @@ fn pool_mint_share_accepted(
 fn pool_mint_share_accepted_at(
     data_dir: &Path,
     root_path: &str,
-    statement: &elastos_protected_content_contracts::PoolMintShareStatementV1,
+    statement: &elastos_protected_content_contracts::SignedPoolMintShareAnyV1,
 ) -> bool {
     let root = crate::protected_content_runtime::custody_root_dir(data_dir, root_path);
     let Ok(node) = custody_provider::load_node_public_key(&root) else {
@@ -2368,7 +2372,7 @@ fn pool_mint_share_accepted_at(
             custody_provider::node_share_store_dir(&root),
         )
         .accepted_pool_mint_share(statement.minter_runtime_issuer(), statement.content_access_id()),
-        Ok(Some(stored)) if stored.statement() == statement
+        Ok(Some(stored)) if &stored == statement
     )
 }
 
@@ -2385,7 +2389,9 @@ pub(crate) fn served_member_copies(data_dir: &Path, cid: &str) -> Vec<MemberCopy
     member_copies(data_dir)
         .unwrap_or_default()
         .into_iter()
-        .filter(|copy| copy.cid == cid && served.contains(&copy.pool_fingerprint))
+        .filter(|copy| {
+            !copy.prelisting && copy.cid == cid && served.contains(&copy.pool_fingerprint)
+        })
         .collect()
 }
 

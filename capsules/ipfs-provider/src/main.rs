@@ -7544,7 +7544,9 @@ mod tests {
         let requests = kubo.finish();
         assert_eq!(error_code(&response), "pin_failed", "{response:?}");
         assert!(elapsed >= Duration::from_secs(19), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(20_500), "{elapsed:?}");
+        // Separate 20 s RPC deadlines would spend 15 s + 20 s = 35 s; allow
+        // runner scheduling slack past the single 20 s PUBLIC_PIN_DEADLINE.
+        assert!(elapsed < Duration::from_secs(25), "{elapsed:?}");
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(requests[1].0.starts_with("POST /api/v0/pin/ls"));
     }

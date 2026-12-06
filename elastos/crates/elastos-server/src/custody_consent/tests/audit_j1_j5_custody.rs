@@ -42,6 +42,7 @@ async fn audit_j5_1_a_stop_that_fails_after_its_root_is_set_aside_stays_offered_
             pool_fingerprint: oscar.pool_fingerprint(),
             bytes: 10,
             borrowed: false,
+            prelisting: false,
         },
     )
     .unwrap();

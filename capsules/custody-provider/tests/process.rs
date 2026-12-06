@@ -2116,7 +2116,7 @@ mod pool_release {
             PoolCustodyRequestV1::new_provision_pool_node_share(
                 &record,
                 &statement,
-                &share,
+                &share.into(),
                 &descriptor.into(),
             )
             .unwrap()

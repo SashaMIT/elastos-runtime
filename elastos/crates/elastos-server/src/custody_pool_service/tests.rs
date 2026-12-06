@@ -1360,6 +1360,7 @@ async fn stab_r1_f4_actual_stage_prioritizes_the_copys_pool_without_an_imported_
             pool_fingerprint: target_key.clone(),
             bytes: item.files[PROTECTED_CONTENT_OBJECT_EPC1_PATH].len() as u64,
             borrowed: false,
+            prelisting: false,
         },
     )
     .unwrap();

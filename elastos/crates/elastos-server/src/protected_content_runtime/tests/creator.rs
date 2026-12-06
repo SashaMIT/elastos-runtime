@@ -2507,6 +2507,171 @@ async fn media_dash_mint_refuses_a_protected_segment_over_the_cap_and_the_cap_fi
     );
 }
 
+fn replica_share(
+    encrypted: &EncryptedContentIdentityV1,
+    kid: ContentAccessIdV1,
+) -> elastos_protected_content_contracts::SignedPoolMintShareAnyV1 {
+    use elastos_protected_content_contracts::{
+        KeyEnvelopeIdentityV1, PoolDidV1, PoolMintShareStatementV2, SignedPoolMintShareAnyV1,
+        SignedPoolMintShareV2,
+    };
+    let template = custody_envelope_for_media(0x41)
+        .key_envelope_identity()
+        .unwrap();
+    let envelope = KeyEnvelopeIdentityV1::new(
+        encrypted.clone(),
+        template.envelope_sha256(),
+        template.envelope_bytes(),
+        template.node_set_id(),
+        template.threshold(),
+        template.custody_pool(),
+        template.custody_epoch(),
+        template.custody_committee_authorization(),
+    )
+    .unwrap();
+    let signer = node_signing_key(0x36);
+    let key = signer.verifying_key().to_bytes();
+    let statement = PoolMintShareStatementV2::new(
+        PoolDidV1::from_issuer(CustodyEpochIssuerKeyV1::new(key).unwrap()),
+        RuntimeOperationIssuerKeyV1::new(key).unwrap(),
+        envelope,
+        kid,
+        1,
+        [0x26; 20],
+    )
+    .unwrap();
+    let signature = signer
+        .sign(&statement.canonical_bytes().unwrap())
+        .to_bytes();
+    SignedPoolMintShareAnyV1::V2(SignedPoolMintShareV2::new(statement, signature.to_vec()).unwrap())
+}
+
+fn write_replica_manifest(
+    directory: &Path,
+    files: &[(String, Vec<u8>)],
+    encrypted: &EncryptedContentIdentityV1,
+) -> crate::content::ContentObjectManifest {
+    let mut manifest = dash_manifest_from_files(files);
+    manifest.object_did = Some(super::super::runtime_protected_content_id(encrypted).unwrap());
+    manifest.publisher_did = Some(crate::crypto::encode_signing_key_did(&node_signing_key(
+        0x53,
+    )));
+    fs::write(
+        directory.join(crate::content::CONTENT_OBJECT_MANIFEST_PATH),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    manifest
+}
+
+#[test]
+fn mint_replica_directory_verifies_real_epc1_and_excludes_extra_files() {
+    use elastos_protected_content_custody::PayloadSealerV1;
+    let plaintext = b"one protected document";
+    let (mut sealer, mut framed) =
+        PayloadSealerV1::open("application/pdf", plaintext.len() as u64).unwrap();
+    let header_size = framed.len() as u32;
+    framed.extend_from_slice(&sealer.seal_chunk(0, plaintext).unwrap());
+    let sealed = sealer.finish_unprovisioned().unwrap();
+    let encrypted = sealed.encrypted_content_identity();
+    let kid = ContentAccessIdV1::new([0x71; 16]).unwrap();
+    let share = replica_share(encrypted, kid);
+    let object = ChunkedPayloadObjectIdentityV1::new(
+        encrypted.clone(),
+        "application/pdf",
+        plaintext.len() as u64,
+        header_size,
+    )
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    write_object_protected_content_directory(directory.path(), &object, &framed);
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        (PROTECTED_CONTENT_OBJECT_EPC1_PATH.into(), framed.clone()),
+        (
+            PROTECTED_CONTENT_OBJECT_MANIFEST_PATH.into(),
+            super::super::protected_content_object_manifest_bytes(&object).unwrap(),
+        ),
+    ];
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    let manifest = write_replica_manifest(directory.path(), &files, encrypted);
+    let verify =
+        |share| super::super::verify_mint_replica_directory(directory.path(), &manifest, share);
+    verify(&share).unwrap();
+    let other =
+        EncryptedContentIdentityV1::new(digest(0x77), encrypted.ciphertext_bytes()).unwrap();
+    let other_share = replica_share(&other, kid);
+    assert!(verify(&other_share).is_err());
+    let extra = directory.path().join("notes.txt");
+    fs::write(&extra, "private draft").unwrap();
+    assert!(verify(&share).is_err());
+    fs::remove_file(extra).unwrap();
+    *framed.last_mut().unwrap() ^= 1;
+    fs::write(
+        directory.path().join(PROTECTED_CONTENT_OBJECT_EPC1_PATH),
+        framed,
+    )
+    .unwrap();
+    assert!(verify(&share).is_err());
+}
+
+#[test]
+fn mint_replica_directory_verifies_dash_stream_kid_and_generated_mpd() {
+    use elastos_protected_content_contracts::ClearRenditionV1;
+    use elastos_protected_content_provider_contracts::{CencMediaSuite, CustodyProtectionHeader};
+    let components = media_dash_components(&[DASH_VIDEO], &[2]);
+    let kid = components.head.default_kid();
+    let encrypted = components.head.encrypted_content();
+    let share = replica_share(encrypted, kid);
+    let envelope = share.key_envelope();
+    let route = CustodyProtectionHeader::new(
+        kid,
+        &envelope.custody_pool(),
+        &envelope.custody_epoch(),
+        &envelope.custody_committee_authorization(),
+        CencMediaSuite::DashV2,
+    );
+    let directory = stage_dash_package(&components, b"");
+    let mpd = directory.path().join(DASH_MPD_FILE);
+    fs::remove_file(&mpd).unwrap();
+    super::super::rebuild_staged_remote_dash(
+        directory.path(),
+        &[ClearRenditionV1 {
+            kind: DASH_VIDEO.code(),
+            init_len: components.protected_inits[0].len() as u32,
+            segment_lengths: components.protected_segments[0]
+                .iter()
+                .map(|bytes| bytes.len() as u32)
+                .collect(),
+        }],
+        kid,
+        &route,
+    )
+    .unwrap();
+    let mut files = components_package_files(&components);
+    let mut update_mpd = |bytes: &[u8]| {
+        fs::write(&mpd, bytes).unwrap();
+        files
+            .iter_mut()
+            .find(|(path, _)| path == DASH_MPD_FILE)
+            .unwrap()
+            .1 = bytes.to_vec();
+        write_replica_manifest(directory.path(), &files, encrypted)
+    };
+    let manifest = update_mpd(&fs::read(&mpd).unwrap());
+    super::super::verify_mint_replica_directory(directory.path(), &manifest, &share).unwrap();
+    let other_kid = ContentAccessIdV1::new([0x42; 16]).unwrap();
+    assert!(super::super::verify_mint_replica_directory(
+        directory.path(),
+        &manifest,
+        &replica_share(encrypted, other_kid)
+    )
+    .is_err());
+    let altered = update_mpd(b"<MPD>unrelated data</MPD>");
+    assert!(
+        super::super::verify_mint_replica_directory(directory.path(), &altered, &share).is_err()
+    );
+}
+
 #[test]
 fn dash_directory_check_accepts_the_package_and_refuses_every_deviation() {
     let components = media_dash_components(&[DASH_VIDEO], &[12]);

@@ -432,7 +432,11 @@ async fn wallet_session_role_change_requires_exact_fresh_passkey_approval() {
     );
 }
 
-fn install_real_approver(data: &std::path::Path, account: &str, name: &[u8]) -> (String, String) {
+pub(super) fn install_real_approver(
+    data: &std::path::Path,
+    account: &str,
+    name: &[u8],
+) -> (String, String) {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use elastos_identity::{IdentityStore, StoredCredential};
     let credential_id = URL_SAFE_NO_PAD.encode(name);
@@ -489,7 +493,7 @@ async fn real_step_up(
     .await
 }
 #[allow(clippy::too_many_arguments)]
-async fn real_step_up_for_launch(
+pub(super) async fn real_step_up_for_launch(
     app: &Router,
     token: &str,
     app_token: &str,
@@ -837,7 +841,11 @@ fn wallet_account_role_is_rechecked_inside_approved_mutation_after_demotion() {
     );
 }
 
-fn wallet_app_token(data: &std::path::Path, app: &str, session: &AuthSessionGrantV1) -> String {
+pub(super) fn wallet_app_token(
+    data: &std::path::Path,
+    app: &str,
+    session: &AuthSessionGrantV1,
+) -> String {
     issue_home_projection_launch_token_with_context(
         data,
         app,

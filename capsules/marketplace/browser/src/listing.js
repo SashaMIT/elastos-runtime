@@ -326,7 +326,7 @@ export function runtimeListingStateCopy(code, answer) {
     return "Finalized on chain. Sealing listing metadata.";
   }
   if (value === "no_eligible_server") {
-    return "This item's host servers are temporarily unreachable. Try again shortly.";
+    return "This item's hosting pool is not connected to this Home yet.";
   }
   if (value === "pool_read_unavailable") {
     return "This listing could not be opened right now.";

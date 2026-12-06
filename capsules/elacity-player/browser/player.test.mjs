@@ -150,10 +150,13 @@ test("the typed open state is read from the answer, never from its sentence", ()
 
 test("the waiting sentence names where to go, and is this player's own wording", () => {
   const external = readOpenProgress(progressPayload());
-  assert.match(waitingMessage(external), /metamask/);
+  assert.match(waitingMessage(external), /MetaMask/);
   assert.doesNotMatch(waitingMessage(external), /Runtime|custody|release/i);
   const managed = readOpenProgress(progressPayload({ awaits_person: false, connector_id: null }));
   assert.doesNotMatch(waitingMessage(managed), /Approve/);
+  const unknown = readOpenProgress(progressPayload({ connector_id: "wallet-connector-42" }));
+  assert.doesNotMatch(waitingMessage(unknown), /wallet-connector-42/);
+  assert.match(waitingMessage(unknown), /wallet app/);
 });
 
 // ---------------------------------------------------------------------------
@@ -266,9 +269,11 @@ function harness({
   search = `?mint_id=${MINT}`,
   supported = () => true,
   srcObject = null,
+  requestTimers = null,
+  windowObject = { addEventListener() {} },
 }) {
   const elements = new Map(
-    ["player-video", "player-status", "player-overlay", "player-overlay-text"].map((id) => [
+    ["player-video", "player-status", "player-overlay", "player-overlay-text", "player-open-library"].map((id) => [
       id,
       element(id),
     ]),
@@ -286,18 +291,25 @@ function harness({
       getElementById: (id) => elements.get(id),
       createElement: (tag) => element(`created-${tag}`),
     },
-    windowObject: { addEventListener() {} },
-    locationObject: { search, hash: `#home_token=${TOKEN}` },
+    windowObject,
+    locationObject: { origin: "https://home.example", search, hash: `#home_token=${TOKEN}` },
     async fetchImpl(url, options) {
       requests.push({
         url,
         body: JSON.parse(options.body),
         token: options.headers["x-elastos-home-token"],
+        signal: options.signal,
       });
       const reply = replies.shift();
       if (!reply) throw new Error("no reply queued");
       if (reply.wait) await reply.wait;
-      return { ok: reply.ok !== false, text: async () => JSON.stringify(reply.payload) };
+      return {
+        ok: reply.ok !== false,
+        text: async () => {
+          if (reply.bodyWait) await reply.bodyWait;
+          return JSON.stringify(reply.payload);
+        },
+      };
     },
     mediaSourceClass: class extends FakeMediaSource {
       constructor() {
@@ -322,6 +334,19 @@ function harness({
       return timers.length;
     },
     clearTimeoutImpl: () => {},
+    ...(requestTimers
+      ? {
+          setRequestTimeoutImpl: (handler, delay) => {
+            const timer = { handler, delay };
+            requestTimers.push(timer);
+            return timer;
+          },
+          clearRequestTimeoutImpl: (timer) => {
+            const index = requestTimers.indexOf(timer);
+            if (index !== -1) requestTimers.splice(index, 1);
+          },
+        }
+      : {}),
   });
 
   return {
@@ -379,7 +404,7 @@ test("an open waiting on the wallet keeps waiting, and plays once the person ans
 
   await world.controller.startPlayback();
 
-  assert.match(world.overlayText(), /metamask/);
+  assert.match(world.overlayText(), /MetaMask/);
   assert.doesNotMatch(world.overlayText(), /unavailable/i);
   assert.equal(world.controller.getState().failed, false);
   assert.equal(world.controller.getState().waiting, true);
@@ -539,11 +564,132 @@ test("a launch with nothing chosen explains where media comes from, once", async
 
   assert.match(world.overlayText(), /Library/);
   assert.doesNotMatch(world.overlayText(), /unavailable/i);
+  assert.equal(world.elements.get("player-open-library").hidden, false);
+  assert.equal(world.elements.get("player-status").hidden, true);
+  assert.equal(world.elements.get("player-video").controls, false);
   assert.equal(world.requests.length, 0, "nothing is asked for");
   assert.equal(world.controller.getState().failed, false);
 });
 
-test("a copy awaiting chain finality is waited through, with an estimate and no wallet ask", () => {
+test("Open Library uses the current Player launch after Home renews it", async () => {
+  const posts = [];
+  const world = harness({
+    search: "?home_origin=https%3A%2F%2Fhome.example",
+    replies: [],
+    windowObject: { addEventListener() {}, top: { postMessage: (...args) => posts.push(args) } },
+  });
+  await world.controller.startPlayback();
+  world.controller.setHomeToken("renewed-token");
+  world.elements.get("player-open-library").listeners.click[0]();
+  assert.deepEqual(posts, [[{ type: "home:open-target", target: "library", homeToken: "renewed-token" }, "https://home.example"]]);
+});
+
+test("a standalone Player can return to Home", async () => {
+  let target = "";
+  const world = harness({
+    replies: [], search: "",
+    windowObject: { addEventListener() {}, location: { assign: (url) => { target = url; } } },
+  });
+  await world.controller.startPlayback();
+  world.elements.get("player-open-library").listeners.click[0]();
+  assert.equal(target, "/home/");
+});
+
+test("a rejected autoplay promise asks the person to tap Play", async () => {
+  const world = playedOnce(null);
+  world.elements.get("player-video").play = async () => {
+    throw new Error("autoplay denied");
+  };
+
+  await world.controller.startPlayback();
+
+  assert.equal(world.elements.get("player-status").textContent, "Tap Play to start");
+  assert.equal(world.controller.getState().failed, false);
+});
+
+test("a media element playback failure offers Retry", async () => {
+  const world = playedOnce(null);
+  await world.controller.startPlayback();
+
+  world.elements.get("player-video").listeners.error[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(world.controller.getState().retryOffered, true);
+  assert.equal(world.overlayChildren()[0].textContent, "Retry");
+});
+
+test("Player keeps the same read pending through slow Runtime server failover", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { promise, resolve } = Promise.withResolvers();
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      { ...partReply("init"), wait: promise },
+      partReply("segment"),
+    ],
+  });
+  const playing = world.controller.startPlayback();
+  try {
+    await turns(8);
+    // Each unanswered server can spend 5 s connecting and 30 s on its reply.
+    for (let lost = 0; lost < 3; lost += 1) {
+      t.mock.timers.tick(35_000);
+      await turns(2);
+      assert.equal(world.requests[1].signal.aborted, false);
+      assert.deepEqual(readsOf(world), [["init", HANDLE]]);
+    }
+    t.mock.timers.tick(34_999);
+    resolve();
+    await playing;
+    assert.deepEqual(readsOf(world), [["init", HANDLE], [0, HANDLE]]);
+    assert.equal(world.controller.getState().failed, false);
+    assert.equal(world.elements.get("player-status").textContent, "Playing");
+  } finally {
+    resolve();
+    world.controller.dispose();
+  }
+});
+
+test("closing Player cancels a pending read and returns its session", async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  const world = harness({
+    replies: [
+      { payload: { status: "ok", data: openData({ segment_count: 1 }) } },
+      { ...partReply("init"), wait: promise },
+      { payload: { status: "ok", data: {} } },
+    ],
+  });
+  const playing = world.controller.startPlayback();
+  try {
+    await turns(8);
+    world.controller.dispose();
+    assert.equal(world.requests[1].signal.aborted, true);
+    assert.deepEqual(closesOf(world).map((request) => request.body.viewer_session_handle), [HANDLE]);
+  } finally {
+    resolve();
+    await within(playing);
+  }
+});
+
+test("a stalled provider response body is aborted at the open deadline and offers Retry", async () => {
+  const requestTimers = [];
+  const world = harness({
+    requestTimers,
+    replies: [{ payload: {}, bodyWait: new Promise(() => {}) }],
+  });
+  const attempt = world.controller.startPlayback();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(requestTimers[0].delay > 16 * 65_000, "opening can prepare all eligible members");
+  requestTimers[0].handler();
+  assert.equal(world.requests[0].signal.aborted, true);
+  await attempt;
+
+  assert.equal(world.controller.getState().failed, true);
+  assert.equal(world.controller.getState().retryOffered, true);
+  assert.equal(requestTimers.length, 0);
+});
+
+test("a copy being prepared is waited through, with an estimate and no wallet ask", () => {
   const now = 1_000_000;
   const finalizing = readOpenProgress(
     progressPayload({
@@ -559,7 +705,8 @@ test("a copy awaiting chain finality is waited through, with an estimate and no 
   assert.equal(finalizing.resumable, true);
   assert.equal(finalizing.readyAt, now + 7 * 60 + 5);
   const message = waitingMessage(finalizing, now);
-  assert.match(message, /finalized/);
+  assert.doesNotMatch(message, /finalized|chain/i);
+  assert.match(message, /ready/);
   assert.match(message, /about 8 min/);
   assert.match(message, /plays on its own/);
   assert.doesNotMatch(message, /Approve|Runtime|custody|release/i);
@@ -1145,11 +1292,11 @@ test("approval_stage_shows_no_delivery_key", async () => {
   });
   await world.controller.startPlayback();
   assert.equal(world.controller.getState().waiting, true);
-  assert.match(world.overlayText(), /Approve playing this in metamask\. It plays on its own once you do\./);
+  assert.match(world.overlayText(), /Approve playing this in MetaMask\. It plays on its own once you do\./);
   assert.doesNotMatch(world.overlayText(), /Delivery key/);
   const progress = readOpenProgress(progressPayload({ delivery_key_fingerprint: DELIVERY_KEY }));
   assert.equal("deliveryKeyFingerprint" in progress, false);
-  assert.equal(waitingMessage(progress), "Approve playing this in metamask. It plays on its own once you do.");
+  assert.equal(waitingMessage(progress), "Approve playing this in MetaMask. It plays on its own once you do.");
   const managed = readOpenProgress(
     progressPayload({ awaits_person: false, connector_id: null, delivery_key_fingerprint: DELIVERY_KEY }),
   );
@@ -1181,21 +1328,29 @@ function renewalRequired() {
 
 const opensOf = (world) => world.requests.filter((request) => request.url.endsWith("open_viewer"));
 
-test("renewal_required_reopens_and_resumes_at_the_same_position", async () => {
+test("renewal_required_reopens_and_resumes_at_the_same_position", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { promise, resolve } = Promise.withResolvers();
   const world = harness({
     replies: [
       { payload: { status: "ok", data: openData({ segment_count: 3 }) } },
       partReply("init"),
       partReply("seg0"),
       // The rights expired: this read is answered with the one reopen.
-      renewalRequired(),
+      { ...renewalRequired(), wait: promise },
       { payload: { status: "ok", data: openData({ segment_count: 3, viewer_session_handle: RENEWED }) } },
       partReplyFor("seg1", RENEWED),
       partReplyFor("seg2", RENEWED),
     ],
   });
 
-  await within(world.controller.startPlayback());
+  const playing = world.controller.startPlayback();
+  await turns(16);
+  assert.equal(readsOf(world).length, 3, "the expired read is in flight");
+  // Runtime closes four sessions before returning its typed renewal answer.
+  t.mock.timers.tick(4 * 65_000);
+  resolve();
+  await playing;
 
   assert.equal(world.controller.getState().failed, false);
   assert.equal(opensOf(world).length, 2, "one open for the session, one at rights expiry");
@@ -1242,7 +1397,7 @@ test("rights_expiry_shows_the_approval_stage_not_retry", async () => {
   assert.equal(state.waiting, true);
   assert.equal(state.waitingStage, "rights_approval");
   assert.equal(world.overlayChildren().length, 0, "no Retry button");
-  assert.match(world.overlayText(), /Approve playing this in metamask/);
+  assert.match(world.overlayText(), /Approve playing this in MetaMask/);
   assert.doesNotMatch(world.overlayText(), /Delivery key/);
   assert.doesNotMatch(world.overlayText(), /unavailable/i);
 
