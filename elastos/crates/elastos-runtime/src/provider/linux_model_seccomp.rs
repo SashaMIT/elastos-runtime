@@ -14,6 +14,14 @@ const RET_ALLOW: u32 = 0x7fff_0000;
 const RET_KILL_PROCESS: u32 = 0x8000_0000;
 const RET_ERRNO: u32 = 0x0005_0000 | libc::EPERM as u32;
 const CLOSE_RANGE_CLOEXEC: u32 = 4;
+// Linux 6.5 added fchmodat2; these syscall numbers match on x86-64 and aarch64.
+const SYS_FCHMODAT2: libc::c_long = 452;
+// Linux 6.13 added setxattrat.
+const SYS_SETXATTRAT: libc::c_long = 463;
+// Linux 6.13 added removexattrat.
+const SYS_REMOVEXATTRAT: libc::c_long = 466;
+// Linux 6.17 added file_setattr.
+const SYS_FILE_SETATTR: libc::c_long = 469;
 
 #[cfg(target_arch = "x86_64")]
 const AUDIT_ARCH: u32 = 0xc000_003e;
@@ -38,7 +46,8 @@ pub(super) fn install_on_command(command: &mut Command) -> io::Result<()> {
     install_socket_policy(command, true)
 }
 
-/// did-provider communicates only over inherited stdin/stdout.
+/// did-provider communicates only over inherited stdin/stdout and needs no
+/// filesystem metadata changes, which Landlock cannot restrict.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn install_stdio_only_on_command(command: &mut Command) -> io::Result<()> {
     install_socket_policy(command, false)
@@ -81,6 +90,43 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
         libc::SYS_process_vm_writev,
     ] {
         code.extend([jump(JEQ_K, syscall as u32, 0, 1), stmt(RET_K, RET_ERRNO)]);
+    }
+    if !allow_unix {
+        // Landlock owns file access; seccomp also protects metadata, including
+        // the device key and its ancestors outside the provider's writable root.
+        for syscall in [
+            libc::SYS_fchmod,
+            libc::SYS_fchmodat,
+            libc::SYS_fchown,
+            libc::SYS_fchownat,
+            libc::SYS_utimensat,
+            libc::SYS_setxattr,
+            libc::SYS_lsetxattr,
+            libc::SYS_fsetxattr,
+            libc::SYS_removexattr,
+            libc::SYS_lremovexattr,
+            libc::SYS_fremovexattr,
+            SYS_FCHMODAT2,
+            SYS_SETXATTRAT,
+            SYS_REMOVEXATTRAT,
+            SYS_FILE_SETATTR,
+            // These legacy calls are defined by the pinned libc
+            // on x86-64, but have no constants on aarch64.
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_chmod,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_chown,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_lchown,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_utime,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_utimes,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_futimesat,
+        ] {
+            code.extend([jump(JEQ_K, syscall as u32, 0, 1), stmt(RET_K, RET_ERRNO)]);
+        }
     }
     code.push(stmt(RET_K, RET_ALLOW));
     let length =

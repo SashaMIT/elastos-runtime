@@ -1,6 +1,7 @@
 //! OS confinement for the key-holding did-provider. The provider may read and
 //! write only beneath `<base>/did`, may execute only its verified binary, and
-//! has no network. macOS applies a Seatbelt profile through sandbox-exec;
+//! has no network. macOS Seatbelt refuses all network use but permits socket
+//! allocation. It applies the profile through sandbox-exec;
 //! Linux applies a Landlock ruleset and a stdio-only socket seccomp
 //! filter before exec. Any other OS, or any failure to apply the policy,
 //! refuses the start: there is no unconfined fallback.
@@ -339,6 +340,48 @@ fn main() {
                 _ => {}
             }
             r#"{"status":"ok"}"#.to_string()
+        } else if line.contains(r#""op":"probe_metadata""#) {
+            #[cfg(target_os = "linux")]
+            {
+                use std::ffi::{c_char, CString};
+                mod libc {
+                    unsafe extern "C" {
+                        pub fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
+                    }
+                }
+                const AT_FDCWD: i32 = -100;
+                unsafe extern "C" {
+                    fn chmod(path: *const c_char, mode: u32) -> i32;
+                    fn chown(path: *const c_char, owner: u32, group: u32) -> i32;
+                }
+                std::fs::write(format!("{base}/did/metadata"), b"1").unwrap();
+                let mut errors = Vec::new();
+                for path in [format!("{base}/identity/device.key"),
+                             format!("{base}/identity"), base.clone(),
+                             format!("{base}/did/metadata")] {
+                    let path = CString::new(path).unwrap();
+                    let result = unsafe { chmod(path.as_ptr(), 0o777) };
+                    errors.push(if result == 0 { 0 } else {
+                        std::io::Error::last_os_error().raw_os_error().unwrap()
+                    });
+                    // Keep owner/group unchanged: an unconfined same-UID owner
+                    // can do this, so EPERM proves the confinement denial.
+                    let result = unsafe { chown(path.as_ptr(), u32::MAX, u32::MAX) };
+                    errors.push(if result == 0 { 0 } else {
+                        std::io::Error::last_os_error().raw_os_error().unwrap()
+                    });
+                    // Call fchmodat2 directly on both x86-64 and aarch64.
+                    let result = unsafe {
+                        libc::syscall(452, AT_FDCWD, path.as_ptr(), 0o777u32, 0u32)
+                    };
+                    errors.push(if result == 0 { 0 } else {
+                        std::io::Error::last_os_error().raw_os_error().unwrap()
+                    });
+                }
+                format!(r#"{{"status":"ok","data":{{"errors":{errors:?}}}}}"#)
+            }
+            #[cfg(not(target_os = "linux"))]
+            panic!("metadata probe requires Linux");
         } else if line.contains(r#""op":"probe_sockets""#) {
             let unix_socket = std::os::unix::net::UnixDatagram::unbound();
             let unix_pair = std::os::unix::net::UnixStream::pair();
@@ -557,6 +600,26 @@ fn main() {
         let output = command.arg(&base).output().await.unwrap();
         assert!(output.status.success(), "{:?}", output);
         assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "false");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn confined_did_provider_cannot_change_file_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        let bridge = ProviderBridge::spawn_confined_did(&probe, config(&base, 0))
+            .await
+            .unwrap();
+        let reply = bridge
+            .send_raw(&serde_json::json!({"op": "probe_metadata"}))
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        assert_eq!(
+            reply["data"]["errors"],
+            serde_json::json!(vec![libc::EPERM; 12])
+        );
+        assert!(base.join("did/metadata").is_file());
     }
 
     #[cfg(target_os = "linux")]
