@@ -265,13 +265,23 @@ pub fn save_nickname_with_device_key(
         std::fs::create_dir_all(parent)?;
     }
     let encrypted = encrypt_data(&derive_storage_key(device_key), nickname.as_bytes())?;
-    std::fs::write(&path, encrypted)?;
-
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
     }
+    file.write_all(&encrypted)?;
 
     Ok(())
 }
@@ -1184,6 +1194,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         save_nickname(dir.path(), "alice").unwrap();
         assert_eq!(load_nickname(dir.path()).unwrap().as_deref(), Some("alice"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nickname_creation_and_legacy_update_keep_owner_only_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key = [7u8; 32];
+        let path = nickname_path(dir.path());
+        for legacy in [false, true] {
+            if legacy {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            save_nickname_with_device_key(dir.path(), &key, "alice").unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                load_nickname_with_device_key(dir.path(), &key)
+                    .unwrap()
+                    .as_deref(),
+                Some("alice")
+            );
+        }
     }
 
     #[test]

@@ -15,12 +15,16 @@ const RET_KILL_PROCESS: u32 = 0x8000_0000;
 const RET_ERRNO: u32 = 0x0005_0000 | libc::EPERM as u32;
 const CLOSE_RANGE_CLOEXEC: u32 = 4;
 // Linux 6.5 added fchmodat2; these syscall numbers match on x86-64 and aarch64.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const SYS_FCHMODAT2: libc::c_long = 452;
 // Linux 6.13 added setxattrat.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const SYS_SETXATTRAT: libc::c_long = 463;
 // Linux 6.13 added removexattrat.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const SYS_REMOVEXATTRAT: libc::c_long = 466;
 // Linux 6.17 added file_setattr.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const SYS_FILE_SETATTR: libc::c_long = 469;
 
 #[cfg(target_arch = "x86_64")]

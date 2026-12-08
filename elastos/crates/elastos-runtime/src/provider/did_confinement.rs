@@ -55,9 +55,7 @@ pub(super) fn confined_command(
             _ => Err(error),
         })
         .map_err(|error| format!("did root {} unavailable: {error}", root.display()))?;
-    #[cfg(target_os = "linux")]
-    let flags = libc::O_PATH;
-    #[cfg(target_os = "macos")]
+    // A readable directory descriptor also lets Runtime tighten its mode.
     let flags = libc::O_RDONLY;
     let flags = flags | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let base_dir = std::fs::OpenOptions::new()
@@ -76,6 +74,34 @@ pub(super) fn confined_command(
         ));
     }
     let root_dir = unsafe { std::fs::File::from_raw_fd(fd) };
+    use std::os::unix::fs::PermissionsExt;
+    root_dir
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("did root permissions refused: {error}"))?;
+    let nickname_fd = unsafe {
+        libc::openat(
+            root_dir.as_raw_fd(),
+            c"nickname.enc".as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if nickname_fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("did nickname permissions refused: {error}"));
+        }
+    } else {
+        let nickname = unsafe { std::fs::File::from_raw_fd(nickname_fd) };
+        let metadata = nickname
+            .metadata()
+            .map_err(|error| format!("did nickname metadata unavailable: {error}"))?;
+        if !metadata.is_file() {
+            return Err("did nickname permissions refused: expected a regular file".into());
+        }
+        nickname
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("did nickname permissions refused: {error}"))?;
+    }
     #[cfg(test)]
     swap_root_for_test(&root);
     Ok((
@@ -343,48 +369,67 @@ fn main() {
         } else if line.contains(r#""op":"probe_metadata""#) {
             #[cfg(target_os = "linux")]
             {
-                use std::ffi::{c_char, CString};
-                mod libc {
-                    unsafe extern "C" {
-                        pub fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
-                        pub fn truncate(path: *const std::ffi::c_char, length: i64) -> i32;
-                    }
+                use std::ffi::CString;
+                use std::os::fd::AsRawFd;
+                unsafe extern "C" {
+                    fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
                 }
                 const AT_FDCWD: i32 = -100;
-                unsafe extern "C" {
-                    fn chmod(path: *const c_char, mode: u32) -> i32;
-                    fn chown(path: *const c_char, owner: u32, group: u32) -> i32;
-                }
                 std::fs::write(format!("{base}/did/metadata"), b"1").unwrap();
+                let file = std::fs::OpenOptions::new().read(true).write(true)
+                    .open(format!("{base}/did/metadata")).unwrap();
+                let fd = file.as_raw_fd();
+                let attr = c"user.did_probe";
+                let null = std::ptr::null::<u8>();
                 let mut errors = Vec::new();
+                // Use raw numbers so libc cannot substitute a different syscall.
+                #[cfg(target_arch = "x86_64")]
+                let numbers = [91, 268, 93, 260, 280, 188, 189, 190, 197, 198, 199, 76];
+                #[cfg(target_arch = "aarch64")]
+                let numbers = [52, 53, 55, 54, 88, 5, 6, 7, 14, 15, 16, 45];
                 for path in [format!("{base}/identity/device.key"),
                              format!("{base}/identity"), base.clone(),
                              format!("{base}/did/metadata")] {
                     let path = CString::new(path).unwrap();
-                    let result = unsafe { chmod(path.as_ptr(), 0o777) };
-                    errors.push(if result == 0 { 0 } else {
-                        std::io::Error::last_os_error().raw_os_error().unwrap()
-                    });
-                    // Keep owner/group unchanged: an unconfined same-UID owner
-                    // can do this, so EPERM proves the confinement denial.
-                    let result = unsafe { chown(path.as_ptr(), u32::MAX, u32::MAX) };
-                    errors.push(if result == 0 { 0 } else {
-                        std::io::Error::last_os_error().raw_os_error().unwrap()
-                    });
-                    // Call fchmodat2 directly on both x86-64 and aarch64.
-                    let result = unsafe {
-                        libc::syscall(452, AT_FDCWD, path.as_ptr(), 0o777u32, 0u32)
-                    };
-                    errors.push(if result == 0 { 0 } else {
-                        std::io::Error::last_os_error().raw_os_error().unwrap()
-                    });
+                    let path = path.as_ptr();
+                    macro_rules! check {
+                        ($name:literal, $number:expr, $($arg:expr),+ $(,)?) => {{
+                            let result = unsafe { syscall($number, $($arg),+) };
+                            let errno = if result == 0 { 0 } else {
+                                std::io::Error::last_os_error().raw_os_error().unwrap()
+                            };
+                            errors.push(format!("[\"{}\",{}]", $name, errno));
+                        }};
+                    }
+                    check!("fchmod", numbers[0], fd, 0o777u32);
+                    check!("fchmodat", numbers[1], AT_FDCWD, path, 0o777u32);
+                    // Unchanged ownership is permitted for an unconfined owner.
+                    check!("fchown", numbers[2], fd, u32::MAX, u32::MAX);
+                    check!("fchownat", numbers[3], AT_FDCWD, path, u32::MAX, u32::MAX, 0u32);
+                    check!("utimensat", numbers[4], AT_FDCWD, path, null, 0u32);
+                    check!("setxattr", numbers[5], path, attr.as_ptr(), c"1".as_ptr(), 1usize, 0u32);
+                    check!("lsetxattr", numbers[6], path, attr.as_ptr(), c"1".as_ptr(), 1usize, 0u32);
+                    check!("fsetxattr", numbers[7], fd, attr.as_ptr(), c"1".as_ptr(), 1usize, 0u32);
+                    check!("removexattr", numbers[8], path, attr.as_ptr());
+                    check!("lremovexattr", numbers[9], path, attr.as_ptr());
+                    check!("fremovexattr", numbers[10], fd, attr.as_ptr());
+                    check!("truncate", numbers[11], path, 0i64);
+                    check!("fchmodat2 (452)", 452, AT_FDCWD, path, 0o777u32, 0u32);
+                    // Even on older kernels the filter must answer EPERM before ENOSYS.
+                    check!("setxattrat (463)", 463, AT_FDCWD, path, 0u32, attr.as_ptr(), null, 0usize);
+                    check!("removexattrat (466)", 466, AT_FDCWD, path, 0u32, attr.as_ptr());
+                    check!("file_setattr (469)", 469, AT_FDCWD, path, null, 0usize, 0u32);
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        check!("chmod", 90, path, 0o777u32);
+                        check!("chown", 92, path, u32::MAX, u32::MAX);
+                        check!("lchown", 94, path, u32::MAX, u32::MAX);
+                        check!("utime", 132, path, null);
+                        check!("utimes", 235, path, null);
+                        check!("futimesat", 261, AT_FDCWD, path, null);
+                    }
                 }
-                let key = CString::new(format!("{base}/identity/device.key")).unwrap();
-                let result = unsafe { libc::truncate(key.as_ptr(), 0) };
-                errors.push(if result == 0 { 0 } else {
-                    std::io::Error::last_os_error().raw_os_error().unwrap()
-                });
-                format!(r#"{{"status":"ok","data":{{"errors":{errors:?}}}}}"#)
+                format!(r#"{{"status":"ok","data":{{"errors":[{}]}}}}"#, errors.join(","))
             }
             #[cfg(not(target_os = "linux"))]
             panic!("metadata probe requires Linux");
@@ -539,6 +584,47 @@ fn main() {
         assert!(super::elf_interpreter(&binary).is_err());
     }
 
+    #[test]
+    fn did_launch_refuses_linked_nickname_with_named_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir(base.join("did")).unwrap();
+        let target = base.join("private-target");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, base.join("did/nickname.enc")).unwrap();
+        let error = super::confined_command(&std::env::current_exe().unwrap(), &base)
+            .expect_err("a linked nickname must refuse the launch");
+        assert!(
+            error.starts_with("did nickname permissions refused:"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn did_launch_tightens_existing_private_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("did");
+        std::fs::create_dir(&root).unwrap();
+        let nickname = root.join("nickname.enc");
+        std::fs::write(&nickname, b"old encrypted nickname").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&nickname, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (_command, _) =
+            super::confined_command(&std::env::current_exe().unwrap(), &base).unwrap();
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&nickname).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&nickname).unwrap(), b"old encrypted nickname");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn did_root_swap_keeps_seatbelt_policy_at_did() {
@@ -624,12 +710,14 @@ fn main() {
             .await
             .unwrap();
         bridge.shutdown().await.unwrap();
-        assert_eq!(
-            reply["data"]["errors"],
-            serde_json::json!(vec![libc::EPERM; 13])
-        );
         assert_eq!(std::fs::metadata(&key).unwrap().len(), key_len);
         assert_eq!(std::fs::read(&key).unwrap(), key_bytes);
+        let errors = reply["data"]["errors"].as_array().unwrap();
+        let calls_per_path = if cfg!(target_arch = "x86_64") { 22 } else { 16 };
+        assert_eq!(errors.len(), 4 * calls_per_path);
+        for call in errors {
+            assert_eq!(call[1], libc::EPERM, "{} must return EPERM", call[0]);
+        }
         assert!(base.join("did/metadata").is_file());
     }
 

@@ -4684,14 +4684,63 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn installed_did_provider_runs_confined_and_does_its_normal_work() {
+        assert_installed_did_nickname(false).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn installed_did_provider_tightens_legacy_nickname_before_use() {
+        assert_installed_did_nickname(true).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn assert_installed_did_nickname(legacy: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        #[cfg(target_os = "linux")]
+        {
+            // The launch path inherits Runtime's umask without changing it.
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let mask = status
+                .lines()
+                .find_map(|line| line.strip_prefix("Umask:"))
+                .unwrap();
+            assert_eq!(
+                u32::from_str_radix(mask.trim(), 8).unwrap(),
+                0o022,
+                "run the installed nickname proof with inherited umask 0022"
+            );
+        }
         let temp = TempDir::new().unwrap();
         let (data_dir, device_key) = installed_did_home(&temp);
+        let root = data_dir.join("did");
+        let nickname_path = root.join("nickname.enc");
+        if legacy {
+            elastos_identity::save_nickname_with_device_key(&data_dir, &device_key, "Old").unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&nickname_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
         let registry = Arc::new(provider::ProviderRegistry::new());
 
         start_did_provider(&registry, &data_dir, &hex::encode(device_key))
             .await
             .unwrap();
 
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        if legacy {
+            assert_eq!(
+                fs::metadata(&nickname_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                elastos_identity::load_nickname_with_device_key(&data_dir, &device_key)
+                    .unwrap()
+                    .as_deref(),
+                Some("Old")
+            );
+        }
         let did = registry
             .send_raw("did", &serde_json::json!({"op": "get_did"}))
             .await
@@ -4709,7 +4758,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(nickname["status"], "ok", "{nickname}");
-        assert!(data_dir.join("did/nickname.enc").is_file());
+        assert_eq!(
+            fs::metadata(&nickname_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            elastos_identity::load_nickname_with_device_key(&data_dir, &device_key)
+                .unwrap()
+                .as_deref(),
+            Some("Ada")
+        );
+        registry.unregister_sub_provider("did").await.unwrap();
     }
 
     #[cfg(target_os = "macos")]
