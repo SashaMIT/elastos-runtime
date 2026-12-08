@@ -23,6 +23,8 @@ interface files {
   stat: async func(on: borrow<grant>, path: option<string>) -> result<file-info, bus-error>;
   @unstable(feature = bus-v2-proposed)
   %list: async func(on: borrow<grant>, path: option<string>) -> result<list<string>, bus-error>;
+  // if-revision: some requires an atomic document revision match; a mismatch
+  // returns bus-error.conflict without writing. none skips the revision check.
   @unstable(feature = bus-v2-proposed)
   write: async func(on: borrow<grant>, path: option<string>, if-revision: option<string>, body: stream<u8>) -> result<file-info, bus-error>;
   @unstable(feature = bus-v2-proposed)

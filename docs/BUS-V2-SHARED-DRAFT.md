@@ -10,7 +10,11 @@ and no digest. Bus v1 (`elastos/wit/elastos-bus-v1.wit`) is unchanged.
 ## Layout and versions
 
 - One WIT package, `elastos:bus@2.0.0`, in `elastos/wit/bus-v2/`, one file per
-  interface and one file for the worlds.
+  main interface and one file for the worlds. `surface.wit` also holds the
+  type-only `surface-types` interface.
+- The package keeps `2.0.0` because the fork-shipped interfaces already pin
+  that package version. The proposed interfaces use the feature gate below;
+  the package version does not mark them as shipped.
 - Each interface carries its own version gate. Shipped interfaces say
   `@since(version = 2.0.0)`. Proposed interfaces and their items say
   `@unstable(feature = bus-v2-proposed)`, so a toolchain leaves them out unless
@@ -35,16 +39,17 @@ ships Bus v1 only.
 | identity | identity.wit | shipped | 2.0.0 | Caller facts |
 | capabilities | capabilities.wit | shipped | 2.0.0 | Ask for a grant; returns a string id |
 | providers | providers.wit | shipped | 2.0.0 | Generic invoke with byte streams; v2 guests may only `read` |
-| clock | clock.wit | shipped | 2.0.0 | Time and sleep |
-| random | random.wit | shipped | 2.0.0 | Random bytes |
+| clock | clock.wit | shipped | 2.0.0 | Monotonic guest time and sleep |
+| random | random.wit | shipped | 2.0.0 | Random bytes, at most 65,536 per call |
 | ui | ui.wit | shipped | 2.0.0 | Render-only typed document |
 | lifecycle | lifecycle.wit | shipped | 2.0.0 | Resident loop over an event stream |
 | world product-capsule-v2 | worlds.wit | shipped | 2.0.0 | The shipped app world |
 | handles | handles.wit | proposed | gate | Grant as a host-side handle (point a) |
-| files | files.wit | proposed | gate | Typed file calls; ranged, revision-checked reads |
-| reach | reach.wit | proposed | gate | Reach a person by DID or a typed service (point c) |
-| surface | surface.wit | proposed | gate | ui plus buttons and one text entry (point b) |
-| input | input.wit | proposed | gate | Typed press and entry; save tied to the launched document (point b) |
+| files | files.wit | proposed | gate | Typed file calls; ranged reads and revision guards for reads and writes |
+| reach | reach.wit | proposed | gate | Reach a person by DID or a typed service with a named operation (point c) |
+| surface-types | surface.wit | proposed | gate | Text spans only; imports no interfaces |
+| surface | surface.wit | proposed | gate | Typed document, buttons and one text entry (point b) |
+| input | input.wit | proposed | gate | Typed press and entry; save uses a write grant and a document revision guard (point b) |
 | resident | resident.wit | proposed | gate | lifecycle with typed input and handle-keyed revokes |
 | world product-capsule-v2-proposed | worlds.wit | proposed | gate | The world the proposals add up to |
 
@@ -57,6 +62,18 @@ The shipped files match our fork's Runtime WIT item for item. Our fork's
 in-review branches add buttons and a text entry by editing `types` and `ui`. The
 draft carries those as the proposed `surface` and `input` instead, because a
 variant case cannot be feature-gated.
+
+The proposed world uses `surface-types.span` and imports no `ui` interface,
+including through its other imports. The shipped `ui` keeps its own span type.
+
+`random.fill` accepts lengths from 0 to 65,536 bytes inclusive. A larger request
+traps; the function has no error result. `clock` is monotonic guest time in
+milliseconds, rather than wall time or a Unix timestamp. In the pinned fork,
+it starts at zero and advances to the greater of its current value and the
+`sleep-until-ms` deadline. Both clock calls use that same time base.
+These are the shipped host semantics in `component.rs:3462-3507,3578-3598` and
+`fuel_bucket.rs:81,101,190-201`, under
+`elastos/crates/elastos-compute/src/providers/` at the fork commit named above.
 
 ## Our position on the four freeze points
 
@@ -87,8 +104,20 @@ naming the frame revision. The Runtime delivers it only when all of these hold:
 the instance's own person acted on the Runtime-owned surface, the revision is
 current, the frame declared the action, and the input has not been delivered
 before for that revision. A save writes the text the Runtime delivered to the
-document the app was launched with; the guest sends no bytes. A button the
-capsule draws grants nothing.
+document the app was launched with. The guest supplies `on: borrow<grant>`,
+the same host-side grant type as `files.write`, with write authority for that
+document; the guest sends no text bytes.
+
+`save-entered.revision: u64` selects the UI frame for the delivered entry.
+`if-revision: option<string>` checks the stored document revision, exactly as
+in `files.write`: a supplied value must match atomically or the Runtime returns
+`bus-error.conflict` and leaves the document unchanged. An absent value skips
+that document revision check. `saved.revision` is the new document revision.
+
+`surface.button.grant`, when present, authorizes the button's action on the
+grant's resource. The Runtime checks it before delivering the press. An absent
+grant gives the press no resource authority. The capsule can display a button;
+the Runtime owns the permission check.
 
 Evidence: Documents as a real Bus v2 app:
 - Spike PR #2013 (Documents component).
@@ -111,7 +140,9 @@ The draft makes both typed.
 ### (c) Principle 4 routing
 
 Position: a capsule calls `reach.send` with a person's DID or a typed service
-name, a grant handle and a body. The Runtime picks the route. No address, URL,
+name, an operation string, a grant handle and a body. The operation lets the
+Runtime check and record permission per operation without parsing the body.
+The Runtime picks the route. No address, URL,
 host, port, peer id or topic is capsule-facing, and neither are Carrier
 internals or raw HTTPS egress. Until a route is approved, `send` answers
 `unavailable`.

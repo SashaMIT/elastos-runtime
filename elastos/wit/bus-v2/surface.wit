@@ -1,21 +1,30 @@
 package elastos:bus@2.0.0;
 
 // PROPOSED (not shipped). Feature gate: bus-v2-proposed. #463 point (b).
-// The ui document plus declared buttons and at most one top-level text entry.
+// A typed document plus declared buttons and at most one top-level text entry.
 // Images and buttons name a grant by handle. present returns the frame
 // revision the Runtime assigned; input names that revision. Drawing a button
 // or an approval in capsule UI grants nothing.
+
+// Type-only interface: the proposed surface is independent of shipped ui.
+@unstable(feature = bus-v2-proposed)
+interface surface-types {
+  @unstable(feature = bus-v2-proposed)
+  variant span { plain(string), strong(string), emphasis(string), code(string) }
+}
 
 @unstable(feature = bus-v2-proposed)
 interface surface {
   @unstable(feature = bus-v2-proposed)
   use types.{bus-error};
   @unstable(feature = bus-v2-proposed)
-  use ui.{span};
+  use surface-types.{span};
   @unstable(feature = bus-v2-proposed)
   use handles.{grant};
   @unstable(feature = bus-v2-proposed)
   record image { grant: borrow<grant>, alt: string }
+  // grant authorizes this action on its resource; the Runtime checks it before
+  // delivering a press. With none, the press carries no resource authority.
   @unstable(feature = bus-v2-proposed)
   record button { action: string, label: list<span>, grant: option<borrow<grant>> }
   @unstable(feature = bus-v2-proposed)

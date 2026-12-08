@@ -19,6 +19,7 @@ interface reach {
   type service-name = string;
   @unstable(feature = bus-v2-proposed)
   variant target { person(did), service(service-name) }
+  // operation lets the Runtime check and record permission per operation without parsing body.
   @unstable(feature = bus-v2-proposed)
-  send: async func(to: target, authority: borrow<grant>, body: list<u8>) -> result<list<u8>, bus-error>;
+  send: async func(to: target, operation: string, authority: borrow<grant>, body: list<u8>) -> result<list<u8>, bus-error>;
 }
