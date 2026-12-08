@@ -701,21 +701,37 @@ impl ProviderBridge {
     /// Every failure, including one to apply the policy, refuses the start.
     pub async fn spawn_confined_did(
         binary_path: &Path,
-        config: ProviderConfig,
+        mut config: ProviderConfig,
     ) -> Result<Self, BridgeError> {
-        let command =
+        let (command, base) =
             super::did_confinement::confined_command(binary_path, Path::new(&config.base_path))
                 .map_err(BridgeError::ConfinementRefused)?;
+        // Seatbelt matches path spelling. Init must use the very same base
+        // that the confinement policy was prepared for.
+        config.base_path = base.into_os_string().into_string().map_err(|_| {
+            BridgeError::ConfinementRefused("canonical DID base path is not UTF-8".into())
+        })?;
+        // sandbox-exec applies Seatbelt after the wrapper itself has spawned.
+        // Retain its startup diagnostic to distinguish policy refusal from
+        // a provider that has started and then fails its Init protocol.
+        let stderr = if cfg!(target_os = "macos") {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::inherit()
+        };
         Self::spawn_command(
             command,
             config,
             INIT_TIMEOUT,
             SHUTDOWN_TIMEOUT,
-            std::process::Stdio::inherit(),
+            stderr,
             false,
         )
         .await
-        .map_err(|error| BridgeError::ConfinementRefused(format!("confined start failed: {error}")))
+        .map_err(|error| match error {
+            BridgeError::Spawn(error) => BridgeError::ConfinementRefused(error.to_string()),
+            error => error,
+        })
     }
 
     /// Admit only Runtime-selected private engine sockets for the native model provider.
@@ -1350,6 +1366,25 @@ impl ProviderBridge {
             .spawn()
             .map_err(BridgeError::Spawn)?;
 
+        #[cfg(target_os = "macos")]
+        let mut launcher_stderr = child.stderr.take().map(|mut stderr| {
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut prefix = Vec::new();
+                let mut buffer = [0u8; 1024];
+                let mut output = tokio::io::stderr();
+                while let Ok(count) = stderr.read(&mut buffer).await {
+                    if count == 0 {
+                        break;
+                    }
+                    let keep = count.min(4096 - prefix.len());
+                    prefix.extend_from_slice(&buffer[..keep]);
+                    let _ = output.write_all(&buffer[..count]).await;
+                }
+                prefix
+            })
+        });
+
         let stdin = match child.stdin.take() {
             Some(stdin) => stdin,
             None => {
@@ -1405,6 +1440,22 @@ impl ProviderBridge {
                     }
                     None => error.to_string(),
                 };
+                #[cfg(target_os = "macos")]
+                if let Some(mut stderr) = launcher_stderr.take() {
+                    let captured = tokio::time::timeout(shutdown_timeout, &mut stderr).await;
+                    if let Ok(Ok(prefix)) = captured {
+                        // Only the confined DID launcher has piped stderr.
+                        // A provider-declared Init error takes the response
+                        // branch below and keeps its InitFailed class.
+                        if prefix.starts_with(b"sandbox-exec: ") {
+                            return Err(BridgeError::ConfinementRefused(
+                                String::from_utf8_lossy(&prefix).trim().to_owned(),
+                            ));
+                        }
+                    } else {
+                        stderr.abort();
+                    }
+                }
                 return Err(BridgeError::InitFailed(detail));
             }
             Err(_) => {

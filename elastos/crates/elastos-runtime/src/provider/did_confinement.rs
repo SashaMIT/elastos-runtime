@@ -27,9 +27,12 @@ fn swap_root_for_test(root: &Path) {
     }
 }
 
-/// The command that starts `binary` confined to `<base>/did`.
+/// The confined command and the canonical base its provider config must use.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn confined_command(binary: &Path, base: &Path) -> Result<Command, String> {
+pub(super) fn confined_command(
+    binary: &Path,
+    base: &Path,
+) -> Result<(Command, std::path::PathBuf), String> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
@@ -74,11 +77,17 @@ pub(super) fn confined_command(binary: &Path, base: &Path) -> Result<Command, St
     let root_dir = unsafe { std::fs::File::from_raw_fd(fd) };
     #[cfg(test)]
     swap_root_for_test(&root);
-    platform_command(&canonical(binary)?, &root, root_dir)
+    Ok((
+        platform_command(&canonical(binary)?, &root, root_dir)?,
+        base,
+    ))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(super) fn confined_command(_: &Path, _: &Path) -> Result<Command, String> {
+pub(super) fn confined_command(
+    _: &Path,
+    _: &Path,
+) -> Result<(Command, std::path::PathBuf), String> {
     Err("no did-provider confinement exists for this OS".into())
 }
 
@@ -319,6 +328,16 @@ fn main() {
         let reply = if line.contains(r#""op":"init""#) {
             (base, port) = (field(r#""base_path""#), field(r#""probe_port""#));
             std::fs::write(format!("{base}/did/started"), b"1").unwrap();
+            match field(r#""init_failure""#).as_str() {
+                "error" => {
+                    println!(r#"{{"status":"error","code":"probe_init","message":"refused by provider"}}"#);
+                    continue;
+                }
+                "eof" => return,
+                "exit65" => std::process::exit(65),
+                "timeout" => std::thread::sleep(std::time::Duration::from_secs(30)),
+                _ => {}
+            }
             r#"{"status":"ok"}"#.to_string()
         } else if line.contains(r#""op":"probe_sockets""#) {
             let unix_socket = std::os::unix::net::UnixDatagram::unbound();
@@ -390,13 +409,30 @@ fn main() {
 
     #[tokio::test]
     async fn confined_did_provider_reaches_only_its_root_and_no_network() {
+        assert_confined_did_access(false).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn confined_did_with_symlinked_base_reaches_only_its_root_and_no_network() {
+        assert_confined_did_access(true).await;
+    }
+
+    async fn assert_confined_did_access(symlinked_base: bool) {
         let temp = tempfile::tempdir().unwrap();
         let (base, probe) = probe_home(&temp);
+        let configured_base = if symlinked_base {
+            let alias = temp.path().join("home-alias");
+            std::os::unix::fs::symlink(&base, &alias).unwrap();
+            alias
+        } else {
+            base.clone()
+        };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let bridge = ProviderBridge::spawn_confined_did(&probe, config(&base, port))
+        let bridge = ProviderBridge::spawn_confined_did(&probe, config(&configured_base, port))
             .await
             .unwrap();
         let reply = bridge
@@ -463,7 +499,9 @@ fn main() {
         let alias = temp.path().join("home-alias");
         std::os::unix::fs::symlink(&base, &alias).unwrap();
         super::SWAP_ROOT.set(true);
-        let command = super::confined_command(&std::env::current_exe().unwrap(), &alias).unwrap();
+        let (command, canonical_base) =
+            super::confined_command(&std::env::current_exe().unwrap(), &alias).unwrap();
+        assert_eq!(canonical_base, base);
         assert!(!super::SWAP_ROOT.get(), "the swap hook must run");
         assert!(base.join("did").is_symlink());
         let profile = command
@@ -491,7 +529,8 @@ fn main() {
         let temp = tempfile::tempdir().unwrap();
         let (base, probe) = probe_home(&temp);
         super::SWAP_ROOT.set(true);
-        let mut command = super::confined_command(&probe, &base).unwrap();
+        let (mut command, canonical_base) = super::confined_command(&probe, &base).unwrap();
+        assert_eq!(canonical_base, base);
         assert!(!super::SWAP_ROOT.get(), "the swap hook must run");
         assert!(base.join("did").is_symlink());
         #[cfg(target_os = "macos")]
@@ -548,6 +587,43 @@ fn main() {
                 "unix_socket": false, "unix_pair": false, "abstract_connect": false,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn confined_did_preserves_post_spawn_init_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        for failure in ["error", "eof", "exit65", "timeout"] {
+            let _ = std::fs::remove_file(base.join("did/started"));
+            let mut config = config(&base, 0);
+            config.extra["init_failure"] = serde_json::json!(failure);
+            let error = ProviderBridge::spawn_confined_did(&probe, config)
+                .await
+                .err()
+                .expect("Init must fail");
+            assert!(
+                matches!(error, BridgeError::InitFailed(_)),
+                "{failure}: {error}"
+            );
+            assert!(base.join("did/started").is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn confined_did_reports_spawn_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = ProviderBridge::spawn_confined_did(&probe, config(&base, 0))
+            .await
+            .err()
+            .expect("exec must fail");
+        assert!(
+            matches!(error, BridgeError::ConfinementRefused(_)),
+            "{error}"
+        );
+        assert!(!base.join("did/started").exists());
     }
 
     #[tokio::test]

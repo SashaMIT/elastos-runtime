@@ -4712,6 +4712,43 @@ mod tests {
         assert!(data_dir.join("did/nickname.enc").is_file());
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn installed_did_provider_persists_nickname_with_symlinked_data_root() {
+        let temp = TempDir::new().unwrap();
+        let (data_dir, device_key) = installed_did_home(&temp);
+        let alias = temp.path().join("data-alias");
+        std::os::unix::fs::symlink(&data_dir, &alias).unwrap();
+        let registry = Arc::new(provider::ProviderRegistry::new());
+        start_did_provider(&registry, &alias, &hex::encode(device_key))
+            .await
+            .unwrap();
+        let reply = registry
+            .send_raw(
+                "did",
+                &serde_json::json!({
+                    "op": "set_nickname", "nickname": "Ada"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "ok", "{reply}");
+        registry.unregister_sub_provider("did").await.unwrap();
+        start_did_provider(&registry, &alias, &hex::encode(device_key))
+            .await
+            .unwrap();
+        let reply = registry
+            .send_raw("did", &serde_json::json!({"op": "get_nickname"}))
+            .await
+            .unwrap();
+        registry.unregister_sub_provider("did").await.unwrap();
+        assert_eq!(
+            reply["data"]["nickname"], "Ada",
+            "nickname must persist after restart: {reply}"
+        );
+        assert!(data_dir.join("did/nickname.enc").is_file());
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn did_provider_start_is_refused_and_unrouted_when_confinement_cannot_apply() {
