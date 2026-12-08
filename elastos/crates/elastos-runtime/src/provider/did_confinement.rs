@@ -1,37 +1,80 @@
 //! OS confinement for the key-holding did-provider. The provider may read and
 //! write only beneath `<base>/did`, may execute only its verified binary, and
 //! has no network. macOS applies a Seatbelt profile through sandbox-exec;
-//! Linux applies a Landlock ruleset and the provider Internet-socket seccomp
+//! Linux applies a Landlock ruleset and a stdio-only socket seccomp
 //! filter before exec. Any other OS, or any failure to apply the policy,
 //! refuses the start: there is no unconfined fallback.
 
 use std::path::Path;
 use tokio::process::Command;
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 thread_local! {
     /// Test-only: make the OS mechanism itself refuse the policy.
     pub(super) static FAIL_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+thread_local! {
+    static SWAP_ROOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+fn swap_root_for_test(root: &Path) {
+    if SWAP_ROOT.replace(false) {
+        std::fs::rename(root, root.with_file_name("held-did")).unwrap();
+        std::os::unix::fs::symlink(root.with_file_name("identity"), root).unwrap();
+    }
+}
+
 /// The command that starts `binary` confined to `<base>/did`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn confined_command(binary: &Path, base: &Path) -> Result<Command, String> {
-    use std::os::unix::fs::DirBuilderExt;
-    let root = base.join("did");
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&root)
-        .map_err(|error| format!("did root {} unavailable: {error}", root.display()))?;
-    // A linked root would grant its target, which may hold the device key.
-    if !std::fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.is_dir()) {
-        return Err(format!("did root {} is not a directory", root.display()));
-    }
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
     let canonical = |path: &Path| -> Result<std::path::PathBuf, String> {
         std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))
     };
-    platform_command(&canonical(binary)?, &canonical(&root)?)
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(base)
+        .map_err(|error| format!("{}: {error}", base.display()))?;
+    let base = canonical(base)?;
+    let root = base.join("did");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .or_else(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => Ok(()),
+            _ => Err(error),
+        })
+        .map_err(|error| format!("did root {} unavailable: {error}", root.display()))?;
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_PATH;
+    #[cfg(target_os = "macos")]
+    let flags = libc::O_RDONLY;
+    let flags = flags | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let base_dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(&base)
+        .map_err(|error| format!("did base {} unavailable: {error}", base.display()))?;
+    // Open the child relative to the held base. Never resolve the did root
+    // with canonicalize: a replacement link must not grant its target.
+    let fd = unsafe { libc::openat(base_dir.as_raw_fd(), c"did".as_ptr(), flags) };
+    if fd < 0 {
+        return Err(format!(
+            "did root {} unavailable: {}",
+            root.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let root_dir = unsafe { std::fs::File::from_raw_fd(fd) };
+    #[cfg(test)]
+    swap_root_for_test(&root);
+    platform_command(&canonical(binary)?, &root, root_dir)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -40,7 +83,11 @@ pub(super) fn confined_command(_: &Path, _: &Path) -> Result<Command, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_command(binary: &Path, root: &Path) -> Result<Command, String> {
+fn platform_command(
+    binary: &Path,
+    root: &Path,
+    _root_dir: std::fs::File,
+) -> Result<Command, String> {
     let literal = |path: &Path| {
         path.to_str()
             .filter(|value| !value.contains(['"', '\\']) && !value.chars().any(char::is_control))
@@ -66,7 +113,11 @@ fn platform_command(binary: &Path, root: &Path) -> Result<Command, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn platform_command(binary: &Path, root: &Path) -> Result<Command, String> {
+fn platform_command(
+    binary: &Path,
+    root: &Path,
+    root_dir: std::fs::File,
+) -> Result<Command, String> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -116,30 +167,7 @@ fn platform_command(binary: &Path, root: &Path) -> Result<Command, String> {
     }
     let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
 
-    let mut rules = vec![
-        (root.to_path_buf(), READ_FILE | WRITE_FILE | ROOT_DIR),
-        (binary.to_path_buf(), EXECUTE | READ_FILE),
-    ];
-    if let Some(interpreter) = elf_interpreter(binary)? {
-        rules.push((interpreter, EXECUTE | READ_FILE));
-    }
-    for system in [
-        "/lib",
-        "/lib64",
-        "/usr/lib",
-        "/usr/lib64",
-        "/etc/ld.so.cache",
-    ] {
-        if Path::new(system).exists() {
-            rules.push((std::path::PathBuf::from(system), READ_FILE));
-        }
-    }
-    for (path, access) in rules {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-            .open(&path)
-            .map_err(|error| format!("Landlock rule {}: {error}", path.display()))?;
+    let add_rule = |file: &std::fs::File, access: u64, path: &Path| -> Result<(), String> {
         let rule = PathBeneath {
             allowed_access: access & handled,
             parent_fd: file.as_raw_fd(),
@@ -156,6 +184,31 @@ fn platform_command(binary: &Path, root: &Path) -> Result<Command, String> {
         if added != 0 {
             return Err(os_error(&format!("rule {} refused", path.display())));
         }
+        Ok(())
+    };
+    add_rule(&root_dir, READ_FILE | WRITE_FILE | ROOT_DIR, root)?;
+    let mut rules = vec![(binary.to_path_buf(), EXECUTE | READ_FILE)];
+    if let Some(interpreter) = elf_interpreter(binary)? {
+        rules.push((interpreter, EXECUTE | READ_FILE));
+        for system in [
+            "/lib",
+            "/lib64",
+            "/usr/lib",
+            "/usr/lib64",
+            "/etc/ld.so.cache",
+        ] {
+            if Path::new(system).exists() {
+                rules.push((std::path::PathBuf::from(system), READ_FILE));
+            }
+        }
+    }
+    for (path, access) in rules {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|error| format!("Landlock rule {}: {error}", path.display()))?;
+        add_rule(&file, access, &path)?;
     }
 
     #[cfg(not(test))]
@@ -180,45 +233,60 @@ fn platform_command(binary: &Path, root: &Path) -> Result<Command, String> {
             Ok(())
         });
     }
-    super::linux_model_seccomp::install_on_command(&mut command)
+    super::linux_model_seccomp::install_stdio_only_on_command(&mut command)
         .map_err(|error| format!("socket filter unavailable: {error}"))?;
     Ok(command)
 }
 
 /// The ELF program interpreter (dynamic loader) the kernel executes for
 /// `binary`, if any. It needs the same execute right as the binary.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 fn elf_interpreter(binary: &Path) -> Result<Option<std::path::PathBuf>, String> {
+    use std::io::{Read, Seek, SeekFrom};
     use std::os::unix::ffi::OsStrExt;
-    let bytes = std::fs::read(binary).map_err(|error| format!("{}: {error}", binary.display()))?;
-    let field = |offset: usize, width: usize| -> Option<usize> {
-        let mut value = [0u8; 8];
-        value[..width].copy_from_slice(bytes.get(offset..offset.checked_add(width)?)?);
-        usize::try_from(u64::from_le_bytes(value)).ok()
+    let malformed = || {
+        format!(
+            "{} is not a supported 64-bit little-endian ELF",
+            binary.display()
+        )
     };
-    let malformed = || format!("{} is not a 64-bit little-endian ELF", binary.display());
-    if !bytes.starts_with(b"\x7fELF\x02\x01") {
+    let mut file =
+        std::fs::File::open(binary).map_err(|error| format!("{}: {error}", binary.display()))?;
+    let mut header = [0u8; 64];
+    file.read_exact(&mut header).map_err(|_| malformed())?;
+    if !header.starts_with(b"\x7fELF\x02\x01") {
         return Err(malformed());
     }
-    let ((table, entry_size), count) = field(0x20, 8)
-        .zip(field(0x36, 2))
-        .zip(field(0x38, 2))
-        .ok_or_else(malformed)?;
+    let table = u64::from_le_bytes(header[0x20..0x28].try_into().unwrap());
+    let entry_size = u16::from_le_bytes(header[0x36..0x38].try_into().unwrap());
+    let count = u16::from_le_bytes(header[0x38..0x3a].try_into().unwrap());
+    // Bound both work and allocation, regardless of the executable's size.
+    if (count > 0 && entry_size < 56) || count > 1024 {
+        return Err(malformed());
+    }
     for index in 0..count {
-        let header = index
-            .checked_mul(entry_size)
-            .and_then(|offset| offset.checked_add(table))
+        let offset = table
+            .checked_add(u64::from(index) * u64::from(entry_size))
             .ok_or_else(malformed)?;
-        if field(header, 4).ok_or_else(malformed)? != 3 {
+        let mut program = [0u8; 56];
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| malformed())?;
+        file.read_exact(&mut program).map_err(|_| malformed())?;
+        if u32::from_le_bytes(program[..4].try_into().unwrap()) != 3 {
             continue; // not PT_INTERP
         }
-        let start = field(header + 8, 8).ok_or_else(malformed)?;
-        let length = field(header + 32, 8).ok_or_else(malformed)?;
-        let path = start
-            .checked_add(length)
-            .and_then(|end| bytes.get(start..end))
+        let start = u64::from_le_bytes(program[8..16].try_into().unwrap());
+        let length = u64::from_le_bytes(program[32..40].try_into().unwrap());
+        if !(2..=4096).contains(&length) {
+            return Err(malformed());
+        }
+        let mut path = vec![0u8; length as usize];
+        file.seek(SeekFrom::Start(start)).map_err(|_| malformed())?;
+        file.read_exact(&mut path).map_err(|_| malformed())?;
+        let path = path
+            .strip_suffix(b"\0")
+            .filter(|path| path.starts_with(b"/") && !path.contains(&0))
             .ok_or_else(malformed)?;
-        let path = path.strip_suffix(b"\0").unwrap_or(path);
         return Ok(Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
             path,
         ))));
@@ -237,6 +305,12 @@ mod tests {
     const PROBE: &str = r##"
 use std::io::{BufRead, Write};
 fn main() {
+    if let Some(base) = std::env::args().nth(1) {
+        let read = std::fs::read(format!("{base}/identity/device.key")).is_ok()
+            || std::fs::read(format!("{base}/did/device.key")).is_ok();
+        println!("{read}");
+        return;
+    }
     let (mut base, mut port) = (String::new(), String::new());
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
@@ -246,6 +320,26 @@ fn main() {
             (base, port) = (field(r#""base_path""#), field(r#""probe_port""#));
             std::fs::write(format!("{base}/did/started"), b"1").unwrap();
             r#"{"status":"ok"}"#.to_string()
+        } else if line.contains(r#""op":"probe_sockets""#) {
+            let unix_socket = std::os::unix::net::UnixDatagram::unbound();
+            let unix_pair = std::os::unix::net::UnixStream::pair();
+            #[cfg(target_os = "linux")]
+            let abstract_connect = {
+                use std::os::linux::net::SocketAddrExt;
+                let addr = std::os::unix::net::SocketAddr::from_abstract_name(base.as_bytes()).unwrap();
+                let result = std::os::unix::net::UnixStream::connect_addr(&addr);
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(1)); // EPERM
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let abstract_connect = false;
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(unix_socket.as_ref().unwrap_err().raw_os_error(), Some(1));
+                assert_eq!(unix_pair.as_ref().unwrap_err().raw_os_error(), Some(1));
+            }
+            let (unix_socket, unix_pair) = (unix_socket.is_ok(), unix_pair.is_ok());
+            format!(r#"{{"status":"ok","data":{{"unix_socket":{unix_socket},"unix_pair":{unix_pair},"abstract_connect":{abstract_connect}}}}}"#)
         } else if line.contains(r#""op":"probe""#) {
             let inside = std::fs::write(format!("{base}/did/inside"), b"1").is_ok();
             let read = std::fs::read(format!("{base}/identity/device.key")).is_ok();
@@ -323,6 +417,137 @@ fn main() {
         assert!(base.join("did/inside").is_file());
         assert!(!base.join("outside").exists());
         assert!(listener.accept().is_err(), "the probe reached the listener");
+    }
+
+    #[test]
+    fn elf_interpreter_reads_bounded_headers_for_static_and_dynamic_binaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("elf");
+        let mut bytes = vec![0u8; 64];
+        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        std::fs::write(&binary, &bytes).unwrap();
+        assert_eq!(super::elf_interpreter(&binary).unwrap(), None);
+
+        bytes[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        bytes[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        bytes[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes());
+        bytes.resize(120, 0);
+        bytes[64..68].copy_from_slice(&3u32.to_le_bytes());
+        bytes[72..80].copy_from_slice(&120u64.to_le_bytes());
+        let loader = b"/lib/ld-test.so\0";
+        bytes[96..104].copy_from_slice(&(loader.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(loader);
+        std::fs::write(&binary, &bytes).unwrap();
+        assert_eq!(
+            super::elf_interpreter(&binary).unwrap(),
+            Some(PathBuf::from("/lib/ld-test.so"))
+        );
+
+        bytes[96..104].copy_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&binary, &bytes).unwrap();
+        assert!(super::elf_interpreter(&binary).is_err());
+        bytes[96..104].copy_from_slice(&(loader.len() as u64).to_le_bytes());
+        bytes[0x38..0x3a].copy_from_slice(&1025u16.to_le_bytes());
+        std::fs::write(&binary, &bytes).unwrap();
+        assert!(super::elf_interpreter(&binary).is_err());
+        std::fs::write(&binary, &bytes[..63]).unwrap();
+        assert!(super::elf_interpreter(&binary).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn did_root_swap_keeps_seatbelt_policy_at_did() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap().join("home");
+        std::fs::create_dir(&base).unwrap();
+        let alias = temp.path().join("home-alias");
+        std::os::unix::fs::symlink(&base, &alias).unwrap();
+        super::SWAP_ROOT.set(true);
+        let command = super::confined_command(&std::env::current_exe().unwrap(), &alias).unwrap();
+        assert!(!super::SWAP_ROOT.get(), "the swap hook must run");
+        assert!(base.join("did").is_symlink());
+        let profile = command
+            .as_std()
+            .get_args()
+            .nth(1)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            profile.contains(&format!("(subpath \"{}\")", base.join("did").display())),
+            "{profile}"
+        );
+        assert!(
+            !profile.contains(&format!(
+                "(subpath \"{}\")",
+                base.join("identity").display()
+            )),
+            "{profile}"
+        );
+    }
+
+    #[tokio::test]
+    async fn did_root_swap_keeps_device_key_unreadable() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        super::SWAP_ROOT.set(true);
+        let mut command = super::confined_command(&probe, &base).unwrap();
+        assert!(!super::SWAP_ROOT.get(), "the swap hook must run");
+        assert!(base.join("did").is_symlink());
+        #[cfg(target_os = "macos")]
+        {
+            let profile = command
+                .as_std()
+                .get_args()
+                .nth(1)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(
+                profile.contains(&format!("(subpath \"{}\")", base.join("did").display())),
+                "{profile}"
+            );
+            assert!(
+                !profile.contains(&format!(
+                    "(subpath \"{}\")",
+                    base.join("identity").display()
+                )),
+                "{profile}"
+            );
+        }
+        let output = command.arg(&base).output().await.unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "false");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn confined_did_provider_cannot_create_unix_sockets() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        #[cfg(target_os = "linux")]
+        let _listener = {
+            use std::os::linux::net::SocketAddrExt;
+            let addr = std::os::unix::net::SocketAddr::from_abstract_name(
+                base.as_os_str().as_encoded_bytes(),
+            )
+            .unwrap();
+            std::os::unix::net::UnixListener::bind_addr(&addr).unwrap()
+        };
+        let bridge = ProviderBridge::spawn_confined_did(&probe, config(&base, 0))
+            .await
+            .unwrap();
+        let reply = bridge
+            .send_raw(&serde_json::json!({"op": "probe_sockets"}))
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        assert_eq!(
+            reply["data"],
+            serde_json::json!({
+                "unix_socket": false, "unix_pair": false, "abstract_connect": false,
+            })
+        );
     }
 
     #[tokio::test]

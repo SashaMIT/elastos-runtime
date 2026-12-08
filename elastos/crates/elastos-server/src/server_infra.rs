@@ -4663,11 +4663,7 @@ mod tests {
                 &fs::read(&installed).unwrap(),
             ))
         );
-        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("linux", "x86_64") => "linux-amd64",
-            ("linux", "aarch64") => "linux-arm64",
-            _ => "darwin-arm64",
-        };
+        let platform = crate::setup::detect_platform();
         let manifest = serde_json::json!({
             "external": {"did-provider": {
                 "install_path": "bin/did-provider",

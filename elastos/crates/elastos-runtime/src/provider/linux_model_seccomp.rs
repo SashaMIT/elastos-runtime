@@ -1,5 +1,6 @@
-//! Linux model-provider socket boundary. The provider and its descendants may
-//! create Unix sockets for the private local engine path, but cannot create
+//! Linux provider socket boundaries. Model-provider and its descendants may
+//! create Unix sockets for the private local engine path. The stdio-only
+//! did-provider policy refuses all socket creation. Both policies refuse
 //! Internet sockets. Runtime closes all other inherited descriptors on exec.
 
 use std::io;
@@ -34,6 +35,17 @@ fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn install_on_command(command: &mut Command) -> io::Result<()> {
+    install_socket_policy(command, true)
+}
+
+/// did-provider communicates only over inherited stdin/stdout.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) fn install_stdio_only_on_command(command: &mut Command) -> io::Result<()> {
+    install_socket_policy(command, false)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<()> {
     let mut code = vec![
         stmt(LD_W_ABS, 4), // seccomp_data.arch
         jump(JEQ_K, AUDIT_ARCH, 1, 0),
@@ -43,6 +55,10 @@ pub(super) fn install_on_command(command: &mut Command) -> io::Result<()> {
         stmt(RET_K, RET_KILL_PROCESS),
     ];
     for syscall in [libc::SYS_socket, libc::SYS_socketpair] {
+        if !allow_unix {
+            code.extend([jump(JEQ_K, syscall as u32, 0, 1), stmt(RET_K, RET_ERRNO)]);
+            continue;
+        }
         code.extend([
             jump(JEQ_K, syscall as u32, 0, 4),
             stmt(LD_W_ABS, 16), // seccomp_data.args[0], low 32 bits
@@ -98,6 +114,14 @@ pub(super) fn install_on_command(_: &mut Command) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Linux model socket confinement is unavailable on this architecture",
+    ))
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(super) fn install_stdio_only_on_command(_: &mut Command) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Linux stdio-only socket confinement is unavailable on this architecture",
     ))
 }
 
