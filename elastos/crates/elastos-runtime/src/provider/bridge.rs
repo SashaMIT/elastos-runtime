@@ -517,6 +517,8 @@ pub enum BridgeError {
     /// The request's dispatch fence refused it before any byte was written.
     /// The provider process is untouched, so this is no transport failure.
     DispatchRefused(String),
+    /// OS confinement could not be applied, so the provider did not start.
+    ConfinementRefused(String),
 }
 
 /// The text of [`BridgeError::ProcessExited`] and the prefix of
@@ -542,6 +544,9 @@ impl std::fmt::Display for BridgeError {
             }
             BridgeError::DispatchRefused(message) => {
                 write!(f, "provider dispatch refused: {message}")
+            }
+            BridgeError::ConfinementRefused(message) => {
+                write!(f, "provider confinement refused the start: {message}")
             }
         }
     }
@@ -689,6 +694,28 @@ impl ProviderBridge {
     /// for the init response.
     pub async fn spawn(binary_path: &Path, config: ProviderConfig) -> Result<Self, BridgeError> {
         Self::spawn_with_timeouts(binary_path, config, INIT_TIMEOUT, SHUTDOWN_TIMEOUT).await
+    }
+
+    /// Start the key-holding did-provider under OS confinement: file rights
+    /// only beneath `<base_path>/did`, exec of `binary_path` only, no network.
+    /// Every failure, including one to apply the policy, refuses the start.
+    pub async fn spawn_confined_did(
+        binary_path: &Path,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        let command =
+            super::did_confinement::confined_command(binary_path, Path::new(&config.base_path))
+                .map_err(BridgeError::ConfinementRefused)?;
+        Self::spawn_command(
+            command,
+            config,
+            INIT_TIMEOUT,
+            SHUTDOWN_TIMEOUT,
+            std::process::Stdio::inherit(),
+            false,
+        )
+        .await
+        .map_err(|error| BridgeError::ConfinementRefused(format!("confined start failed: {error}")))
     }
 
     /// Admit only Runtime-selected private engine sockets for the native model provider.

@@ -36,6 +36,7 @@ prepare-providers:
     cd capsules/protected-content-protect-provider && cargo build --release --target-dir target
     cd capsules/protected-content-decrypt-provider && cargo build --release --target-dir target
     cd capsules/custody-provider && cargo build --release --target-dir target
+    cd capsules/did-provider && cargo build --release --target-dir target
 
 # Run workspace tests (provider process tests need the capsule binaries)
 test-elastos *args: prepare-providers
@@ -43,6 +44,7 @@ test-elastos *args: prepare-providers
       ELASTOS_TEST_PROTECT_PROVIDER_BIN="$(pwd)/../capsules/protected-content-protect-provider/target/release/protected-content-protect-provider" \
       ELASTOS_TEST_DECRYPT_PROVIDER_BIN="$(pwd)/../capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider" \
       ELASTOS_TEST_CUSTODY_PROVIDER_BIN="$(pwd)/../capsules/custody-provider/target/release/custody-provider" \
+      ELASTOS_TEST_DID_PROVIDER_BIN="$(pwd)/../capsules/did-provider/target/release/did-provider" \
       cargo test --workspace --no-fail-fast {{args}}
 
 # The elastos workspace suite (and CI's `cargo test --workspace`) never
@@ -105,10 +107,12 @@ ci-test-elastos:
         cargo build --release --manifest-path capsules/protected-content-protect-provider/Cargo.toml --target-dir capsules/protected-content-protect-provider/target && \
         cargo build --release --manifest-path capsules/protected-content-decrypt-provider/Cargo.toml --target-dir capsules/protected-content-decrypt-provider/target && \
         cargo build --release --manifest-path capsules/custody-provider/Cargo.toml --target-dir capsules/custody-provider/target && \
+        cargo build --release --manifest-path capsules/did-provider/Cargo.toml --target-dir capsules/did-provider/target && \
         cd elastos && \
         ELASTOS_TEST_PROTECT_PROVIDER_BIN=/w/capsules/protected-content-protect-provider/target/release/protected-content-protect-provider \
         ELASTOS_TEST_DECRYPT_PROVIDER_BIN=/w/capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider \
         ELASTOS_TEST_CUSTODY_PROVIDER_BIN=/w/capsules/custody-provider/target/release/custody-provider \
+        ELASTOS_TEST_DID_PROVIDER_BIN=/w/capsules/did-provider/target/release/did-provider \
         cargo test --workspace --no-fail-fast"'
 
 # Cold Debian container check for test-capsules when Docker is available.

@@ -861,6 +861,47 @@ async fn serve_capability_store(
         .map_err(|err| anyhow::anyhow!("capability store unavailable: {err}"))
 }
 
+/// Start the installed, checksum-verified did-provider under OS confinement
+/// and register `elastos://did`. When confinement cannot be applied the start
+/// is refused with a named error, the route stays unregistered, and the
+/// caller keeps starting the rest of Home.
+async fn start_did_provider(
+    provider_registry: &Arc<provider::ProviderRegistry>,
+    data_dir: &Path,
+    device_key_hex: &str,
+) -> anyhow::Result<()> {
+    let path = match binaries::resolve_verified_native_provider_binary_with_data_dir(
+        data_dir,
+        "did-provider",
+    ) {
+        Ok(Some(path)) => path,
+        Ok(None) => return Ok(()),
+        Err(e) => anyhow::bail!("Skipping did-provider due to verification failure: {e}"),
+    };
+    let did_config = provider::BridgeProviderConfig {
+        base_path: data_dir.to_string_lossy().to_string(),
+        allowed_paths: file_backed_prefixes(),
+        read_only: false,
+        encryption_key: device_key_hex.to_string(),
+        ..Default::default()
+    };
+    let bridge = provider::ProviderBridge::spawn_confined_did(&path, did_config)
+        .await
+        .map_err(|e| anyhow::anyhow!("did-provider start refused: {e}"))?;
+    let provider: Arc<dyn provider::Provider> = Arc::new(provider::CapsuleProvider::with_scheme(
+        Arc::new(bridge),
+        "did",
+    ));
+    if let Err(e) = provider_registry
+        .register_sub_provider("did", provider)
+        .await
+    {
+        tracing::warn!("Failed to register elastos://did sub-provider: {}", e);
+    }
+    tracing::info!("did-provider capsule confined from {}", path.display());
+    Ok(())
+}
+
 async fn setup_server_infrastructure_impl(
     spawn_host_providers: bool,
     ipfs_role: elastos_server::ipfs::IpfsHostRole,
@@ -964,33 +1005,8 @@ async fn setup_server_infrastructure_impl(
         Ok(())
     };
 
-    match binaries::resolve_verified_native_provider_binary("did-provider") {
-        Ok(Some(path)) => {
-            let did_config = provider::BridgeProviderConfig {
-                base_path: data_dir.to_string_lossy().to_string(),
-                allowed_paths: file_backed_prefixes(),
-                read_only: false,
-                encryption_key: device_key_hex.clone(),
-                ..Default::default()
-            };
-            match provider::ProviderBridge::spawn(&path, did_config).await {
-                Ok(bridge) => {
-                    let provider: Arc<dyn provider::Provider> = Arc::new(
-                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "did"),
-                    );
-                    if let Err(e) = provider_registry
-                        .register_sub_provider("did", provider)
-                        .await
-                    {
-                        tracing::warn!("Failed to register elastos://did sub-provider: {}", e);
-                    }
-                    tracing::info!("did-provider capsule from {}", path.display());
-                }
-                Err(e) => tracing::warn!("Failed to spawn did-provider: {}", e),
-            }
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!("Skipping did-provider due to verification failure: {}", e),
+    if let Err(e) = start_did_provider(&provider_registry, &data_dir, &device_key_hex).await {
+        tracing::error!("{e}");
     }
 
     if spawn_host_providers {
@@ -4630,5 +4646,101 @@ mod tests {
         }))
         .await;
         assert_eq!(peer_id, None, "an empty peer id is not an identity");
+    }
+
+    /// An installed, checksum-verified did-provider in a fresh Home, as
+    /// `elastos setup --with did-provider` leaves it, and its device key.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn installed_did_home(temp: &TempDir) -> (PathBuf, [u8; 32]) {
+        let binary = required_provider_host_test_binary("ELASTOS_TEST_DID_PROVIDER_BIN");
+        let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data_dir.join("bin"));
+        let installed = data_dir.join("bin/did-provider");
+        fs::copy(&binary, &installed).unwrap();
+        let checksum = format!(
+            "sha256:{}",
+            hex::encode(elastos_runtime::signature::hash_content(
+                &fs::read(&installed).unwrap(),
+            ))
+        );
+        let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => "linux-amd64",
+            ("linux", "aarch64") => "linux-arm64",
+            _ => "darwin-arm64",
+        };
+        let manifest = serde_json::json!({
+            "external": {"did-provider": {
+                "install_path": "bin/did-provider",
+                "provider_runtime": {
+                    "role": "provider", "substrate": "native",
+                    "runtime_abi": "elastos.provider-stdio/v1",
+                    "execution": "native-provider", "provides": "elastos://did/*"
+                },
+                "platforms": {platform: {"checksum": checksum, "install_path": "bin/did-provider"}}
+            }},
+            "capsules": {}, "profiles": {}
+        });
+        fs::write(data_dir.join("components.json"), manifest.to_string()).unwrap();
+        let device_key = elastos_identity::load_or_create_device_key(&data_dir).unwrap();
+        (data_dir, *device_key)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn installed_did_provider_runs_confined_and_does_its_normal_work() {
+        let temp = TempDir::new().unwrap();
+        let (data_dir, device_key) = installed_did_home(&temp);
+        let registry = Arc::new(provider::ProviderRegistry::new());
+
+        start_did_provider(&registry, &data_dir, &hex::encode(device_key))
+            .await
+            .unwrap();
+
+        let did = registry
+            .send_raw("did", &serde_json::json!({"op": "get_did"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            did["data"]["did"],
+            elastos_identity::derive_did(&device_key).1,
+            "{did}"
+        );
+        let nickname = registry
+            .send_raw(
+                "did",
+                &serde_json::json!({"op": "set_nickname", "nickname": "Ada"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nickname["status"], "ok", "{nickname}");
+        assert!(data_dir.join("did/nickname.enc").is_file());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn did_provider_start_is_refused_and_unrouted_when_confinement_cannot_apply() {
+        let temp = TempDir::new().unwrap();
+        let (data_dir, device_key) = installed_did_home(&temp);
+        // A did root linked to the identity directory cannot be confined.
+        std::os::unix::fs::symlink(data_dir.join("identity"), data_dir.join("did")).unwrap();
+        let registry = Arc::new(provider::ProviderRegistry::new());
+
+        let error = start_did_provider(&registry, &data_dir, &hex::encode(device_key))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.starts_with("did-provider start refused: provider confinement refused"),
+            "{error}"
+        );
+        assert!(!registry
+            .sub_provider_schemes()
+            .await
+            .contains(&"did".to_string()));
+        assert!(registry
+            .send_raw("did", &serde_json::json!({"op": "get_did"}))
+            .await
+            .is_err());
     }
 }

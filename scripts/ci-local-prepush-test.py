@@ -62,11 +62,13 @@ class PrepushTests(unittest.TestCase):
         self.write("capsules/wallet-provider/src/approval.rs", "// fixture\n")
         self.write("capsules/chat-room-ui/Cargo.toml", '[package]\nname = "chat-room-ui"\n')
         self.write("capsules/chat-room-ui/src/lib.rs", "// fixture\n")
-        for name in ("protected-content-protect-provider", "protected-content-decrypt-provider", "custody-provider"):
+        for name in ("protected-content-protect-provider", "protected-content-decrypt-provider", "custody-provider",
+                     "did-provider"):
             self.write("capsules/" + name + "/Cargo.toml", '[package]\nname = "' + name + '"\n')
         for workspace in ("elastos", "capsules/chain-provider", "capsules/wallet-provider",
                           "capsules/chat-room-ui", "capsules/protected-content-protect-provider",
-                          "capsules/protected-content-decrypt-provider", "capsules/custody-provider"):
+                          "capsules/protected-content-decrypt-provider", "capsules/custody-provider",
+                          "capsules/did-provider"):
             self.write(workspace + "/Cargo.lock", "version = 4\n# committed fixture lock\n")
         self.write("README.md", "Fixture\n")
         self.write("scripts/test-behaviour.sh", "#!/bin/sh\nexec node --test --test-timeout=60000\n")
@@ -863,7 +865,8 @@ class PrepushTests(unittest.TestCase):
                    if c["tool"] == "cargo" and c["args"][0] == "check"}
         self.assertEqual(checked, {"elastos", "capsules/chain-provider", "capsules/chat-room-ui",
                                    "capsules/protected-content-protect-provider",
-                                   "capsules/protected-content-decrypt-provider", "capsules/custody-provider"})
+                                   "capsules/protected-content-decrypt-provider", "capsules/custody-provider",
+                                   "capsules/did-provider"})
         self.assertFalse(any(c["args"][:3] == ["test", "-p", "chain-provider"]
                              for c in self.commands()))
         self.log.unlink()
@@ -1125,7 +1128,8 @@ class PrepushTests(unittest.TestCase):
     def test_full_server_units_prepare_candidate_process_providers(self):
         self.write("elastos/crates/server/src/lib.rs", "// changed crate root\n")
         self.commit()
-        providers = ("protected-content-protect-provider", "protected-content-decrypt-provider", "custody-provider")
+        providers = ("protected-content-protect-provider", "protected-content-decrypt-provider", "custody-provider",
+                     "did-provider")
         graph = {"capsules/" + name: ["elastos/crates/common"] for name in providers}
         graph["elastos/crates/common"] = ["elastos/crates/other"]
         result = self.invoke(extra={"PREPUSH_PACKAGE": "elastos-server",
@@ -1136,11 +1140,11 @@ class PrepushTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         commands = self.commands()
         builds = [c for c in commands if c["args"][0] == "build"]
-        self.assertEqual(len(builds), 3)
+        self.assertEqual(len(builds), 4)
         self.assertTrue(all(c["args"] == ["build", "--release", "--target-dir", "target"] for c in builds))
         cleans = [c for c in commands if c["args"][0] == "clean" and "--release" in c["args"]]
         self.assertEqual({c["cwd"] for c in cleans}, {str(self.root / "capsules" / name) for name in providers})
-        self.assertEqual(len(cleans), 3)
+        self.assertEqual(len(cleans), 4)
         self.assertTrue(all(commands.index(c) < commands.index(builds[0]) for c in cleans))
         for clean in cleans:
             expected = ["clean", "--locked", "--offline", "--release"]
@@ -1148,7 +1152,7 @@ class PrepushTests(unittest.TestCase):
                 expected.extend(["-p", name])
             self.assertEqual(clean["args"], expected)
         tests = [c for c in commands if c["args"][0] == "test" and "--list" not in c["args"]]
-        self.assertTrue(all(len(c["provider_env"]) == 3 for c in tests))
+        self.assertTrue(all(len(c["provider_env"]) == 4 for c in tests))
         self.assertTrue(all(str(self.root / "capsules") in path for c in tests for path in c["provider_env"].values()))
 
     def test_ambient_test_binary_paths_are_removed_before_product_checks(self):

@@ -7,6 +7,7 @@
 //! Providers are registered at startup and can be dynamically added/removed.
 
 pub mod bridge;
+mod did_confinement;
 pub mod dispatch;
 #[cfg(target_os = "linux")]
 mod linux_model_seccomp;

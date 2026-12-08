@@ -494,6 +494,7 @@ def prepare_process_providers(root, lease):
         "ELASTOS_TEST_PROTECT_PROVIDER_BIN": "protected-content-protect-provider",
         "ELASTOS_TEST_DECRYPT_PROVIDER_BIN": "protected-content-decrypt-provider",
         "ELASTOS_TEST_CUSTODY_PROVIDER_BIN": "custody-provider",
+        "ELASTOS_TEST_DID_PROVIDER_BIN": "did-provider",
     }
     for name in providers.values():
         clean_repository_packages(root, root / "capsules" / name, lease, release=True)
