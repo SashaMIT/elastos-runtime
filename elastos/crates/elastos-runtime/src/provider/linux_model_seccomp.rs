@@ -94,7 +94,9 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
     if !allow_unix {
         // Landlock owns file access; seccomp also protects metadata, including
         // the device key and its ancestors outside the provider's writable root.
+        // truncate is denied because Landlock ABI below 3 cannot restrict it.
         for syscall in [
+            libc::SYS_truncate,
             libc::SYS_fchmod,
             libc::SYS_fchmodat,
             libc::SYS_fchown,

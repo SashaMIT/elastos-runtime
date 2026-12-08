@@ -347,6 +347,7 @@ fn main() {
                 mod libc {
                     unsafe extern "C" {
                         pub fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
+                        pub fn truncate(path: *const std::ffi::c_char, length: i64) -> i32;
                     }
                 }
                 const AT_FDCWD: i32 = -100;
@@ -378,6 +379,11 @@ fn main() {
                         std::io::Error::last_os_error().raw_os_error().unwrap()
                     });
                 }
+                let key = CString::new(format!("{base}/identity/device.key")).unwrap();
+                let result = unsafe { libc::truncate(key.as_ptr(), 0) };
+                errors.push(if result == 0 { 0 } else {
+                    std::io::Error::last_os_error().raw_os_error().unwrap()
+                });
                 format!(r#"{{"status":"ok","data":{{"errors":{errors:?}}}}}"#)
             }
             #[cfg(not(target_os = "linux"))]
@@ -607,6 +613,9 @@ fn main() {
     async fn confined_did_provider_cannot_change_file_metadata() {
         let temp = tempfile::tempdir().unwrap();
         let (base, probe) = probe_home(&temp);
+        let key = base.join("identity/device.key");
+        let key_bytes = std::fs::read(&key).unwrap();
+        let key_len = std::fs::metadata(&key).unwrap().len();
         let bridge = ProviderBridge::spawn_confined_did(&probe, config(&base, 0))
             .await
             .unwrap();
@@ -617,8 +626,10 @@ fn main() {
         bridge.shutdown().await.unwrap();
         assert_eq!(
             reply["data"]["errors"],
-            serde_json::json!(vec![libc::EPERM; 12])
+            serde_json::json!(vec![libc::EPERM; 13])
         );
+        assert_eq!(std::fs::metadata(&key).unwrap().len(), key_len);
+        assert_eq!(std::fs::read(&key).unwrap(), key_bytes);
         assert!(base.join("did/metadata").is_file());
     }
 
