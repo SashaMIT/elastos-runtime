@@ -1,0 +1,12 @@
+package elastos:bus@2.0.0;
+
+// SHIPPED on the ElastOS fork Runtime. Interface version: 2.0.0.
+// Generic invoke. On the fork a v2 guest may use only `read`; every peer/* call
+// returns unavailable. PROPOSED successors: files.wit and reach.wit.
+
+@since(version = 2.0.0)
+interface providers {
+  use types.{invoke-request, invoke-status, bus-error};
+  invoke: async func(request: invoke-request, body: option<stream<u8>>)
+    -> result<tuple<invoke-status, stream<u8>, future<result<_, bus-error>>>, bus-error>;
+}

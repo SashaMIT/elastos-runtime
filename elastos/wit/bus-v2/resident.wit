@@ -1,0 +1,26 @@
+package elastos:bus@2.0.0;
+
+// PROPOSED (not shipped). Feature gate: bus-v2-proposed.
+// Successor to lifecycle: the same resident loop, with typed input and revoke
+// events that name a grant by key instead of by id string.
+
+@unstable(feature = bus-v2-proposed)
+interface resident {
+  @unstable(feature = bus-v2-proposed)
+  use types.{bus-error};
+  @unstable(feature = bus-v2-proposed)
+  use handles.{grant-key};
+  @unstable(feature = bus-v2-proposed)
+  use input.{user-input};
+  @unstable(feature = bus-v2-proposed)
+  variant event {
+    stop-requested,
+    opened,
+    closed,
+    grant-revoked(grant-key),
+    input(user-input),
+    message(list<u8>),
+  }
+  @unstable(feature = bus-v2-proposed)
+  run: async func(events: stream<event>) -> result<_, bus-error>;
+}

@@ -1,0 +1,8 @@
+package elastos:bus@2.0.0;
+
+// SHIPPED on the ElastOS fork Runtime. Interface version: 2.0.0.
+
+@since(version = 2.0.0)
+interface random {
+  fill: func(len: u32) -> list<u8>;
+}

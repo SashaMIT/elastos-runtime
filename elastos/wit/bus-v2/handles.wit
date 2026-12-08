@@ -1,0 +1,25 @@
+package elastos:bus@2.0.0;
+
+// PROPOSED (not shipped). Feature gate: bus-v2-proposed. #463 point (a).
+// A grant is a host-side handle owned by one running instance and session.
+// The guest never sees or sends a grant id string. A handle of a stopped
+// instance, or of another instance, fails. Replaces capabilities.request.
+
+@unstable(feature = bus-v2-proposed)
+interface handles {
+  @unstable(feature = bus-v2-proposed)
+  use types.{bus-error, resource-uri};
+  // Opaque number the Runtime uses to name a grant in a revoke event.
+  // It carries no authority: only the handle does.
+  @unstable(feature = bus-v2-proposed)
+  type grant-key = u64;
+  @unstable(feature = bus-v2-proposed)
+  resource grant {
+    key: func() -> grant-key;
+    %resource: func() -> resource-uri;
+    actions: func() -> list<string>;
+    expires-at-ms: func() -> option<u64>;
+  }
+  @unstable(feature = bus-v2-proposed)
+  request: async func(%resource: resource-uri, actions: list<string>, reason: string) -> result<grant, bus-error>;
+}

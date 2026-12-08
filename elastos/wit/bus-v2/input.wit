@@ -1,0 +1,24 @@
+package elastos:bus@2.0.0;
+
+// PROPOSED (not shipped). Feature gate: bus-v2-proposed. #463 point (b).
+// Typed user input. The Runtime delivers an input only when the person who
+// owns the instance acted on the Runtime-owned surface, on the current frame
+// revision, on an action that frame declared, once per revision.
+// save-entered writes the exact text the Runtime delivered for that entry to
+// the document this instance was launched with; the guest supplies no bytes.
+
+@unstable(feature = bus-v2-proposed)
+interface input {
+  @unstable(feature = bus-v2-proposed)
+  use types.{bus-error};
+  @unstable(feature = bus-v2-proposed)
+  record press { action: string, revision: u64 }
+  @unstable(feature = bus-v2-proposed)
+  record entered { action: string, revision: u64, text: string }
+  @unstable(feature = bus-v2-proposed)
+  variant user-input { pressed(press), entered(entered) }
+  @unstable(feature = bus-v2-proposed)
+  record saved { document: string, revision: string }
+  @unstable(feature = bus-v2-proposed)
+  save-entered: async func(action: string, revision: u64) -> result<saved, bus-error>;
+}

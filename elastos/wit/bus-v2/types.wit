@@ -1,0 +1,23 @@
+package elastos:bus@2.0.0;
+
+// SHIPPED on the ElastOS fork Runtime (not yet on upstream develop).
+// Interface version: 2.0.0. Shared data types; no functions.
+
+@since(version = 2.0.0)
+interface types {
+  type resource-uri = string;
+  type grant-id = string;
+  type request-id = string;
+  variant bus-error { denied(string), not-found(string), invalid(string), unavailable(string), timeout(string), conflict(string), internal(string) }
+  record grant { id: grant-id, %resource: resource-uri, actions: list<string>, expires-at-ms: option<u64> }
+  record invoke-request { %resource: resource-uri, operation: string, grant: option<grant-id>, params: list<u8> }
+  record invoke-status { status: string, audit: option<request-id> }
+  variant event {
+    stop-requested,
+    user-input(list<u8>),
+    message(list<u8>),
+    grant-revoked(grant-id),
+    opened,
+    closed,
+  }
+}

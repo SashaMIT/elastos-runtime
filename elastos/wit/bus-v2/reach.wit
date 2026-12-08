@@ -1,0 +1,24 @@
+package elastos:bus@2.0.0;
+
+// PROPOSED (not shipped). Feature gate: bus-v2-proposed. #463 point (c), Principle 4.
+// A capsule asks the Runtime to reach a person (by DID) or a typed service.
+// The Runtime picks the route. No address, URL, host, port, peer id, topic or
+// route appears here: Carrier internals and HTTPS egress are not capsule-facing.
+// Until a route is approved the Runtime answers unavailable.
+
+@unstable(feature = bus-v2-proposed)
+interface reach {
+  @unstable(feature = bus-v2-proposed)
+  use types.{bus-error};
+  @unstable(feature = bus-v2-proposed)
+  use handles.{grant};
+  @unstable(feature = bus-v2-proposed)
+  type did = string;
+  // A typed service by its WIT interface name, e.g. "elastos:documents/share@0.1.0".
+  @unstable(feature = bus-v2-proposed)
+  type service-name = string;
+  @unstable(feature = bus-v2-proposed)
+  variant target { person(did), service(service-name) }
+  @unstable(feature = bus-v2-proposed)
+  send: async func(to: target, authority: borrow<grant>, body: list<u8>) -> result<list<u8>, bus-error>;
+}

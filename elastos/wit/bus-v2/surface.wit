@@ -1,0 +1,50 @@
+package elastos:bus@2.0.0;
+
+// PROPOSED (not shipped). Feature gate: bus-v2-proposed. #463 point (b).
+// The ui document plus declared buttons and at most one top-level text entry.
+// Images and buttons name a grant by handle. present returns the frame
+// revision the Runtime assigned; input names that revision. Drawing a button
+// or an approval in capsule UI grants nothing.
+
+@unstable(feature = bus-v2-proposed)
+interface surface {
+  @unstable(feature = bus-v2-proposed)
+  use types.{bus-error};
+  @unstable(feature = bus-v2-proposed)
+  use ui.{span};
+  @unstable(feature = bus-v2-proposed)
+  use handles.{grant};
+  @unstable(feature = bus-v2-proposed)
+  record image { grant: borrow<grant>, alt: string }
+  @unstable(feature = bus-v2-proposed)
+  record button { action: string, label: list<span>, grant: option<borrow<grant>> }
+  @unstable(feature = bus-v2-proposed)
+  record entry { action: string, label: string, value: string }
+  @unstable(feature = bus-v2-proposed)
+  variant nested {
+    heading(tuple<u8, list<span>>),
+    paragraph(list<span>),
+    code-block(string),
+    quote(list<list<span>>),
+    %list(tuple<bool, list<list<span>>>),
+    rule,
+    image(image),
+    button(button),
+  }
+  @unstable(feature = bus-v2-proposed)
+  variant item { spans(list<span>), blocks(list<nested>) }
+  @unstable(feature = bus-v2-proposed)
+  variant block {
+    heading(tuple<u8, list<span>>),
+    paragraph(list<span>),
+    code-block(string),
+    quote(list<list<span>>),
+    %list(tuple<bool, list<item>>),
+    rule,
+    image(image),
+    button(button),
+    entry(entry),
+  }
+  @unstable(feature = bus-v2-proposed)
+  present: async func(document: list<block>) -> result<u64, bus-error>;
+}

@@ -1,0 +1,34 @@
+package elastos:bus@2.0.0;
+
+// SHIPPED on the ElastOS fork Runtime. Interface version: 2.0.0.
+// A render-only surface shows a typed document. The surface tells the guest
+// that it opened, that it closed, and that a grant was revoked. It does not
+// send text. PROPOSED successor with buttons and one text entry: surface.wit.
+
+@since(version = 2.0.0)
+interface ui {
+  use types.{bus-error, grant-id};
+  variant span { plain(string), strong(string), emphasis(string), code(string) }
+  record image { grant: grant-id, alt: string }
+  // A block inside a list. Its lists hold spans only, so depth stops at 2.
+  variant nested {
+    heading(tuple<u8, list<span>>),
+    paragraph(list<span>),
+    code-block(string),
+    quote(list<list<span>>),
+    %list(tuple<bool, list<list<span>>>),
+    rule,
+    image(image),
+  }
+  variant item { spans(list<span>), blocks(list<nested>) }
+  variant block {
+    heading(tuple<u8, list<span>>),
+    paragraph(list<span>),
+    code-block(string),
+    quote(list<list<span>>),
+    %list(tuple<bool, list<item>>),
+    rule,
+    image(image),
+  }
+  present: async func(document: list<block>) -> result<_, bus-error>;
+}

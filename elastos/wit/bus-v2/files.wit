@@ -1,0 +1,32 @@
+package elastos:bus@2.0.0;
+
+// PROPOSED (not shipped). Feature gate: bus-v2-proposed.
+// Typed WebSpace file calls on a grant handle, replacing the generic
+// providers.invoke for files. Reads take an optional byte range and an
+// optional revision check; a stale revision is conflict, offset + length
+// overflow is invalid. Paths are relative to the grant's resource.
+
+@unstable(feature = bus-v2-proposed)
+interface files {
+  @unstable(feature = bus-v2-proposed)
+  use types.{bus-error};
+  @unstable(feature = bus-v2-proposed)
+  use handles.{grant};
+  @unstable(feature = bus-v2-proposed)
+  record byte-range { offset: u64, length: u64 }
+  @unstable(feature = bus-v2-proposed)
+  record file-info { revision: string, size: u64, is-dir: bool }
+  @unstable(feature = bus-v2-proposed)
+  read: async func(on: borrow<grant>, path: option<string>, range: option<byte-range>, if-revision: option<string>)
+    -> result<tuple<file-info, stream<u8>, future<result<_, bus-error>>>, bus-error>;
+  @unstable(feature = bus-v2-proposed)
+  stat: async func(on: borrow<grant>, path: option<string>) -> result<file-info, bus-error>;
+  @unstable(feature = bus-v2-proposed)
+  %list: async func(on: borrow<grant>, path: option<string>) -> result<list<string>, bus-error>;
+  @unstable(feature = bus-v2-proposed)
+  write: async func(on: borrow<grant>, path: option<string>, if-revision: option<string>, body: stream<u8>) -> result<file-info, bus-error>;
+  @unstable(feature = bus-v2-proposed)
+  mkdir: async func(on: borrow<grant>, path: string) -> result<_, bus-error>;
+  @unstable(feature = bus-v2-proposed)
+  delete: async func(on: borrow<grant>, path: option<string>) -> result<_, bus-error>;
+}

@@ -1,0 +1,31 @@
+package elastos:bus@2.0.0;
+
+// product-capsule-v2: SHIPPED on the ElastOS fork Runtime. World version 2.0.0.
+// It has no credentials interface: the unused credentials.presented stub is gone.
+// product-capsule-v2-proposed: PROPOSED, behind feature bus-v2-proposed.
+
+@since(version = 2.0.0)
+world product-capsule-v2 {
+  import runtime;
+  import identity;
+  import capabilities;
+  import providers;
+  import clock;
+  import random;
+  import ui;
+  export lifecycle;
+}
+
+@unstable(feature = bus-v2-proposed)
+world product-capsule-v2-proposed {
+  import runtime;
+  import identity;
+  import clock;
+  import random;
+  import handles;
+  import files;
+  import reach;
+  import surface;
+  import input;
+  export resident;
+}
