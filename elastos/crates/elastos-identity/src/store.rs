@@ -261,29 +261,55 @@ pub fn save_nickname_with_device_key(
     let nickname = validate_nickname(nickname)?;
 
     let path = nickname_path(data_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let encrypted = encrypt_data(&derive_storage_key(device_key), nickname.as_bytes())?;
+    write_private_file(&path, &encrypted)?;
+    Ok(())
+}
+
+/// Atomically replace private state with a synced, owner-only file.
+/// The temporary file shares the destination directory so rename is atomic.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    write_private_file_with(path, |file| file.write_all(bytes))
+}
+
+fn write_private_file_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut directory = std::fs::DirBuilder::new();
+    directory.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(parent)?;
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let (temporary, mut file) = loop {
+        let temporary = parent.join(format!(".private-{:016x}.tmp", rand::random::<u64>()));
+        match options.open(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
         }
+    };
+    let result = (|| {
+        write(&mut file)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
     }
-    file.write_all(&encrypted)?;
-
-    Ok(())
+    result
 }
 
 /// Derive an Ed25519 SigningKey + `did:key` from a 32-byte secret.
@@ -1187,6 +1213,33 @@ mod tests {
             "same device_key must produce same signing key"
         );
         assert_eq!(did1, did2, "same device_key must produce same DID");
+    }
+
+    #[test]
+    fn nickname_survives_partial_write_failure() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let key = [42; 32];
+        save_nickname_with_device_key(dir.path(), &key, "Old").unwrap();
+        let path = nickname_path(dir.path());
+        let before = std::fs::read(&path).unwrap();
+        let error = write_private_file_with(&path, |file| {
+            file.write_all(b"partial ciphertext")?;
+            Err(std::io::Error::other("injected write failure"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            load_nickname_with_device_key(dir.path(), &key)
+                .unwrap()
+                .as_deref(),
+            Some("Old")
+        );
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 
     #[test]

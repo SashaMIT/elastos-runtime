@@ -424,14 +424,13 @@ impl DidProvider {
             }
         } else {
             // Generate new persona keypair
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                return Response::error("key_error", &format!("Failed to create dir: {}", e));
-            }
             let sk = SigningKey::generate(&mut OsRng);
             let vk = sk.verifying_key();
             match encrypt_data(&storage_key, sk.as_bytes()) {
                 Ok(encrypted) => {
-                    if let Err(e) = std::fs::write(&key_path, encrypted) {
+                    if let Err(e) =
+                        elastos_identity::store::write_private_file(&key_path, &encrypted)
+                    {
                         return Response::error(
                             "key_error",
                             &format!("Failed to persist persona key: {}", e),
@@ -1321,6 +1320,24 @@ mod tests {
                 other => panic!("Expected ok, got {:?}", other),
             }
         };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let personas = dir.path().join("did/personas");
+            assert_eq!(
+                std::fs::metadata(&personas).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(personas.join("bot.enc"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
 
         // Re-init: same persona name should return same DID
         let mut provider = init_provider(Some(bp));

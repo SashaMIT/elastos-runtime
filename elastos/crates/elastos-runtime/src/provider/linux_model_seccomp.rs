@@ -10,6 +10,7 @@ const LD_W_ABS: u16 = 0x20;
 const JEQ_K: u16 = 0x15;
 const JGE_K: u16 = 0x35;
 const RET_K: u16 = 0x06;
+const AND_K: u16 = 0x54;
 const RET_ALLOW: u32 = 0x7fff_0000;
 const RET_KILL_PROCESS: u32 = 0x8000_0000;
 const RET_ERRNO: u32 = 0x0005_0000 | libc::EPERM as u32;
@@ -96,11 +97,29 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
         code.extend([jump(JEQ_K, syscall as u32, 0, 1), stmt(RET_K, RET_ERRNO)]);
     }
     if !allow_unix {
+        // Access mode 3 has no read/write right on Landlock ABI 1/2, even
+        // with O_TRUNC. Inspect the low flags word on every supported ABI.
+        for (syscall, offset) in [
+            (libc::SYS_openat, 32), // args[2]
+            #[cfg(target_arch = "x86_64")]
+            (libc::SYS_open, 24), // args[1]
+        ] {
+            code.extend([
+                jump(JEQ_K, syscall as u32, 0, 4),
+                stmt(LD_W_ABS, offset),
+                stmt(AND_K, libc::O_ACCMODE as u32),
+                jump(JEQ_K, 3, 0, 1),
+                stmt(RET_K, RET_ERRNO),
+                stmt(LD_W_ABS, 0), // restore syscall number for later rules
+            ]);
+        }
         // Landlock owns file access; seccomp also protects metadata, including
         // the device key and its ancestors outside the provider's writable root.
         // truncate is denied because Landlock ABI below 3 cannot restrict it.
         for syscall in [
             libc::SYS_truncate,
+            // openat2 hides flags behind a pointer; did-provider uses openat.
+            libc::SYS_openat2,
             libc::SYS_fchmod,
             libc::SYS_fchmodat,
             libc::SYS_fchown,

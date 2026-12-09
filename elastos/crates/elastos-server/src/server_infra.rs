@@ -4704,10 +4704,10 @@ mod tests {
                 .lines()
                 .find_map(|line| line.strip_prefix("Umask:"))
                 .unwrap();
-            assert_eq!(
-                u32::from_str_radix(mask.trim(), 8).unwrap(),
-                0o022,
-                "run the installed nickname proof with inherited umask 0022"
+            assert_ne!(
+                u32::from_str_radix(mask.trim(), 8).unwrap() & 0o044,
+                0o044,
+                "the inherited umask must leave group or other read enabled"
             );
         }
         let temp = TempDir::new().unwrap();
@@ -4772,6 +4772,31 @@ mod tests {
                 .as_deref(),
             Some("Ada")
         );
+        let persona = registry
+            .send_raw(
+                "did",
+                &serde_json::json!({"op": "get_persona_did", "name": "bot"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(persona["status"], "ok", "{persona}");
+        for (path, mode) in [
+            (root.join("personas"), 0o700),
+            (root.join("personas/bot.enc"), 0o600),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+        let same_persona = registry
+            .send_raw(
+                "did",
+                &serde_json::json!({"op": "get_persona_did", "name": "bot"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_persona["data"]["did"], persona["data"]["did"]);
         registry.unregister_sub_provider("did").await.unwrap();
     }
 

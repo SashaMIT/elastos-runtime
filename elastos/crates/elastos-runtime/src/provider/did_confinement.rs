@@ -78,29 +78,9 @@ pub(super) fn confined_command(
     root_dir
         .set_permissions(std::fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("did root permissions refused: {error}"))?;
-    let nickname_fd = unsafe {
-        libc::openat(
-            root_dir.as_raw_fd(),
-            c"nickname.enc".as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if nickname_fd < 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::NotFound {
-            return Err(format!("did nickname permissions refused: {error}"));
-        }
-    } else {
-        let nickname = unsafe { std::fs::File::from_raw_fd(nickname_fd) };
-        let metadata = nickname
-            .metadata()
-            .map_err(|error| format!("did nickname metadata unavailable: {error}"))?;
-        if !metadata.is_file() {
-            return Err("did nickname permissions refused: expected a regular file".into());
-        }
-        nickname
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("did nickname permissions refused: {error}"))?;
+    tighten_private_child(&root_dir, c"nickname.enc", false, "nickname")?;
+    if let Some(personas) = tighten_private_child(&root_dir, c"personas", true, "personas")? {
+        tighten_personas(&personas)?;
     }
     #[cfg(test)]
     swap_root_for_test(&root);
@@ -108,6 +88,103 @@ pub(super) fn confined_command(
         platform_command(&canonical(binary)?, &root, root_dir)?,
         base,
     ))
+}
+
+/// Resolve each private child through its held parent, then change only the
+/// verified regular file or directory descriptor. Links refuse the launch.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn tighten_private_child(
+    parent: &std::fs::File,
+    name: &std::ffi::CStr,
+    directory: bool,
+    label: &str,
+) -> Result<Option<std::fs::File>, String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::PermissionsExt;
+    let flags = libc::O_RDONLY
+        | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_CLOEXEC
+        | if directory { libc::O_DIRECTORY } else { 0 };
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        return if error.kind() == std::io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(format!("did {label} permissions refused: {error}"))
+        };
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("did {label} metadata unavailable: {error}"))?;
+    if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+        return Err(format!(
+            "did {label} permissions refused: unexpected file type"
+        ));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(if directory {
+        0o700
+    } else {
+        0o600
+    }))
+    .map_err(|error| format!("did {label} permissions refused: {error}"))?;
+    Ok(Some(file))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn tighten_personas(personas: &std::fs::File) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    // fdopendir owns the duplicate; keep the original for openat resolution.
+    let fd = unsafe { libc::fcntl(personas.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(format!(
+            "did personas directory unavailable: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let stream = unsafe { libc::fdopendir(fd) };
+    if stream.is_null() {
+        let error = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(format!("did personas directory unavailable: {error}"));
+    }
+    struct Directory(*mut libc::DIR);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let stream = Directory(stream);
+    loop {
+        #[cfg(target_os = "macos")]
+        let errno = unsafe { libc::__error() };
+        #[cfg(target_os = "linux")]
+        let errno = unsafe { libc::__errno_location() };
+        unsafe {
+            *errno = 0;
+        }
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            if unsafe { *errno } != 0 {
+                return Err(format!(
+                    "did personas listing refused: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes().ends_with(b".enc") {
+            tighten_private_child(personas, name, false, "persona")?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -136,7 +213,8 @@ fn platform_command(
         "(version 1)\n(deny default)\n(deny network*)\n\
          (allow process-exec (literal \"{binary_literal}\"))\n\
          (allow file-read* (literal \"/\"))\n(allow sysctl-read)\n\
-         (allow file-read* file-write* (subpath \"{root_literal}\"))\n"
+         (allow file-read* file-write* (subpath \"{root_literal}\"))\n\
+         (deny file-write-mode)\n"
     );
     #[cfg(test)]
     let profile = match FAIL_APPLY.get() {
@@ -366,6 +444,18 @@ fn main() {
                 _ => {}
             }
             r#"{"status":"ok"}"#.to_string()
+        } else if line.contains(r#""op":"probe_modes""#) {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let root = format!("{base}/did");
+            let path = format!("{root}/private.enc");
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap();
+            let errors: Vec<_> = [(&root, 0o755), (&path, 0o644)].into_iter().map(|(path, mode)| {
+                match std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+                    Ok(()) => 0,
+                    Err(error) => error.raw_os_error().unwrap(),
+                }
+            }).collect();
+            format!(r#"{{"status":"ok","data":{{"errors":[{},{}]}}}}"#, errors[0], errors[1])
         } else if line.contains(r#""op":"probe_metadata""#) {
             #[cfg(target_os = "linux")]
             {
@@ -429,6 +519,27 @@ fn main() {
                         check!("futimesat", 261, AT_FDCWD, path, null);
                     }
                 }
+                let key = CString::new(format!("{base}/identity/device.key")).unwrap();
+                #[cfg(target_arch = "x86_64")]
+                let openat_number = 257;
+                #[cfg(target_arch = "aarch64")]
+                let openat_number = 56;
+                let flags = 3u64 | 0o1000; // O_ACCMODE == 3 | O_TRUNC
+                let how = [flags, 0u64, 0u64];
+                let mut record_open = |name: &str, result: std::ffi::c_long| {
+                    let errno = if result < 0 {
+                        std::io::Error::last_os_error().raw_os_error().unwrap()
+                    } else { 0 };
+                    if result >= 0 {
+                        unsafe extern "C" { fn close(fd: i32) -> i32; }
+                        unsafe { close(result as i32); }
+                    }
+                    errors.push(format!("[\"{}\",{}]", name, errno));
+                };
+                record_open("openat access mode 3", unsafe { syscall(openat_number, AT_FDCWD, key.as_ptr(), flags, 0u32) });
+                record_open("openat2", unsafe { syscall(437, AT_FDCWD, key.as_ptr(), how.as_ptr(), 24usize) });
+                #[cfg(target_arch = "x86_64")]
+                record_open("open access mode 3", unsafe { syscall(2, key.as_ptr(), flags, 0u32) });
                 format!(r#"{{"status":"ok","data":{{"errors":[{}]}}}}"#, errors.join(","))
             }
             #[cfg(not(target_os = "linux"))]
@@ -602,12 +713,48 @@ fn main() {
     }
 
     #[test]
+    fn did_launch_refuses_linked_persona_state() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir_all(base.join("did/personas")).unwrap();
+        let target = base.join("private-target");
+        std::fs::write(&target, b"keep").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&target, base.join("did/personas/alice.enc")).unwrap();
+        let error = super::confined_command(&std::env::current_exe().unwrap(), &base).unwrap_err();
+        assert!(
+            error.starts_with("did persona permissions refused:"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        std::fs::remove_file(base.join("did/personas/alice.enc")).unwrap();
+        std::fs::remove_dir(base.join("did/personas")).unwrap();
+        symlink(&target, base.join("did/personas")).unwrap();
+        let error = super::confined_command(&std::env::current_exe().unwrap(), &base).unwrap_err();
+        assert!(
+            error.starts_with("did personas permissions refused:"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
     fn did_launch_tightens_existing_private_state() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(temp.path()).unwrap();
         let root = base.join("did");
         std::fs::create_dir(&root).unwrap();
+        let personas = root.join("personas");
+        std::fs::create_dir(&personas).unwrap();
+        let persona = personas.join("alice.enc");
+        std::fs::write(&persona, b"private persona").unwrap();
+        std::fs::set_permissions(&personas, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&persona, std::fs::Permissions::from_mode(0o644)).unwrap();
         let nickname = root.join("nickname.enc");
         std::fs::write(&nickname, b"old encrypted nickname").unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -623,6 +770,47 @@ fn main() {
             0o600
         );
         assert_eq!(std::fs::read(&nickname).unwrap(), b"old encrypted nickname");
+        assert_eq!(
+            std::fs::metadata(personas).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(persona).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[tokio::test]
+    async fn confined_did_provider_cannot_change_private_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        let bridge = ProviderBridge::spawn_confined_did(&probe, config(&base, 0))
+            .await
+            .unwrap();
+        let reply = bridge
+            .send_raw(&serde_json::json!({"op": "probe_modes"}))
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        for (index, (path, mode)) in [
+            (base.join("did"), 0o700),
+            (base.join("did/private.enc"), 0o600),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                reply["data"]["errors"][index],
+                libc::EPERM,
+                "chmod {} must return EPERM",
+                path.display()
+            );
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -646,6 +834,12 @@ fn main() {
             .unwrap()
             .to_str()
             .unwrap();
+        let write_allow = profile.find("(allow file-read* file-write*").unwrap();
+        let mode_deny = profile.find("(deny file-write-mode)").unwrap();
+        assert!(
+            mode_deny > write_allow,
+            "mode denial must follow the write grant: {profile}"
+        );
         assert!(
             profile.contains(&format!("(subpath \"{}\")", base.join("did").display())),
             "{profile}"
@@ -714,7 +908,10 @@ fn main() {
         assert_eq!(std::fs::read(&key).unwrap(), key_bytes);
         let errors = reply["data"]["errors"].as_array().unwrap();
         let calls_per_path = if cfg!(target_arch = "x86_64") { 22 } else { 16 };
-        assert_eq!(errors.len(), 4 * calls_per_path);
+        assert_eq!(
+            errors.len(),
+            4 * calls_per_path + if cfg!(target_arch = "x86_64") { 3 } else { 2 }
+        );
         for call in errors {
             assert_eq!(call[1], libc::EPERM, "{} must return EPERM", call[0]);
         }
