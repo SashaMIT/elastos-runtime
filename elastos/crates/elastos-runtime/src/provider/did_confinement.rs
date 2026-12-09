@@ -47,14 +47,6 @@ pub(super) fn confined_command(
         .map_err(|error| format!("{}: {error}", base.display()))?;
     let base = canonical(base)?;
     let root = base.join("did");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&root)
-        .or_else(|error| match error.kind() {
-            std::io::ErrorKind::AlreadyExists => Ok(()),
-            _ => Err(error),
-        })
-        .map_err(|error| format!("did root {} unavailable: {error}", root.display()))?;
     // A readable directory descriptor also lets Runtime tighten its mode.
     let flags = libc::O_RDONLY;
     let flags = flags | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -63,6 +55,34 @@ pub(super) fn confined_command(
         .custom_flags(flags)
         .open(&base)
         .map_err(|error| format!("did base {} unavailable: {error}", base.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+    // Runtime owns creation of a private base. Existing roots need an explicit
+    // operator repair: this launch path does not change shared data-root policy.
+    let quoted_base = format!("'{}'", base.to_string_lossy().replace('\'', "'\"'\"'"));
+    #[cfg(target_os = "macos")]
+    refuse_extended_acl(&base_dir, "base").map_err(|error| {
+        format!("{error}; run: chmod -N -- {quoted_base} && chmod 700 -- {quoted_base}")
+    })?;
+    let mode = base_dir
+        .metadata()
+        .map_err(|error| format!("did base metadata unavailable: {error}"))?
+        .permissions()
+        .mode()
+        & 0o7777;
+    if mode != 0o700 {
+        return Err(format!(
+            "did base permissions refused: {} has mode {mode:04o}; run: chmod 700 -- {quoted_base}",
+            base.display()
+        ));
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .or_else(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => Ok(()),
+            _ => Err(error),
+        })
+        .map_err(|error| format!("did root {} unavailable: {error}", root.display()))?;
     // Open the child relative to the held base. Never resolve the did root
     // with canonicalize: a replacement link must not grant its target.
     let fd = unsafe { libc::openat(base_dir.as_raw_fd(), c"did".as_ptr(), flags) };
@@ -74,7 +94,8 @@ pub(super) fn confined_command(
         ));
     }
     let root_dir = unsafe { std::fs::File::from_raw_fd(fd) };
-    use std::os::unix::fs::PermissionsExt;
+    #[cfg(target_os = "macos")]
+    refuse_extended_acl(&root_dir, "root")?;
     root_dir
         .set_permissions(std::fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("did root permissions refused: {error}"))?;
@@ -124,6 +145,8 @@ fn tighten_private_child(
             "did {label} permissions refused: unexpected file type"
         ));
     }
+    #[cfg(target_os = "macos")]
+    refuse_extended_acl(&file, label)?;
     file.set_permissions(std::fs::Permissions::from_mode(if directory {
         0o700
     } else {
@@ -131,6 +154,56 @@ fn tighten_private_child(
     }))
     .map_err(|error| format!("did {label} permissions refused: {error}"))?;
     Ok(Some(file))
+}
+
+/// Read the ACL from the same O_NOFOLLOW descriptor used for mode tightening.
+/// Runtime refuses existing grants rather than silently changing their policy.
+#[cfg(target_os = "macos")]
+fn refuse_extended_acl(file: &std::fs::File, label: &str) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::fd::AsRawFd;
+    // Darwin <sys/acl.h>: acl_t and acl_entry_t are opaque pointers.
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, id: libc::c_int, entry: *mut *mut c_void)
+            -> libc::c_int;
+        fn acl_free(acl: *mut c_void) -> libc::c_int;
+    }
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    let refused = |reason| format!("did {label} ACL refused: {reason}");
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = std::io::Error::last_os_error();
+        // Darwin reports ENOENT when the held file has no extended ACL.
+        return if error.raw_os_error() == Some(libc::ENOENT) {
+            Ok(())
+        } else {
+            Err(refused(error.to_string()))
+        };
+    }
+    struct Acl(*mut c_void);
+    impl Drop for Acl {
+        fn drop(&mut self) {
+            unsafe {
+                acl_free(self.0);
+            }
+        }
+    }
+    let acl = Acl(acl);
+    let mut entry = std::ptr::null_mut();
+    // Darwin returns 0 for an entry, -1/EINVAL for an empty valid ACL.
+    let result = unsafe { acl_get_entry(acl.0, ACL_FIRST_ENTRY, &mut entry) };
+    if result == 0 {
+        Err(refused("extended ACL present".into()))
+    } else {
+        let error = std::io::Error::last_os_error();
+        if result == -1 && error.raw_os_error() == Some(libc::EINVAL) {
+            Ok(())
+        } else {
+            Err(refused(error.to_string()))
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -208,13 +281,15 @@ fn platform_command(
             .ok_or_else(|| format!("{} cannot be named in a Seatbelt profile", path.display()))
     };
     let (binary_literal, root_literal) = (literal(binary)?, literal(root)?);
+    // Creation-time ACLs from openx_np/mkdirx_np stay contained by the 0700,
+    // ACL-free did root and base. Only data, create and unlink writes are granted;
+    // all existing-object metadata stays owned by Runtime.
     // dyld needs to read "/" itself; nothing beneath it is granted.
     let profile = format!(
         "(version 1)\n(deny default)\n(deny network*)\n\
          (allow process-exec (literal \"{binary_literal}\"))\n\
          (allow file-read* (literal \"/\"))\n(allow sysctl-read)\n\
-         (allow file-read* file-write* (subpath \"{root_literal}\"))\n\
-         (deny file-write-mode)\n"
+         (allow file-read* file-write-data file-write-create file-write-unlink (subpath \"{root_literal}\"))\n"
     );
     #[cfg(test)]
     let profile = match FAIL_APPLY.get() {
@@ -418,7 +493,106 @@ mod tests {
     /// file and network reach the did-provider must not have.
     const PROBE: &str = r##"
 use std::io::{BufRead, Write};
+#[cfg(target_os = "macos")]
+fn set_attribute(path: &str, attribute: u32, data: &mut [u8]) -> i32 {
+    use std::ffi::{c_char, c_void, CString};
+    // Darwin <sys/attr.h>: five u32 attribute groups after two u16 fields.
+    #[repr(C)]
+    struct AttrList { count: u16, reserved: u16, groups: [u32; 5] }
+    unsafe extern "C" {
+        fn setattrlist(path: *const c_char, attrs: *mut AttrList,
+                       buffer: *mut c_void, size: usize, options: u32) -> i32;
+    }
+    let path = CString::new(path).unwrap();
+    let mut attrs = AttrList { count: 5, reserved: 0, groups: [attribute, 0, 0, 0, 0] };
+    let result = unsafe {
+        setattrlist(path.as_ptr(), &mut attrs, data.as_mut_ptr().cast(), data.len(), 0)
+    };
+    if result == 0 { 0 } else { std::io::Error::last_os_error().raw_os_error().unwrap() }
+}
+#[cfg(target_os = "macos")]
+fn set_everyone_acl(path: &str) -> i32 {
+    set_everyone_acl_with(path, false)
+}
+#[cfg(target_os = "macos")]
+fn set_everyone_acl_with(path: &str, through_attrlist: bool) -> i32 {
+    use std::ffi::{c_void, c_char, CString};
+    unsafe extern "C" {
+        fn acl_init(count: i32) -> *mut c_void;
+        fn acl_create_entry(acl: *mut *mut c_void, entry: *mut *mut c_void) -> i32;
+        fn acl_set_tag_type(entry: *mut c_void, tag: i32) -> i32;
+        fn acl_set_qualifier(entry: *mut c_void, qualifier: *const c_void) -> i32;
+        fn acl_get_permset(entry: *mut c_void, perms: *mut *mut c_void) -> i32;
+        fn acl_add_perm(perms: *mut c_void, perm: u32) -> i32;
+        fn acl_set_permset(entry: *mut c_void, perms: *mut c_void) -> i32;
+        fn acl_set_file(path: *const c_char, kind: i32, acl: *mut c_void) -> i32;
+        fn acl_free(acl: *mut c_void) -> i32;
+        fn acl_size(acl: *mut c_void) -> isize;
+        fn acl_copy_ext_native(buffer: *mut c_void, acl: *mut c_void, size: isize) -> isize;
+    }
+    let path_string = path;
+    let path = CString::new(path).unwrap();
+    // Well-known everyone UUID; avoids directory-service lookup in Seatbelt.
+    let everyone: [u8; 16] = [0xab,0xcd,0xef,0xab,0xcd,0xef,0xab,0xcd,
+                              0xef,0xab,0xcd,0xef,0,0,0,0x0c];
+    unsafe {
+        let mut acl = acl_init(1);
+        assert!(!acl.is_null());
+        let mut entry = std::ptr::null_mut();
+        let mut perms = std::ptr::null_mut();
+        assert_eq!(acl_create_entry(&mut acl, &mut entry), 0);
+        assert_eq!(acl_set_tag_type(entry, 1), 0); // ACL_EXTENDED_ALLOW
+        assert_eq!(acl_set_qualifier(entry, everyone.as_ptr().cast()), 0);
+        assert_eq!(acl_get_permset(entry, &mut perms), 0);
+        assert_eq!(acl_add_perm(perms, 1 << 1), 0); // ACL_READ_DATA / LIST_DIRECTORY
+        assert_eq!(acl_set_permset(entry, perms), 0);
+        let error = if through_attrlist {
+            let size = acl_size(acl);
+            assert!(size > 0);
+            // attrreference_t: signed offset from this reference, then u32 length.
+            let mut buffer = vec![0u8; 8 + size as usize];
+            buffer[..4].copy_from_slice(&8i32.to_ne_bytes());
+            buffer[4..8].copy_from_slice(&(size as u32).to_ne_bytes());
+            assert_eq!(acl_copy_ext_native(buffer.as_mut_ptr().add(8).cast(), acl, size), size);
+            set_attribute(path_string, 0x00400000, &mut buffer) // ATTR_CMN_EXTENDED_SECURITY
+        } else {
+            let result = acl_set_file(path.as_ptr(), 0x100, acl); // ACL_TYPE_EXTENDED
+            if result == 0 { 0 } else { std::io::Error::last_os_error().raw_os_error().unwrap() }
+        };
+        assert_eq!(acl_free(acl), 0);
+        error
+    }
+}
+#[cfg(target_os = "macos")]
+fn probe_macos_metadata(base: &str) -> Vec<i32> {
+    use std::ffi::{c_char, CString};
+    unsafe extern "C" {
+        fn chflags(path: *const c_char, flags: u32) -> i32;
+        fn getgid() -> u32;
+    }
+    let mut errors = Vec::new();
+    for (relative, mode) in [("did", 0o755u32), ("did/nickname.enc", 0o644u32)] {
+        let path = format!("{base}/{relative}");
+        errors.push(set_attribute(&path, 0x00020000, &mut mode.to_ne_bytes())); // ACCESSMASK
+        errors.push(set_everyone_acl_with(&path, true));
+        errors.push(set_attribute(&path, 0x00010000, &mut unsafe { getgid() }.to_ne_bytes())); // GRPID
+    }
+    let path = CString::new(format!("{base}/did/nickname.enc")).unwrap();
+    let result = unsafe { chflags(path.as_ptr(), 0x8000) }; // UF_HIDDEN, safe for fixture cleanup
+    errors.push(if result == 0 { 0 } else { std::io::Error::last_os_error().raw_os_error().unwrap() });
+    errors
+}
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("--probe-macos-metadata") {
+        println!("{:?}", probe_macos_metadata(&std::env::args().nth(2).unwrap()));
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("--set-acl") {
+        assert_eq!(set_everyone_acl(&std::env::args().nth(2).unwrap()), 0);
+        return;
+    }
     if let Some(base) = std::env::args().nth(1) {
         let read = std::fs::read(format!("{base}/identity/device.key")).is_ok()
             || std::fs::read(format!("{base}/did/device.key")).is_ok();
@@ -444,6 +618,44 @@ fn main() {
                 _ => {}
             }
             r#"{"status":"ok"}"#.to_string()
+        } else if line.contains(r#""op":"probe_writes""#) {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            let root = format!("{base}/did");
+            let nickname = format!("{root}/nickname.enc");
+            let temporary = format!("{root}/nickname.tmp");
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+                .mode(0o600).open(&temporary).unwrap();
+            file.write_all(b"replacement").unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            std::fs::rename(temporary, &nickname).unwrap();
+            let mut file = std::fs::OpenOptions::new().write(true).truncate(true)
+                .open(&nickname).unwrap();
+            file.write_all(b"truncated").unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            let personas = format!("{root}/personas");
+            std::fs::DirBuilder::new().mode(0o700).create(&personas).unwrap();
+            let persona = format!("{personas}/test.enc");
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+                .open(&persona).unwrap().write_all(b"persona").unwrap();
+            std::fs::remove_file(persona).unwrap();
+            std::fs::remove_dir(personas).unwrap();
+            r#"{"status":"ok"}"#.to_string()
+        } else if line.contains(r#""op":"probe_acls""#) {
+            #[cfg(target_os = "macos")]
+            {
+                let root = set_everyone_acl(&format!("{base}/did"));
+                let nickname = set_everyone_acl(&format!("{base}/did/nickname.enc"));
+                format!(r#"{{"status":"ok","data":{{"errors":[{root},{nickname}]}}}}"#)
+            }
+            #[cfg(not(target_os = "macos"))]
+            unreachable!()
+        } else if line.contains(r#""op":"probe_macos_metadata""#) {
+            #[cfg(target_os = "macos")]
+            { format!(r#"{{"status":"ok","data":{{"errors":{:?}}}}}"#, probe_macos_metadata(&base)) }
+            #[cfg(not(target_os = "macos"))]
+            unreachable!()
         } else if line.contains(r#""op":"probe_modes""#) {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let root = format!("{base}/did");
@@ -586,6 +798,11 @@ fn main() {
     fn probe_home(temp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
         let dir = std::fs::canonicalize(temp.path()).unwrap();
         let base = dir.join("home");
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
         std::fs::create_dir_all(base.join("identity")).unwrap();
         std::fs::write(base.join("identity/device.key"), [7u8; 32]).unwrap();
         std::fs::write(dir.join("probe.rs"), PROBE).unwrap();
@@ -697,8 +914,10 @@ fn main() {
 
     #[test]
     fn did_launch_refuses_linked_nickname_with_named_error() {
+        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir(base.join("did")).unwrap();
         let target = base.join("private-target");
         std::fs::write(&target, b"keep").unwrap();
@@ -717,6 +936,7 @@ fn main() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let temp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir_all(base.join("did/personas")).unwrap();
         let target = base.join("private-target");
         std::fs::write(&target, b"keep").unwrap();
@@ -747,6 +967,7 @@ fn main() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = base.join("did");
         std::fs::create_dir(&root).unwrap();
         let personas = root.join("personas");
@@ -777,6 +998,216 @@ fn main() {
         assert_eq!(
             std::fs::metadata(persona).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn did_launch_refuses_extended_acls_before_provider_runs() {
+        for (relative, label, directory) in [
+            ("", "base", true),
+            ("did", "root", true),
+            ("did/nickname.enc", "nickname", false),
+            ("did/personas", "personas", true),
+            ("did/personas/alice.enc", "persona", false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (base, probe) = probe_home(&temp);
+            std::fs::create_dir_all(base.join("did/personas")).unwrap();
+            let path = base.join(relative);
+            if !directory {
+                std::fs::write(&path, b"private state").unwrap();
+            }
+            let output = std::process::Command::new(&probe)
+                .arg("--set-acl")
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let result = ProviderBridge::spawn_confined_did(&probe, config(&base, 0)).await;
+            let error = match result {
+                Ok(bridge) => {
+                    bridge.shutdown().await.unwrap();
+                    panic!("extended ACL on {relative} must refuse launch");
+                }
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(&format!("did {label} ACL refused: extended ACL present")),
+                "{error}"
+            );
+            if label == "base" {
+                assert!(error.contains("run: chmod -N -- '"), "{error}");
+                assert!(error.contains("&& chmod 700 -- '"), "{error}");
+            }
+            assert!(
+                !base.join("did/started").exists(),
+                "provider ran with ACL on {relative}"
+            );
+            let file = std::fs::File::open(&path).unwrap();
+            assert_eq!(
+                super::refuse_extended_acl(&file, label).unwrap_err(),
+                format!("did {label} ACL refused: extended ACL present")
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn confined_did_provider_cannot_change_private_acls() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        std::fs::create_dir(base.join("did")).unwrap();
+        std::fs::write(base.join("did/nickname.enc"), b"private nickname").unwrap();
+        let bridge = ProviderBridge::spawn_confined_did(&probe, config(&base, 0))
+            .await
+            .unwrap();
+        let reply = bridge
+            .send_raw(&serde_json::json!({"op": "probe_acls"}))
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        assert_eq!(
+            reply["data"]["errors"],
+            serde_json::json!([libc::EPERM, libc::EPERM])
+        );
+        for (relative, label) in [("did", "root"), ("did/nickname.enc", "nickname")] {
+            let file = std::fs::File::open(base.join(relative)).unwrap();
+            super::refuse_extended_acl(&file, label).unwrap();
+        }
+    }
+
+    #[test]
+    fn did_launch_creates_private_base() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("new-home");
+        super::confined_command(&std::env::current_exe().unwrap(), &base).unwrap();
+        assert_eq!(
+            std::fs::metadata(&base).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        #[cfg(target_os = "macos")]
+        super::refuse_extended_acl(&std::fs::File::open(base).unwrap(), "base").unwrap();
+    }
+
+    #[tokio::test]
+    async fn confined_did_provider_can_replace_truncate_and_remove_private_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        std::fs::create_dir(base.join("did")).unwrap();
+        std::fs::write(base.join("did/nickname.enc"), b"old nickname").unwrap();
+        let bridge = ProviderBridge::spawn_confined_did(&probe, config(&base, 0))
+            .await
+            .unwrap();
+        let reply = bridge
+            .send_raw(&serde_json::json!({"op": "probe_writes"}))
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(
+            std::fs::read(base.join("did/nickname.enc")).unwrap(),
+            b"truncated"
+        );
+        for (relative, mode) in [("did", 0o700), ("did/nickname.enc", 0o600)] {
+            assert_eq!(
+                std::fs::metadata(base.join(relative))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                mode
+            );
+        }
+        assert!(!base.join("did/nickname.tmp").exists());
+        assert!(!base.join("did/personas").exists());
+    }
+
+    #[test]
+    fn did_launch_refuses_accessible_existing_base_without_changing_it() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o755, 0o710, 0o707, 0o1700] {
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            let error = super::confined_command(&std::env::current_exe().unwrap(), temp.path())
+                .unwrap_err();
+            assert!(error.contains("did base permissions refused"), "{error}");
+            assert!(error.contains("chmod 700 -- '"), "{error}");
+            assert_eq!(
+                std::fs::metadata(temp.path()).unwrap().permissions().mode() & 0o7777,
+                mode
+            );
+            assert!(!temp.path().join("did").exists());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_metadata_probe_accepts_valid_payloads_without_confinement() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        std::fs::create_dir(base.join("did")).unwrap();
+        std::fs::write(base.join("did/nickname.enc"), b"private nickname").unwrap();
+        let output = std::process::Command::new(probe)
+            .arg("--probe-macos-metadata")
+            .arg(base)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let errors: Vec<i32> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(errors, vec![0; 7], "{output:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn confined_did_provider_cannot_change_private_metadata_with_setattrlist_or_chflags() {
+        use std::os::darwin::fs::MetadataExt as _;
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        std::fs::create_dir(base.join("did")).unwrap();
+        std::fs::write(base.join("did/nickname.enc"), b"private nickname").unwrap();
+        let flags = std::fs::metadata(base.join("did/nickname.enc"))
+            .unwrap()
+            .st_flags();
+        let bridge = ProviderBridge::spawn_confined_did(&probe, config(&base, 0))
+            .await
+            .unwrap();
+        let reply = bridge
+            .send_raw(&serde_json::json!({"op": "probe_macos_metadata"}))
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        for (index, operation) in [
+            "setattrlist ACCESSMASK did",
+            "setattrlist EXTENDED_SECURITY did",
+            "setattrlist GRPID did",
+            "setattrlist ACCESSMASK nickname",
+            "setattrlist EXTENDED_SECURITY nickname",
+            "setattrlist GRPID nickname",
+            "chflags nickname",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                reply["data"]["errors"][index],
+                libc::EPERM,
+                "{operation}: {reply}"
+            );
+        }
+        for (relative, mode) in [("did", 0o700), ("did/nickname.enc", 0o600)] {
+            let file = std::fs::File::open(base.join(relative)).unwrap();
+            assert_eq!(file.metadata().unwrap().mode() & 0o7777, mode);
+            super::refuse_extended_acl(&file, relative).unwrap();
+        }
+        assert_eq!(
+            std::fs::metadata(base.join("did/nickname.enc"))
+                .unwrap()
+                .st_flags(),
+            flags
         );
     }
 
@@ -818,7 +1249,11 @@ fn main() {
     fn did_root_swap_keeps_seatbelt_policy_at_did() {
         let temp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(temp.path()).unwrap().join("home");
-        std::fs::create_dir(&base).unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
         let alias = temp.path().join("home-alias");
         std::os::unix::fs::symlink(&base, &alias).unwrap();
         super::SWAP_ROOT.set(true);
@@ -834,16 +1269,14 @@ fn main() {
             .unwrap()
             .to_str()
             .unwrap();
-        let write_allow = profile.find("(allow file-read* file-write*").unwrap();
-        let mode_deny = profile.find("(deny file-write-mode)").unwrap();
         assert!(
-            mode_deny > write_allow,
-            "mode denial must follow the write grant: {profile}"
-        );
-        assert!(
-            profile.contains(&format!("(subpath \"{}\")", base.join("did").display())),
+            profile.contains(&format!(
+                "(allow file-read* file-write-data file-write-create file-write-unlink (subpath \"{}\"))",
+                base.join("did").display()
+            )),
             "{profile}"
         );
+        assert!(!profile.contains("file-write*"), "{profile}");
         assert!(
             !profile.contains(&format!(
                 "(subpath \"{}\")",

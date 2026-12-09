@@ -4654,6 +4654,7 @@ mod tests {
     fn installed_did_home(temp: &TempDir) -> (PathBuf, [u8; 32]) {
         let binary = required_provider_host_test_binary("ELASTOS_TEST_DID_PROVIDER_BIN");
         let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data_dir);
         owner_only_test_dir(&data_dir.join("bin"));
         let installed = data_dir.join("bin/did-provider");
         fs::copy(&binary, &installed).unwrap();

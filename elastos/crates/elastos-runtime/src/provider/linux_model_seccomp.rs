@@ -99,11 +99,7 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
     if !allow_unix {
         // Access mode 3 has no read/write right on Landlock ABI 1/2, even
         // with O_TRUNC. Inspect the low flags word on every supported ABI.
-        for (syscall, offset) in [
-            (libc::SYS_openat, 32), // args[2]
-            #[cfg(target_arch = "x86_64")]
-            (libc::SYS_open, 24), // args[1]
-        ] {
+        let mut deny_access_mode_three = |syscall: libc::c_long, offset| {
             code.extend([
                 jump(JEQ_K, syscall as u32, 0, 4),
                 stmt(LD_W_ABS, offset),
@@ -112,7 +108,11 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
                 stmt(RET_K, RET_ERRNO),
                 stmt(LD_W_ABS, 0), // restore syscall number for later rules
             ]);
-        }
+        };
+        // openat args[2]; x86-64 open args[1].
+        deny_access_mode_three(libc::SYS_openat, 32);
+        #[cfg(target_arch = "x86_64")]
+        deny_access_mode_three(libc::SYS_open, 24);
         // Landlock owns file access; seccomp also protects metadata, including
         // the device key and its ancestors outside the provider's writable root.
         // truncate is denied because Landlock ABI below 3 cannot restrict it.
