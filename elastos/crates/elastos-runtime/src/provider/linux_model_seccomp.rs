@@ -111,16 +111,23 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
         // Keep libc's self-limit queries and ordinary fd operations. External
         // limits and async signal ownership provide cross-process controls.
         code.extend([
-            jump(JEQ_K, libc::SYS_prlimit64 as u32, 0, 3),
+            jump(JEQ_K, libc::SYS_prlimit64 as u32, 0, 9),
             stmt(LD_W_ABS, 16), // args[0]: pid; zero means this process
+            jump(JEQ_K, 0, 1, 0),
+            stmt(RET_K, RET_ERRNO),
+            stmt(LD_W_ABS, 32), // args[2]: new limit must be NULL (both halves)
+            jump(JEQ_K, 0, 1, 0),
+            stmt(RET_K, RET_ERRNO),
+            stmt(LD_W_ABS, 36),
             jump(JEQ_K, 0, 1, 0),
             stmt(RET_K, RET_ERRNO),
             stmt(LD_W_ABS, 0),
         ]);
         // Linux fcntl commands F_SETOWN_EX=15 and F_SETSIG=10 are absent
         // from libc 0.2.189 on these targets.
-        // The DID store uses atomic create/sync/rename, without file locks.
-        // Refuse ranges published in /proc/locks; keep fd flags/duplication.
+        // The DID store uses atomic create/sync/rename, without file locks or leases.
+        // Refuse locks and leases published in /proc/locks and directory
+        // notifications; keep fd flags/duplication and harmless F_GETLEASE.
         for operation in [
             libc::F_SETOWN,
             15,
@@ -129,6 +136,8 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
             libc::F_SETLKW,
             libc::F_OFD_SETLK,
             libc::F_OFD_SETLKW,
+            1024, // F_SETLEASE
+            1026, // F_NOTIFY (dnotify, like inotify/fanotify)
         ] {
             code.extend([
                 jump(JEQ_K, libc::SYS_fcntl as u32, 0, 3),
@@ -139,7 +148,8 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
             ]);
         }
         // Preserve other prctl operations used by libc/startup. These two
-        // options write process names or memory-map metadata visible in procfs.
+        // options reduce process-metadata writes; other /proc/<pid>
+        // metadata remains observable and writable by the process.
         for option in [libc::PR_SET_NAME, libc::PR_SET_MM] {
             code.extend([
                 jump(JEQ_K, libc::SYS_prctl as u32, 0, 3),
@@ -288,6 +298,7 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
             libc::SYS_sched_setattr,
             libc::SYS_sched_setaffinity,
             libc::SYS_setpriority,
+            libc::SYS_setrlimit,
             libc::SYS_ioprio_set,
             #[cfg(target_arch = "x86_64")]
             libc::SYS_iopl,

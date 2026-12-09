@@ -6,13 +6,15 @@
 //! Linux applies a Landlock ruleset and a stdio-only socket seccomp
 //! filter before exec. Any other OS, or any failure to apply the policy,
 //! refuses the start: there is no unconfined fallback.
-//! Linux confinement closes the explicit channels through which the provider can
-//! write data where another user can read it: files, IPC, keyrings, io_uring,
-//! sockets, process name, locks and priority. Runtime owns the stdio protocol;
-//! Landlock owns private files, and seccomp owns path-less objects and metadata.
-//! This is not a claim to close timing or other covert channels through shared
-//! hardware or kernel state. Stronger isolation needs a private PID namespace
-//! and procfs visibility controls such as hidepid; that is future work.
+//! Linux confinement closes every path by which the provider can store or send
+//! data for another user to read (files outside its folder, System V and POSIX
+//! IPC, keyrings, io_uring, sockets, locks and leases). It does not close covert
+//! channels through process metadata other users can see in /proc/<pid> (command
+//! line, status, limits, scheduling) or through timing; on Linux those need a
+//! private PID namespace or hidepid, which is future work. The retained process
+//! name and priority denials reduce that metadata channel; they do not close it.
+//! Runtime owns the stdio protocol, Landlock owns private files, and seccomp
+//! owns path-less objects.
 //! Linux denies IPC creation and use. macOS refuses SysV attach/send/remove and
 //! POSIX IPC, but permits new empty SysV objects. Their keys and sizes remain
 //! a low-bandwidth covert channel and consume global SysV slots.
@@ -867,6 +869,15 @@ fn main() {
                 check!(SYS_mq_getsetattr, libc::SYS_mq_getsetattr, -1i32, null, null);
                 check!(SYS_ioctl, libc::SYS_ioctl, -1i32, 0usize, 0usize);
                 check!(SYS_prlimit64, libc::SYS_prlimit64, -1i32, 0i32, null, null);
+                // Query the current stack limit, then offer the same value so a
+                // missing write denial is harmless and still fails by name.
+                let mut limits = [0u64; 2];
+                let query = unsafe { libc::syscall(libc::SYS_prlimit64, 0i32, 3i32, null, limits.as_mut_ptr()) };
+                let query_error = if query < 0 {
+                    std::io::Error::last_os_error().raw_os_error().unwrap()
+                } else { 0 };
+                check!(SYS_setrlimit, libc::SYS_setrlimit, 3i32, limits.as_ptr());
+                check!(prlimit64_new_limit, libc::SYS_prlimit64, 0i32, 3i32, limits.as_ptr(), null);
                 // F_SETOWN, F_SETOWN_EX and F_SETSIG: signal routing commands.
                 for operation in [8i32, 15, 10] {
                     check!(SYS_fcntl, libc::SYS_fcntl, -1i32, operation, 0usize);
@@ -876,6 +887,8 @@ fn main() {
                 check!(fcntl_F_SETLKW, libc::SYS_fcntl, -1i32, 7i32, null);
                 check!(fcntl_F_OFD_SETLK, libc::SYS_fcntl, -1i32, 37i32, null);
                 check!(fcntl_F_OFD_SETLKW, libc::SYS_fcntl, -1i32, 38i32, null);
+                check!(fcntl_F_SETLEASE, libc::SYS_fcntl, -1i32, 1024i32, 0i32);
+                check!(fcntl_F_NOTIFY, libc::SYS_fcntl, -1i32, 1026i32, 0i32);
                 check!(SYS_flock, libc::SYS_flock, -1i32, 2i32);
                 // A valid name makes removal of PR_SET_NAME return success.
                 check!(prctl_PR_SET_NAME, libc::SYS_prctl, 15i32, c"did-probe".as_ptr(), 0usize, 0usize, 0usize);
@@ -969,7 +982,7 @@ fn main() {
                 for flag in [0x0200_0000usize, 0x0400_0000, 0x0800_0000, 0x1000_0000, 0x2000_0000, 0x4000_0000, 0x0002_0000, 0x80] {
                     check!(SYS_clone, libc::SYS_clone, flag | 0x0001_0000usize, null, null, null, 0usize);
                 }
-                format!(r#"{{"status":"ok","data":{{"errors":[{}]}}}}"#, errors.join(","))
+                format!(r#"{{"status":"ok","data":{{"errors":[{}],"prlimit64_query_error":{query_error}}}}}"#, errors.join(","))
             }
             #[cfg(target_os = "macos")]
             {
@@ -1145,6 +1158,7 @@ fn main() {
             syscall_constants!(
                 SYS_ioctl,
                 SYS_prlimit64,
+                SYS_setrlimit,
                 SYS_fcntl,
                 SYS_flock,
                 SYS_prctl,
@@ -1985,13 +1999,17 @@ fn main() {
         #[cfg(target_os = "linux")]
         {
             bridge.shutdown().await.unwrap();
+            assert_eq!(
+                reply["data"]["prlimit64_query_error"], 0,
+                "prlimit64 pure self-query must succeed: {reply}"
+            );
             let errors = reply["data"]["errors"].as_array().unwrap();
             assert_eq!(
                 errors.len(),
                 if cfg!(target_arch = "x86_64") {
-                    118
+                    122
                 } else {
-                    114
+                    118
                 },
                 "{reply}"
             );
