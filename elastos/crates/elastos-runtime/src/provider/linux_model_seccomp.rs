@@ -119,11 +119,32 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
         ]);
         // Linux fcntl commands F_SETOWN_EX=15 and F_SETSIG=10 are absent
         // from libc 0.2.189 on these targets.
-        for operation in [libc::F_SETOWN, 15, 10] {
+        // The DID store uses atomic create/sync/rename, without file locks.
+        // Refuse ranges published in /proc/locks; keep fd flags/duplication.
+        for operation in [
+            libc::F_SETOWN,
+            15,
+            10,
+            libc::F_SETLK,
+            libc::F_SETLKW,
+            libc::F_OFD_SETLK,
+            libc::F_OFD_SETLKW,
+        ] {
             code.extend([
                 jump(JEQ_K, libc::SYS_fcntl as u32, 0, 3),
                 stmt(LD_W_ABS, 24), // args[1]: command
                 jump(JEQ_K, operation as u32, 0, 1),
+                stmt(RET_K, RET_ERRNO),
+                stmt(LD_W_ABS, 0),
+            ]);
+        }
+        // Preserve other prctl operations used by libc/startup. These two
+        // options write process names or memory-map metadata visible in procfs.
+        for option in [libc::PR_SET_NAME, libc::PR_SET_MM] {
+            code.extend([
+                jump(JEQ_K, libc::SYS_prctl as u32, 0, 3),
+                stmt(LD_W_ABS, 16), // args[0]: option
+                jump(JEQ_K, option as u32, 0, 1),
                 stmt(RET_K, RET_ERRNO),
                 stmt(LD_W_ABS, 0),
             ]);
@@ -170,6 +191,7 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
         // cross-directory renames through REFER or ABI 1's no-reparent rule.
         for syscall in [
             libc::SYS_truncate,
+            libc::SYS_flock,
             // SysV IPC and POSIX queues have no path for Landlock to check.
             libc::SYS_shmget,
             libc::SYS_shmat,

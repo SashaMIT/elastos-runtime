@@ -6,11 +6,16 @@
 //! Linux applies a Landlock ruleset and a stdio-only socket seccomp
 //! filter before exec. Any other OS, or any failure to apply the policy,
 //! refuses the start: there is no unconfined fallback.
-//! The did-provider denies path-less kernel objects (IPC, keyrings, io_uring, bpf, perf, userfaultfd, namespaces and mounts) because Landlock only sees paths.
-//! Linux denies IPC creation and use. macOS refuses SysV attach/send/remove and POSIX IPC;
-//! it does not refuse creating new empty SysV objects, so their keys and sizes remain a
-//! low-bandwidth covert channel visible to local users (covert channels are outside what
-//! confinement can close). These objects also consume global SysV slots.
+//! Linux confinement closes the explicit channels through which the provider can
+//! write data where another user can read it: files, IPC, keyrings, io_uring,
+//! sockets, process name, locks and priority. Runtime owns the stdio protocol;
+//! Landlock owns private files, and seccomp owns path-less objects and metadata.
+//! This is not a claim to close timing or other covert channels through shared
+//! hardware or kernel state. Stronger isolation needs a private PID namespace
+//! and procfs visibility controls such as hidepid; that is future work.
+//! Linux denies IPC creation and use. macOS refuses SysV attach/send/remove and
+//! POSIX IPC, but permits new empty SysV objects. Their keys and sizes remain
+//! a low-bandwidth covert channel and consume global SysV slots.
 
 use std::path::Path;
 use tokio::process::Command;
@@ -866,6 +871,15 @@ fn main() {
                 for operation in [8i32, 15, 10] {
                     check!(SYS_fcntl, libc::SYS_fcntl, -1i32, operation, 0usize);
                 }
+                // Distinct names identify each argument rule in failure output.
+                check!(fcntl_F_SETLK, libc::SYS_fcntl, -1i32, 6i32, null);
+                check!(fcntl_F_SETLKW, libc::SYS_fcntl, -1i32, 7i32, null);
+                check!(fcntl_F_OFD_SETLK, libc::SYS_fcntl, -1i32, 37i32, null);
+                check!(fcntl_F_OFD_SETLKW, libc::SYS_fcntl, -1i32, 38i32, null);
+                check!(SYS_flock, libc::SYS_flock, -1i32, 2i32);
+                // A valid name makes removal of PR_SET_NAME return success.
+                check!(prctl_PR_SET_NAME, libc::SYS_prctl, 15i32, c"did-probe".as_ptr(), 0usize, 0usize, 0usize);
+                check!(prctl_PR_SET_MM, libc::SYS_prctl, 35i32, 0usize, 0usize, 0usize, 0usize);
                 check!(SYS_add_key, libc::SYS_add_key, null, null, null, 0usize, 0i32);
                 check!(SYS_request_key, libc::SYS_request_key, null, null, null, 0i32);
                 check!(SYS_keyctl, libc::SYS_keyctl, -1i32, 0usize, 0usize, 0usize, 0usize);
@@ -1132,6 +1146,8 @@ fn main() {
                 SYS_ioctl,
                 SYS_prlimit64,
                 SYS_fcntl,
+                SYS_flock,
+                SYS_prctl,
                 SYS_sched_setscheduler,
                 SYS_io_uring_register,
                 SYS_pidfd_send_signal,
@@ -1973,9 +1989,9 @@ fn main() {
             assert_eq!(
                 errors.len(),
                 if cfg!(target_arch = "x86_64") {
-                    111
+                    118
                 } else {
-                    107
+                    114
                 },
                 "{reply}"
             );
