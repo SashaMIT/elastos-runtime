@@ -17,6 +17,7 @@ thread_local! {
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 thread_local! {
+    static BASE_OWNER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static SWAP_ROOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -38,13 +39,18 @@ pub(super) fn confined_command(
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
     let canonical = |path: &Path| -> Result<std::path::PathBuf, String> {
-        std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))
+        std::fs::canonicalize(path).map_err(|error| {
+            let kind = if path.is_symlink() { "symlink " } else { "" };
+            format!("{kind}{}: {error}", path.display())
+        })
     };
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(base)
         .map_err(|error| format!("{}: {error}", base.display()))?;
+    // Configured data roots may be symlinks. Hold their resolved directory for
+    // every ownership, ACL and mode operation.
     let base = canonical(base)?;
     let root = base.join("did");
     // A readable directory descriptor also lets Runtime tighten its mode.
@@ -54,27 +60,34 @@ pub(super) fn confined_command(
         .read(true)
         .custom_flags(flags)
         .open(&base)
-        .map_err(|error| format!("did base {} unavailable: {error}", base.display()))?;
-    use std::os::unix::fs::PermissionsExt;
-    // Runtime owns creation of a private base. Existing roots need an explicit
-    // operator repair: this launch path does not change shared data-root policy.
+        .map_err(|error| {
+            let kind = if base.is_symlink() { "symlink " } else { "" };
+            format!("did base {kind}{} unavailable: {error}", base.display())
+        })?;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // Runtime makes only its own, user-owned data root private. Check ownership
+    // and deliberate ACL policy before changing the held directory's mode.
     let quoted_base = format!("'{}'", base.to_string_lossy().replace('\'', "'\"'\"'"));
-    #[cfg(target_os = "macos")]
-    refuse_extended_acl(&base_dir, "base").map_err(|error| {
-        format!("{error}; run: chmod -N -- {quoted_base} && chmod 700 -- {quoted_base}")
-    })?;
-    let mode = base_dir
+    let metadata = base_dir
         .metadata()
-        .map_err(|error| format!("did base metadata unavailable: {error}"))?
-        .permissions()
-        .mode()
-        & 0o7777;
-    if mode != 0o700 {
+        .map_err(|error| format!("did base {} metadata unavailable: {error}", base.display()))?;
+    let owner = metadata.uid();
+    #[cfg(test)]
+    let owner = BASE_OWNER.replace(None).unwrap_or(owner);
+    let uid = unsafe { libc::getuid() };
+    if owner != uid {
         return Err(format!(
-            "did base permissions refused: {} has mode {mode:04o}; run: chmod 700 -- {quoted_base}",
+            "did base ownership refused: {} is owned by uid {owner}, expected {uid}; run: chown {uid} -- {quoted_base}",
             base.display()
         ));
     }
+    #[cfg(target_os = "macos")]
+    refuse_extended_acl(&base_dir, "base").map_err(|error| {
+        format!(
+            "{error}: {}; run: chmod -N -- {quoted_base} && chmod 700 -- {quoted_base}",
+            base.display()
+        )
+    })?;
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&root)
@@ -90,7 +103,7 @@ pub(super) fn confined_command(
         return Err(format!(
             "did root {} unavailable: {}",
             root.display(),
-            std::io::Error::last_os_error()
+            entry_open_error(&base_dir, c"did", std::io::Error::last_os_error())
         ));
     }
     let root_dir = unsafe { std::fs::File::from_raw_fd(fd) };
@@ -105,10 +118,45 @@ pub(super) fn confined_command(
     }
     #[cfg(test)]
     swap_root_for_test(&root);
-    Ok((
-        platform_command(&canonical(binary)?, &root, root_dir)?,
-        base,
-    ))
+    // Finish every fallible launch check before changing the base policy.
+    let command = platform_command(&canonical(binary)?, &root, root_dir)?;
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode != 0o700 {
+        if unsafe { libc::fchmod(base_dir.as_raw_fd(), 0o700) } != 0 {
+            return Err(format!(
+                "did base permissions refused: {}: {}; run: chmod 700 -- {quoted_base}",
+                base.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        tracing::info!(path = %base.display(), old_mode = format_args!("{mode:04o}"),
+            "made Runtime data root private for DID launch");
+    }
+    Ok((command, base))
+}
+
+/// Name a refused symlink even when O_DIRECTORY reports ENOTDIR.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn entry_open_error(
+    parent: &std::fs::File,
+    name: &std::ffi::CStr,
+    error: std::io::Error,
+) -> String {
+    use std::os::fd::AsRawFd;
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let result = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result == 0 && unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFLNK {
+        format!("symlink refused: {error}")
+    } else {
+        error.to_string()
+    }
 }
 
 /// Resolve each private child through its held parent, then change only the
@@ -133,7 +181,10 @@ fn tighten_private_child(
         return if error.kind() == std::io::ErrorKind::NotFound {
             Ok(None)
         } else {
-            Err(format!("did {label} permissions refused: {error}"))
+            Err(format!(
+                "did {label} permissions refused: {}",
+                entry_open_error(parent, name, error)
+            ))
         };
     }
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
@@ -1015,6 +1066,8 @@ fn main() {
             let (base, probe) = probe_home(&temp);
             std::fs::create_dir_all(base.join("did/personas")).unwrap();
             let path = base.join(relative);
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
             if !directory {
                 std::fs::write(&path, b"private state").unwrap();
             }
@@ -1039,7 +1092,13 @@ fn main() {
             if label == "base" {
                 assert!(error.contains("run: chmod -N -- '"), "{error}");
                 assert!(error.contains("&& chmod 700 -- '"), "{error}");
+                assert!(error.contains(&base.display().to_string()), "{error}");
             }
+            assert_eq!(
+                std::fs::metadata(&base).unwrap().permissions().mode() & 0o7777,
+                0o755,
+                "ACL on {relative} must preserve base mode"
+            );
             assert!(
                 !base.join("did/started").exists(),
                 "provider ran with ACL on {relative}"
@@ -1125,22 +1184,127 @@ fn main() {
         assert!(!base.join("did/personas").exists());
     }
 
-    #[test]
-    fn did_launch_refuses_accessible_existing_base_without_changing_it() {
+    #[tokio::test]
+    async fn did_launch_tightens_accessible_existing_base_and_preserves_work() {
         use std::os::unix::fs::PermissionsExt;
-        for mode in [0o755, 0o710, 0o707, 0o1700] {
+        let mut homes = Vec::new();
+        for mode in [0o755, 0o750, 0o711, 0o1777, 0o710, 0o707, 0o1700] {
             let temp = tempfile::tempdir().unwrap();
-            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(mode)).unwrap();
-            let error = super::confined_command(&std::env::current_exe().unwrap(), temp.path())
-                .unwrap_err();
-            assert!(error.contains("did base permissions refused"), "{error}");
-            assert!(error.contains("chmod 700 -- '"), "{error}");
+            let (base, probe) = probe_home(&temp);
+            std::fs::write(base.join("existing-state"), b"preserved").unwrap();
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!base.join("did").exists());
+            let (_command, canonical_base) = super::confined_command(&probe, &base).unwrap();
+            assert_eq!(canonical_base, std::fs::canonicalize(&base).unwrap());
+            // Check before spawn so a skipped tighten fails even in a sandbox
+            // that cannot nest the provider's OS confinement.
             assert_eq!(
-                std::fs::metadata(temp.path()).unwrap().permissions().mode() & 0o7777,
-                mode
+                std::fs::metadata(&base).unwrap().permissions().mode() & 0o7777,
+                0o700,
+                "existing base mode {mode:04o}"
             );
-            assert!(!temp.path().join("did").exists());
+            assert!(base.join("did").is_dir());
+            assert_eq!(
+                std::fs::read(base.join("existing-state")).unwrap(),
+                b"preserved"
+            );
+            homes.push((temp, base, probe, mode));
         }
+        for (_temp, base, probe, mode) in homes {
+            let bridge = ProviderBridge::spawn_confined_did(&probe, config(&base, 0))
+                .await
+                .unwrap();
+            let reply = bridge
+                .send_raw(&serde_json::json!({"op": "probe_writes"}))
+                .await
+                .unwrap();
+            bridge.shutdown().await.unwrap();
+            assert_eq!(reply["status"], "ok", "mode {mode:04o}: {reply}");
+            assert_eq!(
+                std::fs::read(base.join("did/nickname.enc")).unwrap(),
+                b"truncated"
+            );
+            assert!(!base.join("did/nickname.tmp").exists());
+            assert!(!base.join("did/personas").exists());
+        }
+    }
+
+    #[test]
+    fn did_launch_refuses_foreign_base_before_changing_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Inject only the owner reported by descriptor metadata. Production
+        // always uses the actual uid; ordinary users cannot chown this fixture.
+        let owner = unsafe { libc::getuid() }.wrapping_add(1);
+        super::BASE_OWNER.set(Some(owner));
+        let error =
+            super::confined_command(&std::env::current_exe().unwrap(), temp.path()).unwrap_err();
+        assert!(error.contains("did base ownership refused"), "{error}");
+        assert!(error.contains(&format!("owned by uid {owner}")), "{error}");
+        assert!(
+            error.contains(&temp.path().display().to_string()),
+            "{error}"
+        );
+        assert!(error.contains("run: chown "), "{error}");
+        assert_eq!(
+            std::fs::metadata(temp.path()).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        assert!(!temp.path().join("did").exists());
+    }
+
+    #[test]
+    fn did_launch_resolves_symlinked_base_before_tightening_it() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("home");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let alias = temp.path().join("home-alias");
+        symlink(&base, &alias).unwrap();
+        let (_, canonical_base) =
+            super::confined_command(&std::env::current_exe().unwrap(), &alias).unwrap();
+        assert_eq!(canonical_base, std::fs::canonicalize(&base).unwrap());
+        assert!(alias.is_symlink());
+        assert_eq!(
+            std::fs::metadata(&base).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert!(base.join("did").is_dir());
+    }
+
+    #[test]
+    fn did_launch_refuses_regular_file_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("regular-base");
+        std::fs::write(&base, b"preserved").unwrap();
+        let error = super::confined_command(&std::env::current_exe().unwrap(), &base).unwrap_err();
+        assert!(error.contains(&base.display().to_string()), "{error}");
+        assert_eq!(std::fs::read(base).unwrap(), b"preserved");
+    }
+
+    #[test]
+    fn did_launch_refuses_linked_nickname_before_tightening_base() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        std::fs::create_dir(base.join("did")).unwrap();
+        let target = base.join("private-target");
+        std::fs::write(&target, b"preserved").unwrap();
+        symlink(&target, base.join("did/nickname.enc")).unwrap();
+        std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = super::confined_command(&std::env::current_exe().unwrap(), base).unwrap_err();
+        assert!(
+            error.starts_with("did nickname permissions refused:"),
+            "{error}"
+        );
+        assert!(error.contains("symlink"), "{error}");
+        assert_eq!(
+            std::fs::metadata(base).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(std::fs::read(target).unwrap(), b"preserved");
     }
 
     #[cfg(target_os = "macos")]
@@ -1254,11 +1418,9 @@ fn main() {
             .mode(0o700)
             .create(&base)
             .unwrap();
-        let alias = temp.path().join("home-alias");
-        std::os::unix::fs::symlink(&base, &alias).unwrap();
         super::SWAP_ROOT.set(true);
         let (command, canonical_base) =
-            super::confined_command(&std::env::current_exe().unwrap(), &alias).unwrap();
+            super::confined_command(&std::env::current_exe().unwrap(), &base).unwrap();
         assert_eq!(canonical_base, base);
         assert!(!super::SWAP_ROOT.get(), "the swap hook must run");
         assert!(base.join("did").is_symlink());
