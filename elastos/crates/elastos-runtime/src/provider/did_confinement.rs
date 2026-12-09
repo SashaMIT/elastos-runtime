@@ -6,6 +6,7 @@
 //! Linux applies a Landlock ruleset and a stdio-only socket seccomp
 //! filter before exec. Any other OS, or any failure to apply the policy,
 //! refuses the start: there is no unconfined fallback.
+//! The did-provider denies path-less kernel objects (IPC, keyrings, io_uring, bpf, perf, userfaultfd, namespaces and mounts) because Landlock only sees paths.
 //! Linux denies IPC creation and use. macOS refuses SysV attach/send/remove and POSIX IPC;
 //! it does not refuse creating new empty SysV objects, so their keys and sizes remain a
 //! low-bandwidth covert channel visible to local users (covert channels are outside what
@@ -839,7 +840,8 @@ fn main() {
                     }};
                 }
                 // Invalid IDs, pointers and sizes fail harmlessly after the seccomp
-                // check if a rule is missing. No objects or attachments are created.
+                // check if a rule is missing. The legacy inotify call may create a
+                // private fd, released on probe exit; it adds no watch.
                 check!(SYS_shmget, libc::SYS_shmget, 0i32, 0usize, 0i32);
                 check!(SYS_shmat, libc::SYS_shmat, -1i32, null, 0i32);
                 check!(SYS_shmctl, libc::SYS_shmctl, -1i32, 0i32, null);
@@ -858,6 +860,101 @@ fn main() {
                 check!(SYS_mq_timedreceive, libc::SYS_mq_timedreceive, -1i32, null, 0usize, null, null);
                 check!(SYS_mq_notify, libc::SYS_mq_notify, -1i32, null);
                 check!(SYS_mq_getsetattr, libc::SYS_mq_getsetattr, -1i32, null, null);
+                check!(SYS_ioctl, libc::SYS_ioctl, -1i32, 0usize, 0usize);
+                check!(SYS_prlimit64, libc::SYS_prlimit64, -1i32, 0i32, null, null);
+                // F_SETOWN, F_SETOWN_EX and F_SETSIG: signal routing commands.
+                for operation in [8i32, 15, 10] {
+                    check!(SYS_fcntl, libc::SYS_fcntl, -1i32, operation, 0usize);
+                }
+                check!(SYS_add_key, libc::SYS_add_key, null, null, null, 0usize, 0i32);
+                check!(SYS_request_key, libc::SYS_request_key, null, null, null, 0i32);
+                check!(SYS_keyctl, libc::SYS_keyctl, -1i32, 0usize, 0usize, 0usize, 0usize);
+                check!(SYS_io_uring_enter, libc::SYS_io_uring_enter, -1i32, 0u32, 0u32, 0u32, null, 0usize);
+                check!(SYS_io_uring_register, libc::SYS_io_uring_register, -1i32, u32::MAX, null, 0u32);
+                check!(SYS_io_pgetevents, libc::SYS_io_pgetevents, 0usize, 0isize, 0isize, null, null, null);
+                check!(SYS_io_setup, libc::SYS_io_setup, 0u32, null);
+                check!(SYS_io_submit, libc::SYS_io_submit, 0usize, 0isize, null);
+                check!(SYS_io_cancel, libc::SYS_io_cancel, 0usize, null, null);
+                check!(SYS_io_destroy, libc::SYS_io_destroy, 0usize);
+                check!(SYS_io_getevents, libc::SYS_io_getevents, 0usize, 0isize, 0isize, null, null);
+                check!(SYS_bpf, libc::SYS_bpf, -1i32, null, 0u32);
+                check!(SYS_perf_event_open, libc::SYS_perf_event_open, null, 0i32, -1i32, -1i32, 0usize);
+                check!(SYS_userfaultfd, libc::SYS_userfaultfd, -1i32);
+                check!(SYS_kcmp, libc::SYS_kcmp, -1i32, -1i32, -1i32, 0usize, 0usize);
+                check!(SYS_pidfd_open, libc::SYS_pidfd_open, -1i32, 0u32);
+                check!(SYS_pidfd_send_signal, libc::SYS_pidfd_send_signal, -1i32, 0i32, null, 0u32);
+                check!(SYS_process_madvise, libc::SYS_process_madvise, -1i32, null, 0usize, 0i32, 0u32);
+                check!(SYS_process_mrelease, libc::SYS_process_mrelease, -1i32, 0u32);
+                check!(SYS_migrate_pages, libc::SYS_migrate_pages, -1i32, 0usize, null, null);
+                check!(SYS_move_pages, libc::SYS_move_pages, -1i32, 0usize, null, null, null, 0i32);
+                check!(SYS_get_robust_list, libc::SYS_get_robust_list, -1i32, null, null);
+                check!(SYS_fanotify_init, libc::SYS_fanotify_init, u32::MAX, u32::MAX);
+                check!(SYS_fanotify_mark, libc::SYS_fanotify_mark, -1i32, 0u32, 0u64, -1i32, null);
+                #[cfg(target_arch = "x86_64")]
+                check!(SYS_inotify_init, libc::SYS_inotify_init, 0usize);
+                check!(SYS_inotify_init1, libc::SYS_inotify_init1, -1i32);
+                check!(SYS_inotify_add_watch, libc::SYS_inotify_add_watch, -1i32, null, 0u32);
+                check!(SYS_inotify_rm_watch, libc::SYS_inotify_rm_watch, -1i32, -1i32);
+                check!(SYS_name_to_handle_at, libc::SYS_name_to_handle_at, -1i32, null, null, null, 0i32);
+                check!(SYS_open_by_handle_at, libc::SYS_open_by_handle_at, -1i32, null, 0i32);
+                check!(SYS_unshare, libc::SYS_unshare, -1i32);
+                check!(SYS_setns, libc::SYS_setns, -1i32, 0i32);
+                check!(SYS_clone3, libc::SYS_clone3, null, 0usize);
+                check!(SYS_fsopen, libc::SYS_fsopen, null, 0u32);
+                check!(SYS_fsconfig, libc::SYS_fsconfig, -1i32, -1i32, null, null, 0i32);
+                check!(SYS_fsmount, libc::SYS_fsmount, -1i32, u32::MAX, 0u32);
+                check!(SYS_fspick, libc::SYS_fspick, -1i32, null, 0u32);
+                check!(SYS_move_mount, libc::SYS_move_mount, -1i32, null, -1i32, null, 0u32);
+                check!(SYS_open_tree, libc::SYS_open_tree, -1i32, null, 0u32);
+                check!(SYS_mount, libc::SYS_mount, null, null, null, 0usize, null);
+                check!(SYS_umount2, libc::SYS_umount2, null, 0i32);
+                check!(SYS_pivot_root, libc::SYS_pivot_root, null, null);
+                check!(SYS_mount_setattr, libc::SYS_mount_setattr, -1i32, null, 0u32, null, 0usize);
+                check!(SYS_chroot, libc::SYS_chroot, null);
+                check!(SYS_swapon, libc::SYS_swapon, null, 0i32);
+                check!(SYS_swapoff, libc::SYS_swapoff, null);
+                check!(SYS_syslog, libc::SYS_syslog, -1i32, null, 0i32);
+                check!(SYS_acct, libc::SYS_acct, 1usize);
+                check!(SYS_quotactl, libc::SYS_quotactl, -1i32, null, -1i32, null);
+                check!(SYS_quotactl_fd, libc::SYS_quotactl_fd, -1i32, -1i32, -1i32, null);
+                check!(SYS_lookup_dcookie, libc::SYS_lookup_dcookie, 0u64, null, 0usize);
+                check!(SYS_kill, libc::SYS_kill, -1i32, -1i32);
+                check!(SYS_tkill, libc::SYS_tkill, -1i32, -1i32);
+                check!(SYS_tgkill, libc::SYS_tgkill, -1i32, -1i32, -1i32);
+                check!(SYS_rt_sigqueueinfo, libc::SYS_rt_sigqueueinfo, -1i32, -1i32, null);
+                check!(SYS_rt_tgsigqueueinfo, libc::SYS_rt_tgsigqueueinfo, -1i32, -1i32, -1i32, null);
+                check!(SYS_init_module, libc::SYS_init_module, null, 0usize, null);
+                check!(SYS_finit_module, libc::SYS_finit_module, -1i32, null, 0i32);
+                check!(SYS_delete_module, libc::SYS_delete_module, null, 0u32);
+                check!(SYS_kexec_load, libc::SYS_kexec_load, 0usize, 0usize, null, usize::MAX);
+                check!(SYS_kexec_file_load, libc::SYS_kexec_file_load, -1i32, -1i32, 0usize, null, usize::MAX);
+                check!(SYS_reboot, libc::SYS_reboot, 0i32, 0i32, -1i32, null);
+                check!(SYS_sethostname, libc::SYS_sethostname, null, usize::MAX);
+                check!(SYS_setdomainname, libc::SYS_setdomainname, null, usize::MAX);
+                check!(SYS_settimeofday, libc::SYS_settimeofday, 1usize, 1usize);
+                check!(SYS_clock_settime, libc::SYS_clock_settime, -1i32, null);
+                check!(SYS_clock_adjtime, libc::SYS_clock_adjtime, -1i32, null);
+                check!(SYS_adjtimex, libc::SYS_adjtimex, null);
+                check!(SYS_vhangup, libc::SYS_vhangup, 0usize);
+                check!(SYS_sched_setparam, libc::SYS_sched_setparam, -1i32, null);
+                check!(SYS_sched_setscheduler, libc::SYS_sched_setscheduler, -1i32, -1i32, null);
+                check!(SYS_sched_setattr, libc::SYS_sched_setattr, -1i32, null, 0u32);
+                check!(SYS_sched_setaffinity, libc::SYS_sched_setaffinity, -1i32, 0usize, null);
+                check!(SYS_setpriority, libc::SYS_setpriority, -1i32, -1i32, 0i32);
+                check!(SYS_ioprio_set, libc::SYS_ioprio_set, -1i32, -1i32, -1i32);
+                #[cfg(target_arch = "x86_64")]
+                check!(SYS_iopl, libc::SYS_iopl, u32::MAX);
+                #[cfg(target_arch = "x86_64")]
+                check!(SYS_ioperm, libc::SYS_ioperm, usize::MAX, usize::MAX, -1i32);
+                #[cfg(target_arch = "x86_64")]
+                check!(SYS__sysctl, libc::SYS__sysctl, null);
+                check!(SYS_io_uring_setup, libc::SYS_io_uring_setup, 0u32, null);
+                check!(SYS_pidfd_getfd, libc::SYS_pidfd_getfd, -1i32, -1i32, 0u32);
+                // One call per namespace bit. CLONE_THREAD without CLONE_SIGHAND
+                // is invalid even if a namespace rule is missing, so no child is born.
+                for flag in [0x0200_0000usize, 0x0400_0000, 0x0800_0000, 0x1000_0000, 0x2000_0000, 0x4000_0000, 0x0002_0000, 0x80] {
+                    check!(SYS_clone, libc::SYS_clone, flag | 0x0001_0000usize, null, null, null, 0usize);
+                }
                 format!(r#"{{"status":"ok","data":{{"errors":[{}]}}}}"#, errors.join(","))
             }
             #[cfg(target_os = "macos")]
@@ -1032,6 +1129,84 @@ fn main() {
                 )+};
             }
             syscall_constants!(
+                SYS_ioctl,
+                SYS_prlimit64,
+                SYS_fcntl,
+                SYS_sched_setscheduler,
+                SYS_io_uring_register,
+                SYS_pidfd_send_signal,
+                SYS_inotify_add_watch,
+                SYS_name_to_handle_at,
+                SYS_open_by_handle_at,
+                SYS_rt_tgsigqueueinfo,
+                SYS_sched_setaffinity,
+                SYS_process_mrelease,
+                SYS_inotify_rm_watch,
+                SYS_perf_event_open,
+                SYS_process_madvise,
+                SYS_get_robust_list,
+                SYS_rt_sigqueueinfo,
+                SYS_io_uring_enter,
+                SYS_lookup_dcookie,
+                SYS_sched_setparam,
+                SYS_io_uring_setup,
+                SYS_migrate_pages,
+                SYS_fanotify_init,
+                SYS_fanotify_mark,
+                SYS_inotify_init1,
+                SYS_mount_setattr,
+                SYS_delete_module,
+                SYS_setdomainname,
+                SYS_clock_settime,
+                SYS_clock_adjtime,
+                SYS_sched_setattr,
+                SYS_io_getevents,
+                SYS_finit_module,
+                SYS_settimeofday,
+                SYS_request_key,
+                SYS_userfaultfd,
+                SYS_quotactl_fd,
+                SYS_init_module,
+                SYS_sethostname,
+                SYS_setpriority,
+                SYS_pidfd_getfd,
+                SYS_io_destroy,
+                SYS_pidfd_open,
+                SYS_move_pages,
+                SYS_move_mount,
+                SYS_pivot_root,
+                SYS_kexec_load,
+                SYS_ioprio_set,
+                SYS_io_submit,
+                SYS_io_cancel,
+                SYS_open_tree,
+                SYS_io_setup,
+                SYS_fsconfig,
+                SYS_quotactl,
+                SYS_adjtimex,
+                SYS_add_key,
+                SYS_unshare,
+                SYS_fsmount,
+                SYS_umount2,
+                SYS_swapoff,
+                SYS_vhangup,
+                SYS_keyctl,
+                SYS_clone3,
+                SYS_fsopen,
+                SYS_fspick,
+                SYS_chroot,
+                SYS_swapon,
+                SYS_syslog,
+                SYS_tgkill,
+                SYS_reboot,
+                SYS_setns,
+                SYS_mount,
+                SYS_tkill,
+                SYS_clone,
+                SYS_kcmp,
+                SYS_acct,
+                SYS_kill,
+                SYS_bpf,
                 SYS_shmget,
                 SYS_shmat,
                 SYS_shmctl,
@@ -1050,6 +1225,27 @@ fn main() {
                 SYS_mq_timedreceive,
                 SYS_mq_notify,
                 SYS_mq_getsetattr,
+            );
+            #[cfg(target_arch = "x86_64")]
+            syscall_constants!(SYS_inotify_init, SYS__sysctl, SYS_ioperm, SYS_iopl,);
+            // These constants are absent from one of the pinned libc env tables.
+            let io_pgetevents = if cfg!(target_arch = "x86_64") {
+                333
+            } else {
+                292
+            };
+            let kexec_file_load = if cfg!(target_arch = "x86_64") {
+                320
+            } else {
+                294
+            };
+            source = source.replace(
+                "libc::SYS_io_pgetevents",
+                &format!("{io_pgetevents} as std::ffi::c_long"),
+            );
+            source = source.replace(
+                "libc::SYS_kexec_file_load",
+                &format!("{kexec_file_load} as std::ffi::c_long"),
             );
             source
         };
@@ -1774,7 +1970,15 @@ fn main() {
         {
             bridge.shutdown().await.unwrap();
             let errors = reply["data"]["errors"].as_array().unwrap();
-            assert_eq!(errors.len(), 18, "{reply}");
+            assert_eq!(
+                errors.len(),
+                if cfg!(target_arch = "x86_64") {
+                    111
+                } else {
+                    107
+                },
+                "{reply}"
+            );
             for call in errors {
                 assert_eq!(
                     call[1],

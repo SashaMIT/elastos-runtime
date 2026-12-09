@@ -16,6 +16,16 @@ const RET_ALLOW: u32 = 0x7fff_0000;
 const RET_KILL_PROCESS: u32 = 0x8000_0000;
 const RET_ERRNO: u32 = 0x0005_0000 | libc::EPERM as u32;
 const CLOSE_RANGE_CLOEXEC: u32 = 4;
+// libc 0.2.189 exposes io_pgetevents only on musl, and omits
+// kexec_file_load on aarch64 musl. Use its other LP64 table for each ABI.
+#[cfg(target_arch = "x86_64")]
+const SYS_IO_PGETEVENTS: libc::c_long = 333;
+#[cfg(target_arch = "aarch64")]
+const SYS_IO_PGETEVENTS: libc::c_long = 292;
+#[cfg(target_arch = "x86_64")]
+const SYS_KEXEC_FILE_LOAD: libc::c_long = libc::SYS_kexec_file_load;
+#[cfg(target_arch = "aarch64")]
+const SYS_KEXEC_FILE_LOAD: libc::c_long = 294;
 // Linux 6.5 added fchmodat2; these syscall numbers match on x86-64 and aarch64.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const SYS_FCHMODAT2: libc::c_long = 452;
@@ -98,6 +108,45 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
         code.extend([jump(JEQ_K, syscall as u32, 0, 1), stmt(RET_K, RET_ERRNO)]);
     }
     if !allow_unix {
+        // Keep libc's self-limit queries and ordinary fd operations. External
+        // limits and async signal ownership provide cross-process controls.
+        code.extend([
+            jump(JEQ_K, libc::SYS_prlimit64 as u32, 0, 3),
+            stmt(LD_W_ABS, 16), // args[0]: pid; zero means this process
+            jump(JEQ_K, 0, 1, 0),
+            stmt(RET_K, RET_ERRNO),
+            stmt(LD_W_ABS, 0),
+        ]);
+        // Linux fcntl commands F_SETOWN_EX=15 and F_SETSIG=10 are absent
+        // from libc 0.2.189 on these targets.
+        for operation in [libc::F_SETOWN, 15, 10] {
+            code.extend([
+                jump(JEQ_K, libc::SYS_fcntl as u32, 0, 3),
+                stmt(LD_W_ABS, 24), // args[1]: command
+                jump(JEQ_K, operation as u32, 0, 1),
+                stmt(RET_K, RET_ERRNO),
+                stmt(LD_W_ABS, 0),
+            ]);
+        }
+        // Retain ordinary clone for libc threads; refuse all namespace flags.
+        // clone3 hides its flags behind a pointer and is refused below. The DID
+        // executable and the stdio probe run synchronously and do not use it.
+        let namespaces = libc::CLONE_NEWCGROUP
+            | libc::CLONE_NEWIPC
+            | libc::CLONE_NEWNET
+            | libc::CLONE_NEWNS
+            | libc::CLONE_NEWPID
+            | libc::CLONE_NEWUSER
+            | libc::CLONE_NEWUTS
+            | 0x0000_0080; // CLONE_NEWTIME (not exposed by the pinned libc)
+        code.extend([
+            jump(JEQ_K, libc::SYS_clone as u32, 0, 4),
+            stmt(LD_W_ABS, 16), // args[0]: clone flags on both supported ABIs
+            stmt(AND_K, namespaces as u32),
+            jump(JEQ_K, 0, 1, 0),
+            stmt(RET_K, RET_ERRNO),
+            stmt(LD_W_ABS, 0),
+        ]);
         // Access mode 3 has no read/write right on Landlock ABI 1/2, even
         // with O_TRUNC. Inspect the low flags word on every supported ABI.
         let mut deny_access_mode_three = |syscall: libc::c_long, offset| {
@@ -140,6 +189,90 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
             libc::SYS_mq_timedreceive,
             libc::SYS_mq_notify,
             libc::SYS_mq_getsetattr,
+            // Path-less objects and host controls are outside Landlock ownership.
+            libc::SYS_ioctl,
+            libc::SYS_add_key,
+            libc::SYS_request_key,
+            libc::SYS_keyctl,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+            libc::SYS_io_setup,
+            libc::SYS_io_submit,
+            libc::SYS_io_cancel,
+            libc::SYS_io_destroy,
+            libc::SYS_io_getevents,
+            SYS_IO_PGETEVENTS,
+            libc::SYS_bpf,
+            libc::SYS_perf_event_open,
+            libc::SYS_userfaultfd,
+            libc::SYS_kcmp,
+            libc::SYS_pidfd_open,
+            libc::SYS_pidfd_send_signal,
+            libc::SYS_process_madvise,
+            libc::SYS_process_mrelease,
+            libc::SYS_migrate_pages,
+            libc::SYS_move_pages,
+            libc::SYS_get_robust_list,
+            libc::SYS_fanotify_init,
+            libc::SYS_fanotify_mark,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_inotify_init,
+            libc::SYS_inotify_init1,
+            libc::SYS_inotify_add_watch,
+            libc::SYS_inotify_rm_watch,
+            libc::SYS_name_to_handle_at,
+            libc::SYS_open_by_handle_at,
+            libc::SYS_unshare,
+            libc::SYS_setns,
+            libc::SYS_clone3,
+            libc::SYS_fsopen,
+            libc::SYS_fsconfig,
+            libc::SYS_fsmount,
+            libc::SYS_fspick,
+            libc::SYS_move_mount,
+            libc::SYS_open_tree,
+            libc::SYS_mount,
+            libc::SYS_umount2,
+            libc::SYS_pivot_root,
+            libc::SYS_mount_setattr,
+            libc::SYS_chroot,
+            libc::SYS_swapon,
+            libc::SYS_swapoff,
+            libc::SYS_syslog,
+            libc::SYS_acct,
+            libc::SYS_quotactl,
+            libc::SYS_quotactl_fd,
+            libc::SYS_lookup_dcookie,
+            libc::SYS_kill,
+            libc::SYS_tkill,
+            libc::SYS_tgkill,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_rt_tgsigqueueinfo,
+            libc::SYS_init_module,
+            libc::SYS_finit_module,
+            libc::SYS_delete_module,
+            libc::SYS_kexec_load,
+            SYS_KEXEC_FILE_LOAD,
+            libc::SYS_reboot,
+            libc::SYS_sethostname,
+            libc::SYS_setdomainname,
+            libc::SYS_settimeofday,
+            libc::SYS_clock_settime,
+            libc::SYS_clock_adjtime,
+            libc::SYS_adjtimex,
+            libc::SYS_vhangup,
+            libc::SYS_sched_setparam,
+            libc::SYS_sched_setscheduler,
+            libc::SYS_sched_setattr,
+            libc::SYS_sched_setaffinity,
+            libc::SYS_setpriority,
+            libc::SYS_ioprio_set,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_iopl,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_ioperm,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS__sysctl,
             // The DID provider never creates hard links.
             libc::SYS_linkat,
             #[cfg(target_arch = "x86_64")]
