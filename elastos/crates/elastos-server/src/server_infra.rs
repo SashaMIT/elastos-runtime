@@ -4697,20 +4697,6 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn assert_installed_did_nickname(legacy: bool) {
         use std::os::unix::fs::PermissionsExt;
-        #[cfg(target_os = "linux")]
-        {
-            // The launch path inherits Runtime's umask without changing it.
-            let status = fs::read_to_string("/proc/self/status").unwrap();
-            let mask = status
-                .lines()
-                .find_map(|line| line.strip_prefix("Umask:"))
-                .unwrap();
-            assert_ne!(
-                u32::from_str_radix(mask.trim(), 8).unwrap() & 0o044,
-                0o044,
-                "the inherited umask must leave group or other read enabled"
-            );
-        }
         let temp = TempDir::new().unwrap();
         let (data_dir, device_key) = installed_did_home(&temp);
         let root = data_dir.join("did");

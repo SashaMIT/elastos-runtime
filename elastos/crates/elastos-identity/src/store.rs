@@ -301,11 +301,10 @@ fn write_private_file_with(
             Err(error) => return Err(error),
         }
     };
-    let result = (|| {
-        write(&mut file)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    // Close before rename or cleanup so Windows can move or remove the file.
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&temporary, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }

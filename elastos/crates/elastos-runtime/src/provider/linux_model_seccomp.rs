@@ -10,6 +10,7 @@ const LD_W_ABS: u16 = 0x20;
 const JEQ_K: u16 = 0x15;
 const JGE_K: u16 = 0x35;
 const RET_K: u16 = 0x06;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const AND_K: u16 = 0x54;
 const RET_ALLOW: u32 = 0x7fff_0000;
 const RET_KILL_PROCESS: u32 = 0x8000_0000;
@@ -116,8 +117,14 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
         // Landlock owns file access; seccomp also protects metadata, including
         // the device key and its ancestors outside the provider's writable root.
         // truncate is denied because Landlock ABI below 3 cannot restrict it.
+        // Rename stays allowed for atomic writes within did/; Landlock owns
+        // cross-directory renames through REFER or ABI 1's no-reparent rule.
         for syscall in [
             libc::SYS_truncate,
+            // The DID provider never creates hard links.
+            libc::SYS_linkat,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_link,
             // openat2 hides flags behind a pointer; did-provider uses openat.
             libc::SYS_openat2,
             libc::SYS_fchmod,

@@ -1,7 +1,8 @@
 //! OS confinement for the key-holding did-provider. The provider may read and
 //! write only beneath `<base>/did`, may execute only its verified binary, and
 //! has no network. macOS Seatbelt refuses all network use but permits socket
-//! allocation. It applies the profile through sandbox-exec;
+//! allocation, including socket pairs; allocation provides no network path.
+//! It applies the profile through sandbox-exec;
 //! Linux applies a Landlock ruleset and a stdio-only socket seccomp
 //! filter before exec. Any other OS, or any failure to apply the policy,
 //! refuses the start: there is no unconfined fallback.
@@ -27,6 +28,12 @@ fn swap_root_for_test(root: &Path) {
         std::fs::rename(root, root.with_file_name("held-did")).unwrap();
         std::os::unix::fs::symlink(root.with_file_name("identity"), root).unwrap();
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    // Consumed during command preparation, before fork; production uses the kernel ABI.
+    static FORCE_ABI_1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The confined command and the canonical base its provider config must use.
@@ -77,14 +84,14 @@ pub(super) fn confined_command(
     let uid = unsafe { libc::getuid() };
     if owner != uid {
         return Err(format!(
-            "did base ownership refused: {} is owned by uid {owner}, expected {uid}; run: chown {uid} -- {quoted_base}",
+            "did base ownership refused: {} is owned by uid {owner}, expected {uid}; the folder belongs to another user; choose another data root, or run: sudo chown \"$(id -un)\" {quoted_base}",
             base.display()
         ));
     }
     #[cfg(target_os = "macos")]
     refuse_extended_acl(&base_dir, "base").map_err(|error| {
         format!(
-            "{error}: {}; run: chmod -N -- {quoted_base} && chmod 700 -- {quoted_base}",
+            "{error}: {}; run: chmod -N {quoted_base} && chmod 700 {quoted_base}",
             base.display()
         )
     })?;
@@ -124,7 +131,7 @@ pub(super) fn confined_command(
     if mode != 0o700 {
         if unsafe { libc::fchmod(base_dir.as_raw_fd(), 0o700) } != 0 {
             return Err(format!(
-                "did base permissions refused: {}: {}; run: chmod 700 -- {quoted_base}",
+                "did base permissions refused: {}: {}; run: chmod 700 {quoted_base}",
                 base.display(),
                 std::io::Error::last_os_error()
             ));
@@ -391,6 +398,12 @@ fn platform_command(
     // Handle every filesystem right this kernel knows (ABI 1: 13, 2: REFER,
     // 3: TRUNCATE, 5: IOCTL_DEV); whatever is handled and not granted is denied.
     let handled = (1u64 << [13, 14, 15, 15, 16][(abi.min(5) - 1) as usize]) - 1;
+    #[cfg(test)]
+    let handled = if FORCE_ABI_1.replace(false) {
+        (1u64 << 13) - 1
+    } else {
+        handled
+    };
     let attr = RulesetAttr {
         handled_access_fs: handled,
     };
@@ -807,6 +820,59 @@ fn main() {
             }
             #[cfg(not(target_os = "linux"))]
             panic!("metadata probe requires Linux");
+        } else if line.contains(r#""op":"probe_hard_links""#) {
+            #[cfg(target_os = "linux")]
+            {
+                use std::ffi::{c_char, CString};
+                unsafe extern "C" {
+                    fn linkat(oldfd: i32, old: *const c_char, newfd: i32, new: *const c_char, flags: i32) -> i32;
+                    #[cfg(target_arch = "x86_64")]
+                    fn link(old: *const c_char, new: *const c_char) -> i32;
+                }
+                let source = CString::new(format!("{base}/identity/device.key")).unwrap();
+                let destination = CString::new(format!("{base}/did/linked.key")).unwrap();
+                assert_eq!(unsafe { linkat(-100, source.as_ptr(), -100, destination.as_ptr(), 0) }, -1);
+                let error = std::io::Error::last_os_error().raw_os_error().unwrap();
+                assert_eq!(error, 1); // EPERM, including under the ABI-1 handled mask.
+                #[cfg(target_arch = "x86_64")]
+                {
+                    assert_eq!(unsafe { link(source.as_ptr(), destination.as_ptr()) }, -1);
+                    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(1));
+                }
+                format!(r#"{{"status":"ok","data":{{"linkat_errno":{error}}}}}"#)
+            }
+            #[cfg(not(target_os = "linux"))]
+            panic!("hard-link probe requires Linux");
+        } else if line.contains(r#""op":"probe_macos_sockets""#) {
+            #[cfg(target_os = "macos")]
+            {
+                use std::ffi::c_void;
+                unsafe extern "C" {
+                    fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+                    fn connect(fd: i32, address: *const c_void, length: u32) -> i32;
+                    fn close(fd: i32) -> i32;
+                }
+                let fd = unsafe { socket(2, 1, 0) }; // AF_INET, SOCK_STREAM
+                assert!(fd >= 0, "Seatbelt permits socket allocation");
+                let mut address = [0u8; 16]; // Darwin sockaddr_in
+                address[0] = 16;
+                address[1] = 2;
+                address[2..4].copy_from_slice(&port.parse::<u16>().unwrap().to_be_bytes());
+                address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+                let result = unsafe { connect(fd, address.as_ptr().cast(), 16) };
+                let inet_error = std::io::Error::last_os_error().raw_os_error().unwrap();
+                unsafe { close(fd) };
+                assert_eq!(result, -1);
+                assert_eq!(inet_error, 1); // EPERM
+                let unix = std::os::unix::net::UnixDatagram::unbound().unwrap();
+                let unix_error = unix.connect(format!("{base}/did/socket"))
+                    .unwrap_err().raw_os_error().unwrap();
+                assert_eq!(unix_error, 1);
+                assert!(std::os::unix::net::UnixStream::pair().is_ok());
+                format!(r#"{{"status":"ok","data":{{"inet_errno":{inet_error},"unix_errno":{unix_error}}}}}"#)
+            }
+            #[cfg(not(target_os = "macos"))]
+            panic!("socket allocation probe requires macOS");
         } else if line.contains(r#""op":"probe_sockets""#) {
             let unix_socket = std::os::unix::net::UnixDatagram::unbound();
             let unix_pair = std::os::unix::net::UnixStream::pair();
@@ -1053,6 +1119,37 @@ fn main() {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_base_acl_remedy_runs_with_quoted_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::Builder::new()
+            .prefix("did's home ")
+            .tempdir()
+            .unwrap();
+        let (base, probe) = probe_home(&temp);
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new(&probe)
+            .arg("--set-acl")
+            .arg(&base)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let error = super::confined_command(&probe, &base).unwrap_err();
+        assert!(error.contains("ACL refused"), "{error}");
+        let remedy = error.split_once("; run: ").unwrap().1;
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", remedy])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{remedy}: {output:?}");
+        super::refuse_extended_acl(&std::fs::File::open(&base).unwrap(), "base").unwrap();
+        assert_eq!(
+            std::fs::metadata(&base).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+    }
+
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn did_launch_refuses_extended_acls_before_provider_runs() {
         for (relative, label, directory) in [
@@ -1090,8 +1187,8 @@ fn main() {
                 "{error}"
             );
             if label == "base" {
-                assert!(error.contains("run: chmod -N -- '"), "{error}");
-                assert!(error.contains("&& chmod 700 -- '"), "{error}");
+                assert!(error.contains("run: chmod -N '"), "{error}");
+                assert!(error.contains("&& chmod 700 '"), "{error}");
                 assert!(error.contains(&base.display().to_string()), "{error}");
             }
             assert_eq!(
@@ -1246,7 +1343,14 @@ fn main() {
             error.contains(&temp.path().display().to_string()),
             "{error}"
         );
-        assert!(error.contains("run: chown "), "{error}");
+        assert!(error.contains("run: sudo chown \"$(id -un)\" "), "{error}");
+        assert!(
+            error.contains("choose another data root, or run: "),
+            "{error}"
+        );
+        // The command is the last thing in the message, so copying everything
+        // after "run: " passes no extra words to chown.
+        assert!(error.trim_end().ends_with('\''), "{error}");
         assert_eq!(
             std::fs::metadata(temp.path()).unwrap().permissions().mode() & 0o7777,
             0o755
@@ -1511,6 +1615,75 @@ fn main() {
             assert_eq!(call[1], libc::EPERM, "{} must return EPERM", call[0]);
         }
         assert!(base.join("did/metadata").is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn confined_did_provider_cannot_hard_link_device_key() {
+        assert_hard_links_refused(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn confined_did_provider_cannot_hard_link_device_key_with_abi_1_mask() {
+        assert_hard_links_refused(true).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_hard_links_refused(abi_1: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        let key = base.join("identity/device.key");
+        let key_bytes = std::fs::read(&key).unwrap();
+        super::FORCE_ABI_1.set(abi_1);
+        let bridge = ProviderBridge::spawn_confined_did(&probe, config(&base, 0))
+            .await
+            .unwrap();
+        assert!(
+            !super::FORCE_ABI_1.get(),
+            "the ABI mask seam must be consumed"
+        );
+        let reply = bridge
+            .send_raw(&serde_json::json!({"op": "probe_hard_links"}))
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        assert_eq!(reply["data"]["linkat_errno"], libc::EPERM);
+        assert!(!base.join("did/linked.key").exists());
+        assert_eq!(std::fs::read(&key).unwrap(), key_bytes);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn confined_did_provider_allocates_sockets_but_cannot_connect() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        std::fs::create_dir(base.join("did")).unwrap();
+        let unix = std::os::unix::net::UnixDatagram::bind(base.join("did/socket")).unwrap();
+        unix.set_nonblocking(true).unwrap();
+        let inet = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        inet.set_nonblocking(true).unwrap();
+        let bridge = ProviderBridge::spawn_confined_did(
+            &probe,
+            config(&base, inet.local_addr().unwrap().port()),
+        )
+        .await
+        .unwrap();
+        let reply = bridge
+            .send_raw(&serde_json::json!({"op": "probe_macos_sockets"}))
+            .await
+            .unwrap();
+        bridge.shutdown().await.unwrap();
+        assert_eq!(
+            reply["data"],
+            serde_json::json!({
+                "inet_errno": libc::EPERM, "unix_errno": libc::EPERM,
+            })
+        );
+        assert_eq!(
+            inet.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[cfg(target_os = "linux")]
