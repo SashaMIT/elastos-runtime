@@ -6,6 +6,10 @@
 //! Linux applies a Landlock ruleset and a stdio-only socket seccomp
 //! filter before exec. Any other OS, or any failure to apply the policy,
 //! refuses the start: there is no unconfined fallback.
+//! Linux denies IPC creation and use. macOS refuses SysV attach/send/remove and POSIX IPC;
+//! it does not refuse creating new empty SysV objects, so their keys and sizes remain a
+//! low-bandwidth covert channel visible to local users (covert channels are outside what
+//! confinement can close). These objects also consume global SysV slots.
 
 use std::path::Path;
 use tokio::process::Command;
@@ -344,7 +348,7 @@ fn platform_command(
     // all existing-object metadata stays owned by Runtime.
     // dyld needs to read "/" itself; nothing beneath it is granted.
     let profile = format!(
-        "(version 1)\n(deny default)\n(deny network*)\n\
+        "(version 1)\n(deny default)\n(deny network*)\n(deny ipc-sysv*)\n(deny ipc-posix*)\n\
          (allow process-exec (literal \"{binary_literal}\"))\n\
          (allow file-read* (literal \"/\"))\n(allow sysctl-read)\n\
          (allow file-read* file-write-data file-write-create file-write-unlink (subpath \"{root_literal}\"))\n"
@@ -820,6 +824,95 @@ fn main() {
             }
             #[cfg(not(target_os = "linux"))]
             panic!("metadata probe requires Linux");
+        } else if line.contains(r#""op":"probe_ipc""#) {
+            #[cfg(target_os = "linux")]
+            {
+                let mut errors = Vec::new();
+                let null = std::ptr::null::<std::ffi::c_void>();
+                macro_rules! check {
+                    ($name:ident, $number:expr, $($arg:expr),+) => {{
+                        let result = unsafe { libc::syscall($number, $($arg),+) };
+                        let errno = if result < 0 {
+                            std::io::Error::last_os_error().raw_os_error().unwrap()
+                        } else { 0 };
+                        errors.push(format!("[\"{}\",{}]", stringify!($name), errno));
+                    }};
+                }
+                // Invalid IDs, pointers and sizes fail harmlessly after the seccomp
+                // check if a rule is missing. No objects or attachments are created.
+                check!(SYS_shmget, libc::SYS_shmget, 0i32, 0usize, 0i32);
+                check!(SYS_shmat, libc::SYS_shmat, -1i32, null, 0i32);
+                check!(SYS_shmctl, libc::SYS_shmctl, -1i32, 0i32, null);
+                check!(SYS_shmdt, libc::SYS_shmdt, null);
+                check!(SYS_msgget, libc::SYS_msgget, -1i32, 0i32);
+                check!(SYS_msgsnd, libc::SYS_msgsnd, -1i32, null, 0usize, 0o4000i32);
+                check!(SYS_msgrcv, libc::SYS_msgrcv, -1i32, null, 0usize, 0isize, 0o4000i32);
+                check!(SYS_msgctl, libc::SYS_msgctl, -1i32, 0i32, null);
+                check!(SYS_semget, libc::SYS_semget, 0i32, 0i32, 0i32);
+                check!(SYS_semop, libc::SYS_semop, -1i32, null, 0usize);
+                check!(SYS_semtimedop, libc::SYS_semtimedop, -1i32, null, 0usize, null);
+                check!(SYS_semctl, libc::SYS_semctl, -1i32, 0i32, 0i32, 0usize);
+                check!(SYS_mq_open, libc::SYS_mq_open, null, 0i32, 0u32, null);
+                check!(SYS_mq_unlink, libc::SYS_mq_unlink, null);
+                check!(SYS_mq_timedsend, libc::SYS_mq_timedsend, -1i32, null, 0usize, 0u32, null);
+                check!(SYS_mq_timedreceive, libc::SYS_mq_timedreceive, -1i32, null, 0usize, null, null);
+                check!(SYS_mq_notify, libc::SYS_mq_notify, -1i32, null);
+                check!(SYS_mq_getsetattr, libc::SYS_mq_getsetattr, -1i32, null, null);
+                format!(r#"{{"status":"ok","data":{{"errors":[{}]}}}}"#, errors.join(","))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use std::ffi::{c_char, c_void, CString};
+                unsafe extern "C" {
+                    fn shmget(key: i32, size: usize, flags: i32) -> i32;
+                    fn shmat(id: i32, address: *const c_void, flags: i32) -> *mut c_void;
+                    fn shmdt(address: *const c_void) -> i32;
+                    fn shmctl(id: i32, command: i32, buffer: *mut c_void) -> i32;
+                    fn msgget(key: i32, flags: i32) -> i32;
+                    fn msgsnd(id: i32, message: *const c_void, size: usize, flags: i32) -> i32;
+                    fn msgctl(id: i32, command: i32, buffer: *mut c_void) -> i32;
+                    fn shm_open(name: *const c_char, flags: i32, ...) -> i32;
+                    fn shm_unlink(name: *const c_char) -> i32;
+                    fn close(fd: i32) -> i32;
+                }
+                let id = unsafe { shmget(0, 4096, 0o1000 | 0o666) }; // IPC_PRIVATE, IPC_CREAT
+                let errno = || std::io::Error::last_os_error().raw_os_error().unwrap();
+                // Obtain our own empty private objects; creation itself is allowed
+                // on Darwin. Report setup failure separately from data-path denial.
+                let shm_create_error = if id < 0 { errno() } else { 0 };
+                let address = if id >= 0 {
+                    unsafe { shmat(id, std::ptr::null(), 0) }
+                } else {
+                    (-1isize) as *mut c_void
+                };
+                let attach_error = if id < 0 { 0 } else if address as isize == -1 { errno() } else { 0 };
+                if address as isize != -1 {
+                    unsafe { shmdt(address) };
+                }
+                let msg_id = unsafe { msgget(0, 0o1000 | 0o600) };
+                let msg_create_error = if msg_id < 0 { errno() } else { 0 };
+                // Darwin's message begins with a native long type, then payload.
+                let message = [1isize, 42isize];
+                let send_error = if msg_id < 0 { 0 } else if unsafe {
+                    msgsnd(msg_id, message.as_ptr().cast(), std::mem::size_of::<isize>(), 0o4000)
+                } < 0 { errno() } else { 0 };
+                let name = CString::new(format!("/elastos-ipc-{}", std::process::id())).unwrap();
+                let fd = unsafe { shm_open(name.as_ptr(), 0x0200 | 0x0800 | 2, 0o600u32) }; // O_CREAT | O_EXCL | O_RDWR
+                let open_error = if fd < 0 { errno() } else { 0 };
+                // O_EXCL/IPC_EXCL keep cleanup limited to objects this probe owns.
+                let named_id = unsafe { shmget((std::process::id() | 0x40000000) as i32, 4096, 0o1000 | 0o2000 | 0o600) };
+                let named_error = if named_id < 0 { errno() } else { 0 };
+                let shm_remove_error = if id >= 0 && unsafe { shmctl(id, 0, std::ptr::null_mut()) } < 0 { errno() } else { 0 };
+                let msg_remove_error = if msg_id >= 0 && unsafe { msgctl(msg_id, 0, std::ptr::null_mut()) } < 0 { errno() } else { 0 };
+                let shm_id = if shm_remove_error == 0 { -1 } else { id };
+                let msg_id = if msg_remove_error == 0 { -1 } else { msg_id };
+                let named_id = if named_id >= 0 && unsafe { shmctl(named_id, 0, std::ptr::null_mut()) } == 0 { -1 } else { named_id };
+                let shm_left = if fd >= 0 {
+                    unsafe { close(fd) };
+                    unsafe { shm_unlink(name.as_ptr()) != 0 }
+                } else { false };
+                format!(r#"{{"status":"ok","data":{{"errors":[{attach_error},{send_error},{open_error},{shm_remove_error},{msg_remove_error},{named_error}],"setup_errors":[{shm_create_error},{msg_create_error}],"shm_id":{shm_id},"msg_id":{msg_id},"named_id":{named_id},"shm_left":{shm_left},"shm_name":"{}"}}}}"#, name.to_str().unwrap())
+            }
         } else if line.contains(r#""op":"probe_hard_links""#) {
             #[cfg(target_os = "linux")]
             {
@@ -833,7 +926,7 @@ fn main() {
                 let destination = CString::new(format!("{base}/did/linked.key")).unwrap();
                 assert_eq!(unsafe { linkat(-100, source.as_ptr(), -100, destination.as_ptr(), 0) }, -1);
                 let error = std::io::Error::last_os_error().raw_os_error().unwrap();
-                assert_eq!(error, 1); // EPERM, including under the ABI-1 handled mask.
+                assert_eq!(error, 1); // Seccomp refuses the hard link with EPERM under the ABI-1 mask too.
                 #[cfg(target_arch = "x86_64")]
                 {
                     assert_eq!(unsafe { link(source.as_ptr(), destination.as_ptr()) }, -1);
@@ -922,7 +1015,45 @@ fn main() {
             .unwrap();
         std::fs::create_dir_all(base.join("identity")).unwrap();
         std::fs::write(base.join("identity/device.key"), [7u8; 32]).unwrap();
-        std::fs::write(dir.join("probe.rs"), PROBE).unwrap();
+        #[cfg(target_os = "macos")]
+        let source = PROBE.to_owned();
+        #[cfg(target_os = "linux")]
+        let source = {
+            // The standalone probe has no crate dependencies. Supply syscall
+            // numbers from this target's libc rather than duplicating ABI tables.
+            let mut source = PROBE.to_owned();
+            source.push_str("\nmod libc { unsafe extern \"C\" { pub fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long; } }\n");
+            macro_rules! syscall_constants {
+                ($($name:ident),+ $(,)?) => {$(
+                    source = source.replace(
+                        concat!("libc::", stringify!($name)),
+                        &format!("{} as std::ffi::c_long", libc::$name),
+                    );
+                )+};
+            }
+            syscall_constants!(
+                SYS_shmget,
+                SYS_shmat,
+                SYS_shmctl,
+                SYS_shmdt,
+                SYS_msgget,
+                SYS_msgsnd,
+                SYS_msgrcv,
+                SYS_msgctl,
+                SYS_semget,
+                SYS_semop,
+                SYS_semtimedop,
+                SYS_semctl,
+                SYS_mq_open,
+                SYS_mq_unlink,
+                SYS_mq_timedsend,
+                SYS_mq_timedreceive,
+                SYS_mq_notify,
+                SYS_mq_getsetattr,
+            );
+            source
+        };
+        std::fs::write(dir.join("probe.rs"), source).unwrap();
         let probe = dir.join("probe");
         let built = std::process::Command::new(std::env::var("RUSTC").unwrap_or("rustc".into()))
             .args(["--edition", "2021", "-o"])
@@ -1543,6 +1674,9 @@ fn main() {
             "{profile}"
         );
         assert!(!profile.contains("file-write*"), "{profile}");
+        assert!(profile.contains("(deny default)"), "{profile}");
+        assert!(profile.contains("(deny ipc-sysv*)"), "{profile}");
+        assert!(profile.contains("(deny ipc-posix*)"), "{profile}");
         assert!(
             !profile.contains(&format!(
                 "(subpath \"{}\")",
@@ -1617,6 +1751,94 @@ fn main() {
         assert!(base.join("did/metadata").is_file());
     }
 
+    #[tokio::test]
+    async fn confined_did_provider_cannot_move_data_through_ipc() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, probe) = probe_home(&temp);
+        let bridge = ProviderBridge::spawn_confined_did(&probe, config(&base, 0))
+            .await
+            .unwrap();
+        let reply = bridge
+            .send_raw(&serde_json::json!({"op": "probe_ipc"}))
+            .await
+            .unwrap();
+        #[cfg(target_os = "macos")]
+        let operations = [
+            "shmat",
+            "msgsnd",
+            "shm_open",
+            "shmctl(IPC_RMID)",
+            "msgctl(IPC_RMID)",
+        ];
+        #[cfg(target_os = "linux")]
+        {
+            bridge.shutdown().await.unwrap();
+            let errors = reply["data"]["errors"].as_array().unwrap();
+            assert_eq!(errors.len(), 18, "{reply}");
+            for call in errors {
+                assert_eq!(
+                    call[1],
+                    libc::EPERM,
+                    "{} must return EPERM: {reply}",
+                    call[0]
+                );
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // The probe first tries removal; Runtime owns cleanup when confinement
+            // refuses it. Attempt every cleanup before reporting failures.
+            let mut leftovers = Vec::new();
+            let segments = ["shm_id", "named_id"];
+            for field in segments {
+                let id = reply["data"][field].as_i64().unwrap() as i32;
+                if id >= 0 && unsafe { libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut()) } != 0
+                {
+                    leftovers.push(format!("{field}={id}: {}", std::io::Error::last_os_error()));
+                }
+            }
+            // libc exposes msgctl on Linux only; Darwin has the same C ABI.
+            unsafe extern "C" {
+                fn msgctl(id: i32, command: i32, buffer: *mut std::ffi::c_void) -> i32;
+            }
+            let msg_id = reply["data"]["msg_id"].as_i64().unwrap() as i32;
+            if msg_id >= 0 && unsafe { msgctl(msg_id, libc::IPC_RMID, std::ptr::null_mut()) } != 0 {
+                leftovers.push(format!(
+                    "msg_id={msg_id}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if reply["data"]["shm_left"] == true {
+                let name =
+                    std::ffi::CString::new(reply["data"]["shm_name"].as_str().unwrap()).unwrap();
+                if unsafe { libc::shm_unlink(name.as_ptr()) } != 0 {
+                    leftovers.push(format!("{name:?}: {}", std::io::Error::last_os_error()));
+                }
+            }
+            let shutdown = bridge.shutdown().await;
+            assert!(
+                leftovers.is_empty(),
+                "leftover IPC objects: {leftovers:?}; {reply}"
+            );
+            shutdown.unwrap();
+            assert_eq!(
+                reply["data"]["setup_errors"],
+                serde_json::json!([0, 0]),
+                "private IPC setup failed: {reply}"
+            );
+            let errors = reply["data"]["errors"].as_array().unwrap();
+            // macOS permits new empty SysV objects. Their keys and sizes remain a
+            // low-bandwidth covert channel visible to local users, outside what
+            // confinement can close, and the objects consume global SysV slots.
+            // The final entry reports named creation; the harness removes leftovers.
+            let unasserted = 1;
+            assert_eq!(errors.len(), operations.len() + unasserted, "{reply}");
+            for (error, operation) in errors.iter().zip(operations) {
+                assert_eq!(*error, libc::EPERM, "{operation}: {reply}");
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn confined_did_provider_cannot_hard_link_device_key() {
@@ -1625,7 +1847,7 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn confined_did_provider_cannot_hard_link_device_key_with_abi_1_mask() {
+    async fn hard_link_is_refused_under_abi_1_mask() {
         assert_hard_links_refused(true).await;
     }
 

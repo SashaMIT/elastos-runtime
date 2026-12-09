@@ -121,6 +121,25 @@ fn install_socket_policy(command: &mut Command, allow_unix: bool) -> io::Result<
         // cross-directory renames through REFER or ABI 1's no-reparent rule.
         for syscall in [
             libc::SYS_truncate,
+            // SysV IPC and POSIX queues have no path for Landlock to check.
+            libc::SYS_shmget,
+            libc::SYS_shmat,
+            libc::SYS_shmctl,
+            libc::SYS_shmdt,
+            libc::SYS_msgget,
+            libc::SYS_msgsnd,
+            libc::SYS_msgrcv,
+            libc::SYS_msgctl,
+            libc::SYS_semget,
+            libc::SYS_semop,
+            libc::SYS_semtimedop,
+            libc::SYS_semctl,
+            libc::SYS_mq_open,
+            libc::SYS_mq_unlink,
+            libc::SYS_mq_timedsend,
+            libc::SYS_mq_timedreceive,
+            libc::SYS_mq_notify,
+            libc::SYS_mq_getsetattr,
             // The DID provider never creates hard links.
             libc::SYS_linkat,
             #[cfg(target_arch = "x86_64")]
